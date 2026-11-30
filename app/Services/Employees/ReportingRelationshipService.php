@@ -92,8 +92,7 @@ class ReportingRelationshipService
         string $relationshipType,
         CarbonImmutable $from,
         string $status,
-    ): void
-    {
+    ): void {
         if ($relationshipType !== 'primary' || $status === 'ended') {
             return;
         }

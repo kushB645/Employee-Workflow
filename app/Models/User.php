@@ -58,4 +58,9 @@ class User extends Authenticatable
     {
         return $this->hasMany(EmployeeInvitation::class, 'issued_by_user_id');
     }
+
+    public function issuedShiftAssignments(): HasMany
+    {
+        return $this->hasMany(EmployeeShiftAssignment::class, 'assigned_by_user_id');
+    }
 }

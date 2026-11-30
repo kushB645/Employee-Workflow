@@ -77,6 +77,41 @@ class Employee extends Model
         return $this->hasMany(EmployeeInvitation::class);
     }
 
+    public function shiftAssignments(): HasMany
+    {
+        return $this->hasMany(EmployeeShiftAssignment::class);
+    }
+
+    public function biometricDeviceMappings(): HasMany
+    {
+        return $this->hasMany(BiometricDeviceEmployeeMapping::class);
+    }
+
+    public function biometricIngestionRecords(): HasMany
+    {
+        return $this->hasMany(BiometricIngestionRecord::class);
+    }
+
+    public function biometricAttendancePunches(): HasMany
+    {
+        return $this->hasMany(BiometricAttendancePunch::class);
+    }
+
+    public function attendanceDays(): HasMany
+    {
+        return $this->hasMany(AttendanceDay::class);
+    }
+
+    public function attendanceSessions(): HasMany
+    {
+        return $this->hasMany(AttendanceSession::class);
+    }
+
+    public function attendanceCorrectionRequests(): HasMany
+    {
+        return $this->hasMany(AttendanceCorrectionRequest::class);
+    }
+
     public function managerRelationships(): HasMany
     {
         return $this->hasMany(ReportingRelationship::class, 'reports_to_employee_id');

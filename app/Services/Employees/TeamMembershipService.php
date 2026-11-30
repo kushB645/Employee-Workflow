@@ -8,7 +8,6 @@ use App\Models\TeamMember;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Database\QueryException;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class TeamMembershipService
@@ -80,8 +79,7 @@ class TeamMembershipService
         string $membershipType,
         CarbonImmutable $from,
         string $status,
-    ): void
-    {
+    ): void {
         if ($membershipType !== 'primary' || $status === 'ended') {
             return;
         }
