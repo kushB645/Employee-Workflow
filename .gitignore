@@ -1,0 +1,41 @@
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# CA certificates and TLS private material
+/database/certs/*
+!/database/certs/.gitkeep
+*.pem
+*.key
+
+# Dependencies and generated assets
+/vendor/
+/node_modules/
+/public/build/
+/public/hot
+/public/storage
+
+# Laravel runtime files
+/storage/*.key
+/storage/logs/*
+/storage/pail
+/storage/framework/views/*.php
+/bootstrap/cache/*.php
+/database/*.sqlite
+
+# Local tooling
+/auth.json
+/.phpactor.json
+/.phpunit.cache
+/.phpunit.result.cache
+/.fleet
+/.idea
+/.nova
+/.vscode
+/.zed
+/Homestead.json
+/Homestead.yaml
+Thumbs.db
+.DS_Store
+*.log
