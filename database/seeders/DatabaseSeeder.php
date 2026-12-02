@@ -24,6 +24,7 @@ class DatabaseSeeder extends Seeder
 
         $permissionsByRole = [
             'Employee' => [
+                'overtime.requests.manage-own',
                 'wfh.requests.manage-own',
                 'employees.reporting.view',
                 'attendance.sessions.manage-own',
@@ -32,6 +33,8 @@ class DatabaseSeeder extends Seeder
                 'attendance.corrections.manage-own',
             ],
             'Team Leader' => [
+                'overtime.requests.manage-own',
+                'overtime.requests.review.team',
                 'wfh.requests.manage-own',
                 'wfh.requests.decide',
                 'schedules.manage.team',
@@ -49,6 +52,8 @@ class DatabaseSeeder extends Seeder
                 'attendance.corrections.review.team',
             ],
             'Manager' => [
+                'overtime.requests.manage-own',
+                'overtime.requests.review.direct',
                 'employees.invite',
                 'wfh.requests.manage-own',
                 'wfh.requests.decide',

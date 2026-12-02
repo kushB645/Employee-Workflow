@@ -83,7 +83,7 @@ class OrganizationManagementTest extends TestCase
         $this->assertSame('eev_test_runner', explode('@', $identity->account_name)[0]);
         $cipher = $this->connection->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'");
         $this->assertNotEmpty($cipher->Value ?? null, 'Organization integration tests require verified TLS.');
-        $this->assertSame(122, (int) $this->connection->table('information_schema.tables')
+        $this->assertSame(123, (int) $this->connection->table('information_schema.tables')
             ->where('table_schema', $settings['database'])->where('table_type', 'BASE TABLE')->count());
 
         $this->seed(DatabaseSeeder::class);
@@ -188,7 +188,7 @@ class OrganizationManagementTest extends TestCase
         $this->deleteJson('/api/v1/organization/offices/'.$office['id'])->assertOk();
         $this->deleteJson('/api/v1/organization/departments/'.$department['id'])->assertOk();
 
-        $this->assertSame(122, (int) $this->connection->table('information_schema.tables')
+        $this->assertSame(123, (int) $this->connection->table('information_schema.tables')
             ->where('table_schema', 'eev_workforce_test')->where('table_type', 'BASE TABLE')->count());
     }
 

@@ -13,6 +13,7 @@ use App\Http\Controllers\Api\V1\MeController;
 use App\Http\Controllers\Api\V1\MfaController;
 use App\Http\Controllers\Api\V1\OrganizationCatalogController;
 use App\Http\Controllers\Api\V1\OrganizationStructureController;
+use App\Http\Controllers\Api\V1\OvertimeRequestController;
 use App\Http\Controllers\Api\V1\ShiftScheduleController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
 use Illuminate\Support\Facades\Route;
@@ -58,6 +59,16 @@ Route::prefix('v1')
             ->whereNumber('correction')->middleware('throttle:20,1')->name('api.v1.attendance.corrections.decide');
         Route::post('/attendance/days/{day}/reconcile', [AttendanceReconciliationController::class, 'store'])
             ->whereNumber('day')->middleware('throttle:10,1')->name('api.v1.attendance.days.reconcile');
+
+        Route::get('/overtime/me/requests', [OvertimeRequestController::class, 'own'])->name('api.v1.overtime.me.requests');
+        Route::post('/overtime/requests', [OvertimeRequestController::class, 'store'])
+            ->middleware('throttle:10,1')->name('api.v1.overtime.requests.store');
+        Route::get('/overtime/requests/review-queue', [OvertimeRequestController::class, 'reviewQueue'])
+            ->name('api.v1.overtime.requests.review-queue');
+        Route::post('/overtime/requests/{overtimeRequest}/decision', [OvertimeRequestController::class, 'decide'])
+            ->whereNumber('overtimeRequest')->middleware('throttle:20,1')->name('api.v1.overtime.requests.decide');
+        Route::post('/overtime/requests/{overtimeRequest}/cancel', [OvertimeRequestController::class, 'cancel'])
+            ->whereNumber('overtimeRequest')->middleware('throttle:10,1')->name('api.v1.overtime.requests.cancel');
 
         Route::get('/me/workspaces', [WorkspaceController::class, 'index'])->name('api.v1.me.workspaces');
         Route::get('/me/workspace', [WorkspaceController::class, 'active'])->name('api.v1.me.workspace.active');

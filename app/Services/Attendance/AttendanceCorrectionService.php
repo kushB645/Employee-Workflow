@@ -154,6 +154,13 @@ class AttendanceCorrectionService
             if ($correction->status !== 'pending') {
                 throw new ConflictHttpException('This correction has already been resolved.');
             }
+            if (DB::table('overtime_request_sessions as evidence')
+                ->join('overtime_requests as overtime', 'overtime.id', '=', 'evidence.overtime_request_id')
+                ->where('evidence.attendance_session_id', $session->getKey())
+                ->whereIn('overtime.status', ['submitted', 'approved'])
+                ->exists()) {
+                throw new ConflictHttpException('This attendance session supports an overtime decision. Review the overtime evidence before applying a correction.');
+            }
 
             $boundaryColumn = $correction->boundary === 'check_in' ? 'check_in_at_utc' : 'check_out_at_utc';
             $sourceColumn = $correction->boundary === 'check_in' ? 'check_in_source' : 'check_out_source';

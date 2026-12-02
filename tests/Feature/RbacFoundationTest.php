@@ -134,6 +134,9 @@ class RbacFoundationTest extends TestCase
             'organization.teams.archive',
             'organization.teams.manage',
             'organization.teams.view',
+            'overtime.requests.manage-own',
+            'overtime.requests.review.direct',
+            'overtime.requests.review.team',
             'schedules.manage.all',
             'schedules.manage.department',
             'schedules.manage.team',
@@ -141,7 +144,10 @@ class RbacFoundationTest extends TestCase
             'wfh.requests.manage-own',
         ], $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(104, DB::table('role_has_permissions')->count());
+        $this->assertSame(109, DB::table('role_has_permissions')->count());
+        $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('overtime.requests.review.direct'));
+        $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('overtime.requests.review.team'));
+        $this->assertFalse(Role::findByName('Admin', 'web')->hasPermissionTo('overtime.requests.review.direct'));
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('employees.invite'));
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('employees.invite'));
         $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('employees.invite'));

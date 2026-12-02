@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Http\Controllers\Api\V1\OvertimeRequestController;
 use App\Models\AttendanceCorrectionRequest;
 use App\Models\AttendanceDay;
 use App\Models\AttendanceSession;
@@ -17,6 +18,7 @@ use App\Services\Attendance\AttendanceAuthorization;
 use App\Services\Attendance\AttendanceCorrectionService;
 use App\Services\Attendance\AttendanceReconciliationService;
 use App\Services\Attendance\AttendanceService;
+use App\Services\Attendance\OvertimeRequestService;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
@@ -104,9 +106,9 @@ class AttendanceFoundationTest extends TestCase
             ->where('table_schema', $settings['database'])
             ->where('table_type', 'BASE TABLE')
             ->count();
-        $this->assertSame(122, $tableCount);
+        $this->assertSame(123, $tableCount);
         $migrationCount = $this->testConnection->table('migrations')->count();
-        $this->assertSame(42, $migrationCount);
+        $this->assertSame(44, $migrationCount);
 
         $grants = $this->testConnection->select('SHOW GRANTS');
         $grantText = implode("\n", array_map(static fn (object $grant): string => (string) array_values((array) $grant)[0], $grants));
@@ -132,9 +134,20 @@ class AttendanceFoundationTest extends TestCase
             $this->testConnection->beginTransaction();
             $dayId = $this->committedContext['day_id'];
             $deviceId = $this->committedContext['device_id'];
+            $overtimeIds = $this->testConnection->table('overtime_requests')->where('attendance_day_id', $dayId)->pluck('id')->all();
+            if ($overtimeIds !== []) {
+                $approvalIds = $this->testConnection->table('approval_records')->where('request_type', 'overtime_request')->whereIn('request_id', $overtimeIds)->pluck('id')->all();
+                $this->testConnection->table('approval_record_history')->whereIn('approval_record_id', $approvalIds)->delete();
+                $this->testConnection->table('approval_records')->whereIn('id', $approvalIds)->delete();
+                $this->testConnection->table('audit_logs')->where('entity_type', 'overtime_request')->whereIn('entity_id', $overtimeIds)->delete();
+                $this->testConnection->table('overtime_work_reports')->whereIn('overtime_request_id', $overtimeIds)->delete();
+                $this->testConnection->table('overtime_request_sessions')->whereIn('overtime_request_id', $overtimeIds)->delete();
+                $this->testConnection->table('overtime_requests')->whereIn('id', $overtimeIds)->delete();
+            }
             $this->testConnection->delete('DELETE FROM attendance_correction_requests WHERE attendance_day_id = ?', [$dayId]);
             $this->testConnection->delete('DELETE FROM attendance_sessions WHERE attendance_day_id = ?', [$dayId]);
             $this->testConnection->delete('DELETE FROM attendance_days WHERE id = ?', [$dayId]);
+            $this->testConnection->table('reporting_relationships')->whereIn('employee_id', $this->committedContext['employees'])->delete();
             $this->testConnection->delete('DELETE FROM biometric_attendance_punches WHERE device_id = ?', [$deviceId]);
             $this->testConnection->delete('DELETE FROM biometric_ingestion_records WHERE device_id = ?', [$deviceId]);
             $this->testConnection->delete('DELETE FROM biometric_ingestion_batches WHERE device_id = ?', [$deviceId]);
@@ -145,6 +158,11 @@ class AttendanceFoundationTest extends TestCase
                 if ($ids !== []) {
                     $this->testConnection->delete("DELETE FROM {$table} WHERE id IN (".implode(',', array_fill(0, count($ids), '?')).')', $ids);
                 }
+            }
+            foreach ($this->committedContext['role_ids'] ?? [] as $roleId) {
+                $this->testConnection->table('model_has_roles')->where('role_id', $roleId)->delete();
+                $this->testConnection->table('role_has_permissions')->where('role_id', $roleId)->delete();
+                $this->testConnection->table('roles')->where('id', $roleId)->delete();
             }
             $this->testConnection->commit();
         }
@@ -330,6 +348,163 @@ class AttendanceFoundationTest extends TestCase
 
         $this->assertQueryFails(fn () => DB::connection('attendance_test')->table('shifts')->where('id', $context['shift']->id)->delete());
         $this->assertQueryFails(fn () => DB::connection('attendance_test')->table('biometric_attendance_punches')->where('id', $context['punches'][0])->delete());
+    }
+
+    public function test_concurrent_overtime_submissions_allocate_one_attendance_session_once(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['overtime.requests.manage-own']);
+        $role = $context['user']->roles()->firstOrFail();
+        $this->grantWorkspace($context['otherUser'], ['overtime.requests.review.direct']);
+        $reviewerRole = $context['otherUser']->roles()->firstOrFail();
+        $this->testConnection->table('reporting_relationships')->insert([
+            'employee_id' => $context['employee']->id,
+            'reports_to_employee_id' => $context['otherEmployee']->id,
+            'relationship_type' => 'primary',
+            'status' => 'active',
+            'effective_from' => CarbonImmutable::now('UTC')->subDay(),
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-11-30',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-12-01 00:35:00',
+            'check_in_source' => 'manual_entry',
+            'check_out_at_utc' => '2026-12-01 01:35:00',
+            'check_out_source' => 'manual_entry',
+            'work_mode' => 'remote',
+        ]);
+        $this->testConnection->commit();
+        $this->committedFixture = true;
+        $this->committedContext = [
+            'day_id' => $day->id,
+            'device_id' => $context['device']->id,
+            'employees' => [$context['employee']->id, $context['otherEmployee']->id],
+            'users' => [$context['user']->id, $context['otherUser']->id],
+            'shifts' => [$context['shift']->id],
+            'offices' => [$context['office']->id],
+            'designations' => [$context['designation']->id],
+            'departments' => [$context['department']->id],
+            'role_ids' => [$role->id, $reviewerRole->id],
+        ];
+        $gate = 'eev_overtime_'.bin2hex(random_bytes(8));
+        $environment = getenv();
+        $this->assertIsArray($environment);
+        $environment['TEST_OT_USER_ID'] = (string) $context['user']->id;
+        $environment['TEST_OT_ROLE_ID'] = (string) $role->id;
+        $environment['TEST_OT_ROLE_NAME'] = $role->name;
+        $environment['TEST_OT_DAY_ID'] = (string) $day->id;
+        $environment['TEST_OT_SESSION_ID'] = (string) $session->id;
+        $environment['TEST_OT_GATE'] = $gate;
+        $worker = <<<'PHP'
+            require 'vendor/autoload.php';
+            $app = require 'bootstrap/app.php';
+            $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+            if (getenv('ORG_TEST_DB_HOST') !== '127.0.0.1' || getenv('ORG_TEST_DB_PORT') !== '13318'
+                || getenv('ORG_TEST_DB_DATABASE') !== 'eev_workforce_test' || getenv('ORG_TEST_DB_USERNAME') !== 'eev_test_runner') {
+                exit(2);
+            }
+            $connection = config('database.connections.mysql');
+            $connection['url'] = null;
+            $connection['host'] = getenv('ORG_TEST_DB_HOST');
+            $connection['port'] = getenv('ORG_TEST_DB_PORT');
+            $connection['database'] = getenv('ORG_TEST_DB_DATABASE');
+            $connection['username'] = getenv('ORG_TEST_DB_USERNAME');
+            $connection['password'] = getenv('ORG_TEST_DB_PASSWORD');
+            $connection['options'] = [PDO::MYSQL_ATTR_SSL_CA => getenv('ORG_TEST_DB_SSL_CA'), PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true];
+            config(['database.default' => 'overtime_worker', 'database.connections.overtime_worker' => $connection, 'cache.default' => 'array']);
+            Illuminate\Support\Facades\DB::purge('overtime_worker');
+            $db = Illuminate\Support\Facades\DB::connection('overtime_worker');
+            $identity = $db->selectOne('SELECT DATABASE() AS schema_name, CURRENT_USER() AS account_name');
+            if ($identity->schema_name !== 'eev_workforce_test' || $identity->account_name !== 'eev_test_runner@127.0.0.1'
+                || empty($db->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'")->Value)) {
+                exit(3);
+            }
+            $request = Illuminate\Http\Request::create('/api/v1/overtime/requests', 'POST');
+            $request->attributes->set('workspace.user_id', (int) getenv('TEST_OT_USER_ID'));
+            $request->attributes->set('workspace.role_id', (int) getenv('TEST_OT_ROLE_ID'));
+            $request->attributes->set('workspace.role_name', getenv('TEST_OT_ROLE_NAME'));
+            $request->attributes->set('workspace.invalidated', false);
+            $app->instance('request', $request);
+            echo "READY\n"; flush();
+            while ($db->selectOne('SELECT IS_USED_LOCK(?) AS owner', [getenv('TEST_OT_GATE')])->owner !== null) {
+                usleep(1000);
+            }
+            try {
+                if (getenv('TEST_OT_MODE') === 'decision') {
+                    app(App\Services\Attendance\OvertimeRequestService::class)->decide(
+                        App\Models\User::findOrFail((int) getenv('TEST_OT_USER_ID')),
+                        (int) getenv('TEST_OT_REQUEST_ID'), 'approved', 30, 'Verified concurrent review.'
+                    );
+                    echo 'APPROVED';
+                } else {
+                    app(App\Services\Attendance\OvertimeRequestService::class)->submit(
+                        App\Models\User::findOrFail((int) getenv('TEST_OT_USER_ID')),
+                        ['attendance_day_id' => (int) getenv('TEST_OT_DAY_ID'),
+                            'attendance_session_ids' => [(int) getenv('TEST_OT_SESSION_ID')],
+                            'requested_minutes' => 45, 'reason' => 'Verified concurrent overtime request.',
+                            'regular_work_summary' => 'Completed scheduled work before overtime.',
+                            'overtime_work_summary' => 'Resolved additional work after the shift.']
+                    );
+                    echo 'CREATED';
+                }
+            } catch (Symfony\Component\HttpKernel\Exception\ConflictHttpException) {
+                echo 'REJECTED';
+            } catch (Throwable $exception) {
+                echo 'ERROR:'.get_class($exception);
+                exit(4);
+            }
+            PHP;
+
+        $race = function (array $settings, array $expected) use ($worker, $gate): void {
+            $this->assertSame(1, (int) $this->testConnection->selectOne('SELECT GET_LOCK(?, 0) AS acquired', [$gate])->acquired);
+            $processes = [];
+            try {
+                for ($index = 0; $index < 2; $index++) {
+                    $pipes = [];
+                    $process = proc_open([PHP_BINARY, '-r', $worker], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, base_path(), $settings);
+                    $this->assertIsResource($process);
+                    fclose($pipes[0]);
+                    stream_set_timeout($pipes[1], 30);
+                    $processes[] = [$process, $pipes];
+                }
+                foreach ($processes as [, $pipes]) {
+                    $this->assertSame("READY\n", fgets($pipes[1]));
+                }
+                $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+                $outcomes = [];
+                foreach ($processes as [$process, $pipes]) {
+                    $outcomes[] = trim(stream_get_contents($pipes[1]));
+                    $stderr = stream_get_contents($pipes[2]);
+                    fclose($pipes[1]);
+                    fclose($pipes[2]);
+                    $this->assertSame('', $stderr);
+                    $this->assertSame(0, proc_close($process));
+                }
+                $this->assertEqualsCanonicalizing($expected, $outcomes);
+            } finally {
+                $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+            }
+        };
+        $race($environment, ['CREATED', 'REJECTED']);
+        $this->assertSame(1, $this->testConnection->table('overtime_request_sessions')->where('attendance_session_id', $session->id)->count());
+        $requestId = (int) $this->testConnection->table('overtime_requests')->where('attendance_day_id', $day->id)->sole()->id;
+        $environment['TEST_OT_MODE'] = 'decision';
+        $environment['TEST_OT_USER_ID'] = (string) $context['otherUser']->id;
+        $environment['TEST_OT_ROLE_ID'] = (string) $reviewerRole->id;
+        $environment['TEST_OT_ROLE_NAME'] = $reviewerRole->name;
+        $environment['TEST_OT_REQUEST_ID'] = (string) $requestId;
+        $race($environment, ['APPROVED', 'REJECTED']);
+        $this->assertSame(30, (int) $this->testConnection->table('overtime_requests')->where('id', $requestId)->value('approved_minutes'));
     }
 
     public function test_concurrent_overlapping_sessions_are_serialized_by_the_attendance_day_lock(): void
@@ -874,6 +1049,96 @@ class AttendanceFoundationTest extends TestCase
             fn () => $authorization->assertCanViewEmployee($context['user'], $outsideEmployee),
             404,
         );
+    }
+
+    public function test_overtime_submission_uses_multiple_owned_closed_sessions_and_partial_approval_is_scoped(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['overtime.requests.manage-own', 'overtime.requests.review.direct', 'attendance.corrections.manage-own']);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-11-30',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $sessions = [];
+        foreach ([['2026-12-01 00:35:00', '2026-12-01 01:35:00'], ['2026-12-01 02:00:00', '2026-12-01 03:00:00']] as $index => [$in, $out]) {
+            $sessions[] = AttendanceSession::query()->create([
+                'attendance_day_id' => $day->id,
+                'employee_id' => $context['employee']->id,
+                'session_number' => $index + 1,
+                'check_in_at_utc' => $in,
+                'check_in_source' => 'manual_entry',
+                'check_out_at_utc' => $out,
+                'check_out_source' => 'manual_entry',
+                'work_mode' => $index === 0 ? 'office' : 'remote',
+                'office_id' => $index === 0 ? $context['office']->id : null,
+            ]);
+        }
+        $service = app(OvertimeRequestService::class);
+        $input = [
+            'attendance_day_id' => $day->id,
+            'attendance_session_ids' => array_map(fn ($session) => $session->id, $sessions),
+            'requested_minutes' => 100,
+            'reason' => 'Completed urgent assigned work after the regular shift.',
+            'regular_work_summary' => 'Completed assigned tasks during the scheduled shift.',
+            'overtime_work_summary' => 'Resolved the urgent customer issue after the scheduled shift.',
+        ];
+        $this->assertThrowsValidation(fn () => $service->submit($context['user'], array_replace($input, ['regular_work_summary' => '  '])));
+        $request = $service->submit($context['user'], $input);
+        $this->assertSame('submitted', $request->status);
+        $this->assertSame(120, $request->eligible_minutes);
+        $this->assertSame(2, $this->testConnection->table('overtime_request_sessions')->where('overtime_request_id', $request->id)->count());
+        $report = $request->latestWorkReport;
+        $this->assertSame($input['regular_work_summary'], $report->regular_work_summary);
+        $this->assertSame($input['overtime_work_summary'], $report->work_summary);
+        $this->assertSame(120, $report->reported_minutes);
+        $ownerRequest = Request::create('/api/v1/overtime/me/requests', 'GET');
+        $ownerRequest->setUserResolver(fn () => $context['user']);
+        $ownerPayload = json_decode(app(OvertimeRequestController::class)->own($ownerRequest, $service)->getContent(), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame($input['regular_work_summary'], $ownerPayload['data'][0]['regular_work_summary']);
+        $this->assertSame($input['overtime_work_summary'], $ownerPayload['data'][0]['overtime_work_summary']);
+        $this->assertThrowsConflict(fn () => $service->submit($context['user'], $input));
+        $this->assertThrowsHttpStatus(fn () => $service->decide($context['user'], $request->id, 'approved', 100, null), 403);
+        $correction = app(AttendanceCorrectionService::class)->request($context['user'], [
+            'attendance_day_id' => $day->id,
+            'attendance_session_id' => $sessions[0]->id,
+            'boundary' => 'check_out',
+            'action' => 'change',
+            'proposed_at_utc' => '2026-12-01T01:40:00Z',
+            'reason' => 'Review a recorded device boundary after overtime submission.',
+        ]);
+        $this->grantWorkspace($context['otherUser'], ['overtime.requests.review.direct', 'attendance.corrections.review.all']);
+        $this->assertThrowsHttpStatus(fn () => $service->decide($context['otherUser'], $request->id, 'approved', 100, null), 404);
+        $this->assertThrowsConflict(fn () => app(AttendanceCorrectionService::class)->review($context['otherUser'], $correction->id, 'approved'));
+
+        $this->testConnection->table('reporting_relationships')->insert([
+            'employee_id' => $context['employee']->id,
+            'reports_to_employee_id' => $context['otherEmployee']->id,
+            'relationship_type' => 'primary',
+            'status' => 'active',
+            'effective_from' => CarbonImmutable::now('UTC')->subDay(),
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $this->assertSame(1, $service->reviewQueue($context['otherUser'], 20)->total());
+        $reviewRequest = Request::create('/api/v1/overtime/requests/review-queue', 'GET');
+        $reviewRequest->setUserResolver(fn () => $context['otherUser']);
+        $queueResponse = app(OvertimeRequestController::class)->reviewQueue($reviewRequest, $service);
+        $queuePayload = json_decode($queueResponse->getContent(), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame($input['regular_work_summary'], $queuePayload['data'][0]['regular_work_summary']);
+        $this->assertSame($input['overtime_work_summary'], $queuePayload['data'][0]['overtime_work_summary']);
+        $approved = $service->decide($context['otherUser'], $request->id, 'approved', 70, 'Verified the completed work.');
+        $this->assertSame('approved', $approved->status);
+        $this->assertSame(70, $approved->approved_minutes);
+        $this->assertSame($input['overtime_work_summary'], $approved->fresh()->latestWorkReport->work_summary);
+        $this->assertSame(1, $this->testConnection->table('overtime_work_reports')->where('overtime_request_id', $request->id)->count());
+        $this->assertSame(2, $this->testConnection->table('approval_record_history')->where('approval_record_id',
+            $this->testConnection->table('approval_records')->where('request_type', 'overtime_request')->where('request_id', $request->id)->value('id'))->count());
+        $this->assertThrowsConflict(fn () => $service->decide($context['otherUser'], $request->id, 'approved', 80, null));
+        $this->assertThrowsConflict(fn () => app(AttendanceCorrectionService::class)->review($context['otherUser'], $correction->id, 'approved'));
+        $this->assertQueryFails(fn () => $this->testConnection->table('overtime_requests')->where('id', $request->id)->update(['approved_minutes' => 121]));
     }
 
     private function createContext(): array
