@@ -1,0 +1,86 @@
+<?php
+
+namespace App\Http\Middleware;
+
+use App\Models\User;
+use App\Services\Employees\AuthenticationSecurityAudit;
+use App\Services\Employees\MfaSessionVerifier;
+use App\Services\Employees\WfhEligibilityResolver;
+use Carbon\CarbonImmutable;
+use Closure;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Laravel\Sanctum\TransientToken;
+use Symfony\Component\HttpFoundation\Response;
+
+class EnsureAccountIsEligible
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        $authenticatedUser = $request->user();
+
+        if (
+            ! ($authenticatedUser instanceof User)
+            || ! ($authenticatedUser->currentAccessToken() instanceof TransientToken)
+        ) {
+            return response()->json(['message' => 'Unauthenticated.'], 401);
+        }
+
+        $session = $request->hasSession() ? $request->session() : Auth::guard('web')->getSession();
+
+        $user = User::query()->with('employee')->find($authenticatedUser->getAuthIdentifier());
+
+        if ($user === null || ! $user->canCompleteAuthentication()) {
+            Auth::guard('web')->logout();
+
+            $session->invalidate();
+            $session->regenerateToken();
+
+            return response()->json(['message' => 'Unauthenticated.'], 401);
+        }
+
+        $mfaProof = $session->get('auth.mfa_verified');
+        if ($user->two_factor_confirmed_at !== null) {
+            $mfaValid = app(MfaSessionVerifier::class)->matches($user, $mfaProof);
+        } else {
+            $mfaValid = $mfaProof === null;
+        }
+
+        if (! $mfaValid) {
+            Auth::guard('web')->logout();
+            $session->invalidate();
+            $session->regenerateToken();
+
+            return response()->json(['message' => 'Unauthenticated.'], 401);
+        }
+
+        if ($session->has('auth.wfh_exempt')) {
+            $valid = false;
+            try {
+                $valid = $session->get('auth.wfh_exempt') === $user->id
+                    && $user->employee !== null
+                    && app(WfhEligibilityResolver::class)->isEligible($user->employee, CarbonImmutable::now('UTC'));
+            } catch (\Throwable) {
+                // Eligibility failures deny access.
+            }
+
+            if (! $valid) {
+                try {
+                    app(AuthenticationSecurityAudit::class)->record($user, 'auth.wfh_exemption_invalidated');
+                } catch (\Throwable) {
+                    // Session invalidation still takes priority.
+                }
+
+                Auth::guard('web')->logout();
+                $session->invalidate();
+                $session->regenerateToken();
+
+                return response()->json(['message' => 'Unauthenticated.'], 401);
+            }
+        }
+
+        $request->setUserResolver(static fn (?string $guard = null): User => $user);
+
+        return $next($request);
+    }
+}

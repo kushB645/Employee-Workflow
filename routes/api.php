@@ -1,0 +1,184 @@
+<?php
+
+use App\Http\Controllers\Api\V1\AttendanceCorrectionController;
+use App\Http\Controllers\Api\V1\AttendanceQueryController;
+use App\Http\Controllers\Api\V1\AttendanceReconciliationController;
+use App\Http\Controllers\Api\V1\AttendanceSessionController;
+use App\Http\Controllers\Api\V1\BiometricDeviceIngestionController;
+use App\Http\Controllers\Api\V1\BiometricManagementController;
+use App\Http\Controllers\Api\V1\EmployeeInvitationActivationController;
+use App\Http\Controllers\Api\V1\EmployeeInvitationController;
+use App\Http\Controllers\Api\V1\EmployeeWfhRequestController;
+use App\Http\Controllers\Api\V1\MeController;
+use App\Http\Controllers\Api\V1\MfaController;
+use App\Http\Controllers\Api\V1\OrganizationCatalogController;
+use App\Http\Controllers\Api\V1\OrganizationStructureController;
+use App\Http\Controllers\Api\V1\ShiftScheduleController;
+use App\Http\Controllers\Api\V1\WorkspaceController;
+use Illuminate\Support\Facades\Route;
+
+Route::post('/v1/invitations/activate', [EmployeeInvitationActivationController::class, 'store'])
+    ->middleware('throttle:10,1')
+    ->name('api.v1.invitations.activate');
+
+Route::post('/v1/device-ingestion/biometric/batches', [BiometricDeviceIngestionController::class, 'store'])
+    ->middleware('biometric.device')
+    ->name('api.v1.device-ingestion.biometric.batches.store');
+
+Route::prefix('v1')
+    ->middleware(['auth:sanctum', 'account.eligible', 'workspace.context'])
+    ->group(function (): void {
+        Route::get('/me', MeController::class)->name('api.v1.me');
+
+        Route::post('/attendance/work-sessions', [AttendanceSessionController::class, 'start'])
+            ->middleware('throttle:10,1')->name('api.v1.attendance.sessions.start');
+        Route::post('/attendance/work-sessions/{session}/end', [AttendanceSessionController::class, 'end'])
+            ->whereNumber('session')->middleware('throttle:10,1')->name('api.v1.attendance.sessions.end');
+        Route::post('/attendance/work-sessions/{session}/breaks', [AttendanceSessionController::class, 'startBreak'])
+            ->whereNumber('session')->middleware('throttle:10,1')->name('api.v1.attendance.breaks.start');
+        Route::post('/attendance/work-sessions/{session}/breaks/{break}/end', [AttendanceSessionController::class, 'endBreak'])
+            ->whereNumber('session')->whereNumber('break')->middleware('throttle:10,1')->name('api.v1.attendance.breaks.end');
+
+        Route::get('/attendance/me/days', [AttendanceQueryController::class, 'ownHistory'])->name('api.v1.attendance.me.days');
+        Route::get('/attendance/me/summary', [AttendanceQueryController::class, 'ownSummary'])->name('api.v1.attendance.me.summary');
+        Route::get('/attendance/employees/{employee}/days', [AttendanceQueryController::class, 'history'])
+            ->whereNumber('employee')->name('api.v1.attendance.employees.days');
+        Route::get('/attendance/employees/{employee}/summary', [AttendanceQueryController::class, 'summary'])
+            ->whereNumber('employee')->name('api.v1.attendance.employees.summary');
+        Route::get('/attendance/employees/{employee}/export', [AttendanceQueryController::class, 'export'])
+            ->whereNumber('employee')->middleware('throttle:5,1')->name('api.v1.attendance.employees.export');
+
+        Route::get('/attendance/me/corrections', [AttendanceCorrectionController::class, 'index'])
+            ->name('api.v1.attendance.corrections.own');
+        Route::post('/attendance/corrections', [AttendanceCorrectionController::class, 'store'])
+            ->middleware('throttle:10,1')->name('api.v1.attendance.corrections.store');
+        Route::get('/attendance/corrections/review-queue', [AttendanceCorrectionController::class, 'reviewQueue'])
+            ->name('api.v1.attendance.corrections.review-queue');
+        Route::post('/attendance/corrections/{correction}/decision', [AttendanceCorrectionController::class, 'decide'])
+            ->whereNumber('correction')->middleware('throttle:20,1')->name('api.v1.attendance.corrections.decide');
+        Route::post('/attendance/days/{day}/reconcile', [AttendanceReconciliationController::class, 'store'])
+            ->whereNumber('day')->middleware('throttle:10,1')->name('api.v1.attendance.days.reconcile');
+
+        Route::get('/me/workspaces', [WorkspaceController::class, 'index'])->name('api.v1.me.workspaces');
+        Route::get('/me/workspace', [WorkspaceController::class, 'active'])->name('api.v1.me.workspace.active');
+        Route::put('/me/workspace', [WorkspaceController::class, 'update'])
+            ->middleware('throttle:10,1')->block(10, 10)->name('api.v1.me.workspace.switch');
+
+        Route::get('/biometric/devices', [BiometricManagementController::class, 'indexDevices'])->name('api.v1.biometric.devices.index');
+        Route::post('/biometric/devices', [BiometricManagementController::class, 'storeDevice'])
+            ->middleware('throttle:20,1')->name('api.v1.biometric.devices.store');
+        Route::get('/biometric/devices/{device}', [BiometricManagementController::class, 'showDevice'])
+            ->whereNumber('device')->name('api.v1.biometric.devices.show');
+        Route::get('/biometric/devices/{device}/history', [BiometricManagementController::class, 'deviceHistory'])
+            ->whereNumber('device')->name('api.v1.biometric.devices.history');
+        Route::patch('/biometric/devices/{device}', [BiometricManagementController::class, 'updateDevice'])
+            ->whereNumber('device')->middleware('throttle:30,1')->name('api.v1.biometric.devices.update');
+        Route::post('/biometric/devices/{device}/archive', [BiometricManagementController::class, 'archiveDevice'])
+            ->whereNumber('device')->middleware('throttle:10,1')->name('api.v1.biometric.devices.archive');
+        Route::post('/biometric/devices/{device}/credentials/rotate', [BiometricManagementController::class, 'rotateCredential'])
+            ->whereNumber('device')->middleware('throttle:5,1')->name('api.v1.biometric.devices.credentials.rotate');
+        Route::delete('/biometric/devices/{device}/credentials', [BiometricManagementController::class, 'revokeCredentials'])
+            ->whereNumber('device')->middleware('throttle:5,1')->name('api.v1.biometric.devices.credentials.revoke');
+
+        Route::get('/biometric/devices/{device}/employee-mappings', [BiometricManagementController::class, 'mappingHistory'])
+            ->whereNumber('device')->name('api.v1.biometric.devices.mappings.index');
+        Route::post('/biometric/devices/{device}/employee-mappings', [BiometricManagementController::class, 'assignMapping'])
+            ->whereNumber('device')->middleware('throttle:20,1')->name('api.v1.biometric.devices.mappings.store');
+        Route::post('/biometric/employee-mappings/{mapping}/cancel', [BiometricManagementController::class, 'cancelMapping'])
+            ->whereNumber('mapping')->middleware('throttle:20,1')->name('api.v1.biometric.mappings.cancel');
+        Route::post('/biometric/devices/{device}/attendance-imports/preview', [BiometricManagementController::class, 'previewImport'])
+            ->whereNumber('device')->middleware('throttle:10,1')->name('api.v1.biometric.imports.preview');
+        Route::post('/biometric/devices/{device}/attendance-imports/confirm', [BiometricManagementController::class, 'confirmImport'])
+            ->whereNumber('device')->middleware('throttle:10,1')->name('api.v1.biometric.imports.confirm');
+        Route::get('/biometric/devices/{device}/ingestion-batches', [BiometricManagementController::class, 'indexBatches'])
+            ->whereNumber('device')->name('api.v1.biometric.batches.index');
+        Route::get('/biometric/ingestion-batches/{batch}', [BiometricManagementController::class, 'showBatch'])
+            ->whereNumber('batch')->name('api.v1.biometric.batches.show');
+
+        Route::prefix('/me/mfa')->name('api.v1.me.mfa.')->middleware('throttle:mfa-sensitive')->group(function (): void {
+            Route::get('/', [MfaController::class, 'status'])->name('status');
+            Route::post('/enrollment', [MfaController::class, 'enroll'])->name('enroll');
+            Route::post('/enrollment/confirm', [MfaController::class, 'confirm'])->name('confirm');
+            Route::post('/recovery-codes', [MfaController::class, 'regenerateRecoveryCodes'])->name('recovery-codes');
+            Route::delete('/', [MfaController::class, 'disable'])->name('disable');
+        });
+
+        Route::post('/employee-invitations', [EmployeeInvitationController::class, 'store'])
+            ->middleware('throttle:10,1')->name('api.v1.employee-invitations.store');
+        Route::post('/employee-invitations/{invitation}/cancel', [EmployeeInvitationController::class, 'cancel'])
+            ->middleware('throttle:10,1')->whereNumber('invitation')->name('api.v1.employee-invitations.cancel');
+        Route::post('/employee-invitations/{invitation}/reissue', [EmployeeInvitationController::class, 'reissue'])
+            ->middleware('throttle:10,1')->whereNumber('invitation')->name('api.v1.employee-invitations.reissue');
+
+        Route::get('/shifts', [ShiftScheduleController::class, 'indexShifts'])->name('api.v1.shifts.index');
+        Route::post('/shifts', [ShiftScheduleController::class, 'storeShift'])->middleware('throttle:30,1')->name('api.v1.shifts.store');
+        Route::get('/shifts/{shift}', [ShiftScheduleController::class, 'showShift'])->whereNumber('shift')->name('api.v1.shifts.show');
+        Route::patch('/shifts/{shift}', [ShiftScheduleController::class, 'updateShift'])->whereNumber('shift')->middleware('throttle:30,1')->name('api.v1.shifts.update');
+        Route::post('/shifts/{shift}/publish', [ShiftScheduleController::class, 'publishShift'])->whereNumber('shift')->middleware('throttle:20,1')->name('api.v1.shifts.publish');
+        Route::post('/shifts/{shift}/archive', [ShiftScheduleController::class, 'archiveShift'])->whereNumber('shift')->middleware('throttle:20,1')->name('api.v1.shifts.archive');
+
+        Route::get('/work-schedules', [ShiftScheduleController::class, 'indexSchedules'])->name('api.v1.work-schedules.index');
+        Route::post('/work-schedules', [ShiftScheduleController::class, 'storeSchedule'])->middleware('throttle:30,1')->name('api.v1.work-schedules.store');
+        Route::get('/work-schedules/{schedule}', [ShiftScheduleController::class, 'showSchedule'])->whereNumber('schedule')->name('api.v1.work-schedules.show');
+        Route::patch('/work-schedules/{schedule}', [ShiftScheduleController::class, 'updateSchedule'])->whereNumber('schedule')->middleware('throttle:30,1')->name('api.v1.work-schedules.update');
+        Route::put('/work-schedules/{schedule}/days/{dayOfWeek}', [ShiftScheduleController::class, 'setScheduleDay'])->whereNumber('schedule')->whereNumber('dayOfWeek')->middleware('throttle:30,1')->name('api.v1.work-schedules.days.update');
+        Route::post('/work-schedules/{schedule}/publish', [ShiftScheduleController::class, 'publishSchedule'])->whereNumber('schedule')->middleware('throttle:20,1')->name('api.v1.work-schedules.publish');
+        Route::post('/work-schedules/{schedule}/archive', [ShiftScheduleController::class, 'archiveSchedule'])->whereNumber('schedule')->middleware('throttle:20,1')->name('api.v1.work-schedules.archive');
+
+        Route::post('/shift-assignments/bulk', [ShiftScheduleController::class, 'storeBulkAssignments'])->middleware('throttle:10,1')->name('api.v1.shift-assignments.bulk');
+        Route::get('/employees/{employee}/shift-assignments', [ShiftScheduleController::class, 'assignmentHistory'])->whereNumber('employee')->name('api.v1.employees.shift-assignments.index');
+        Route::post('/employees/{employee}/shift-assignments', [ShiftScheduleController::class, 'storeAssignment'])->whereNumber('employee')->middleware('throttle:20,1')->name('api.v1.employees.shift-assignments.store');
+        Route::get('/employees/{employee}/resolved-schedule', [ShiftScheduleController::class, 'resolveEmployeeSchedule'])->whereNumber('employee')->name('api.v1.employees.resolved-schedule');
+        Route::post('/shift-assignments/{assignment}/cancel', [ShiftScheduleController::class, 'cancelAssignment'])->whereNumber('assignment')->middleware('throttle:20,1')->name('api.v1.shift-assignments.cancel');
+        Route::post('/shift-assignments/{assignment}/replace', [ShiftScheduleController::class, 'replaceAssignment'])->whereNumber('assignment')->middleware('throttle:20,1')->name('api.v1.shift-assignments.replace');
+
+        Route::get('/wfh-requests', [EmployeeWfhRequestController::class, 'index'])
+            ->middleware('permission:wfh.requests.manage-own')->name('api.v1.wfh-requests.index');
+        Route::post('/wfh-requests', [EmployeeWfhRequestController::class, 'store'])
+            ->middleware(['permission:wfh.requests.manage-own', 'throttle:10,1'])->name('api.v1.wfh-requests.store');
+        Route::get('/reporting/wfh-requests', [EmployeeWfhRequestController::class, 'reportingIndex'])
+            ->middleware('permission:wfh.requests.decide')->name('api.v1.wfh-requests.reporting-index');
+        Route::post('/wfh-requests/{wfhRequest}/approve', [EmployeeWfhRequestController::class, 'approve'])
+            ->middleware(['permission:wfh.requests.decide', 'throttle:20,1'])->whereNumber('wfhRequest')->name('api.v1.wfh-requests.approve');
+        Route::post('/wfh-requests/{wfhRequest}/reject', [EmployeeWfhRequestController::class, 'reject'])
+            ->middleware(['permission:wfh.requests.decide', 'throttle:20,1'])->whereNumber('wfhRequest')->name('api.v1.wfh-requests.reject');
+        Route::post('/wfh-requests/{wfhRequest}/cancel', [EmployeeWfhRequestController::class, 'cancel'])
+            ->middleware(['permission:wfh.requests.manage-own', 'throttle:10,1'])->whereNumber('wfhRequest')->name('api.v1.wfh-requests.cancel');
+        Route::post('/wfh-requests/{wfhRequest}/revoke', [EmployeeWfhRequestController::class, 'revoke'])
+            ->middleware(['permission:wfh.requests.decide', 'throttle:20,1'])->whereNumber('wfhRequest')->name('api.v1.wfh-requests.revoke');
+
+        foreach (['departments', 'designations', 'offices', 'teams'] as $resource) {
+            Route::get('/organization/'.$resource, [OrganizationCatalogController::class, 'index'])
+                ->defaults('resource', $resource)->name('api.v1.organization.'.$resource.'.index');
+            Route::post('/organization/'.$resource, [OrganizationCatalogController::class, 'store'])
+                ->defaults('resource', $resource)->middleware('throttle:30,1')->name('api.v1.organization.'.$resource.'.store');
+            Route::patch('/organization/'.$resource.'/{id}', [OrganizationCatalogController::class, 'update'])
+                ->defaults('resource', $resource)->whereNumber('id')->middleware('throttle:30,1')->name('api.v1.organization.'.$resource.'.update');
+            Route::delete('/organization/'.$resource.'/{id}', [OrganizationCatalogController::class, 'archive'])
+                ->defaults('resource', $resource)->whereNumber('id')->middleware('throttle:10,1')->name('api.v1.organization.'.$resource.'.archive');
+        }
+
+        Route::get('/organization/teams/{team}/members', [OrganizationStructureController::class, 'teamMembers'])
+            ->whereNumber('team')->name('api.v1.organization.teams.members');
+        Route::post('/organization/teams/{team}/members', [OrganizationStructureController::class, 'assignTeamMember'])
+            ->whereNumber('team')->middleware('throttle:30,1')->name('api.v1.organization.teams.members.assign');
+        Route::get('/organization/teams/{team}/leader', [OrganizationStructureController::class, 'currentTeamLeader'])
+            ->whereNumber('team')->name('api.v1.organization.teams.leader');
+        Route::get('/organization/teams/{team}/leadership-history', [OrganizationStructureController::class, 'teamLeadershipHistory'])
+            ->whereNumber('team')->name('api.v1.organization.teams.leadership-history');
+        Route::post('/organization/teams/{team}/leader-assignments', [OrganizationStructureController::class, 'assignTeamLeader'])
+            ->whereNumber('team')->middleware('throttle:20,1')->name('api.v1.organization.teams.leader-assignments.store');
+        Route::post('/organization/teams/{team}/leader-assignments/{assignment}/remove', [OrganizationStructureController::class, 'removeTeamLeader'])
+            ->whereNumber('team')->whereNumber('assignment')->middleware('throttle:20,1')
+            ->name('api.v1.organization.teams.leader-assignments.remove');
+        Route::post('/organization/employees/{employee}/team-transfers', [OrganizationStructureController::class, 'transferTeamMember'])
+            ->whereNumber('employee')->middleware('throttle:20,1')->name('api.v1.organization.employees.team-transfer');
+        Route::get('/organization/employees/{employee}/team-history', [OrganizationStructureController::class, 'teamHistory'])
+            ->whereNumber('employee')->name('api.v1.organization.employees.team-history');
+        Route::post('/organization/reporting-relationships', [OrganizationStructureController::class, 'assignReportingRelationship'])
+            ->middleware('throttle:20,1')->name('api.v1.organization.reporting-relationships.store');
+        Route::get('/organization/employees/{employee}/reporting-history', [OrganizationStructureController::class, 'reportingHistory'])
+            ->whereNumber('employee')->name('api.v1.organization.employees.reporting-history');
+        Route::get('/organization/chart', [OrganizationStructureController::class, 'organizationChart'])
+            ->name('api.v1.organization.chart');
+    });

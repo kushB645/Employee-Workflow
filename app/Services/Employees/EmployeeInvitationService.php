@@ -7,9 +7,12 @@ use App\Models\EmployeeInvitation;
 use App\Models\User;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rules\Password;
 use Illuminate\Validation\ValidationException;
 
@@ -22,8 +25,10 @@ class EmployeeInvitationService
         $now = CarbonImmutable::now('UTC');
         $expiry = CarbonImmutable::instance($expiresAt)->utc();
 
-        if ($expiry->lessThanOrEqualTo($now) || $expiry->greaterThan($now->addDays(7))) {
-            throw ValidationException::withMessages(['expires_at' => 'Invitation expiry must be within seven days.']);
+        $expiryLimitMinutes = max(1, (int) config('auth.employee_invitation_expire_minutes', 10080));
+
+        if ($expiry->lessThanOrEqualTo($now) || $expiry->greaterThan($now->addMinutes($expiryLimitMinutes))) {
+            throw ValidationException::withMessages(['expires_at' => 'Invitation expiry exceeds the configured limit.']);
         }
 
         return DB::transaction(function () use ($issuer, $employeeId, $expiry, $now): array {
@@ -32,8 +37,11 @@ class EmployeeInvitationService
             $employeeIdentity = Employee::query()->whereKey($employeeId)->firstOrFail();
             $user = User::query()->whereKey($employeeIdentity->user_id)->lockForUpdate()->firstOrFail();
             $employee = Employee::query()->whereKey($employeeId)->lockForUpdate()->firstOrFail();
+            $this->authorizeIssuer($currentIssuer, $employee);
 
-            if ($employee->user_id !== $user->id || $employee->status !== 'active' || $user->account_status !== 'pending') {
+            if ($employee->user_id !== $user->id || $employee->status !== 'active' || $employee->archived_at !== null
+                || $employee->employment_ended_at !== null || $user->account_status !== 'pending'
+                || $user->email_verified_at !== null) {
                 throw ValidationException::withMessages(['employee' => 'Employee is not eligible for invitation.']);
             }
 
@@ -42,14 +50,15 @@ class EmployeeInvitationService
             }
 
             EmployeeInvitation::query()->where('user_id', $user->id)->where('status', 'pending')
-                ->lockForUpdate()->get()->each(function (EmployeeInvitation $prior) use ($now): void {
+                ->lockForUpdate()->get()->each(function (EmployeeInvitation $prior) use ($now, $currentIssuer): void {
                     $prior->status = 'cancelled';
                     $prior->cancelled_at = $now;
                     $prior->save();
+                    $this->recordAudit($currentIssuer->id, 'invitation.invalidated', $prior->id, ['status' => 'pending'], ['status' => 'cancelled']);
                 });
 
             $token = bin2hex(random_bytes(32));
-            $invitation = EmployeeInvitation::query()->create([
+            $invitation = new EmployeeInvitation([
                 'employee_id' => $employee->id,
                 'user_id' => $user->id,
                 'issued_by_user_id' => $currentIssuer->id,
@@ -57,6 +66,9 @@ class EmployeeInvitationService
                 'token_hash' => hash('sha256', $token),
                 'expires_at' => $expiry,
             ]);
+            $invitation->status = 'pending';
+            $invitation->save();
+            $this->recordAudit($currentIssuer->id, 'invitation.issued', $invitation->id, null, ['status' => 'pending']);
 
             return ['invitation' => $invitation, 'token' => $token];
         }, 3);
@@ -71,7 +83,15 @@ class EmployeeInvitationService
             $this->authorizeIssuer($currentIssuer);
             $identity = EmployeeInvitation::query()->whereKey($invitationId)->firstOrFail();
             User::query()->whereKey($identity->user_id)->lockForUpdate()->firstOrFail();
+            $employee = Employee::query()->whereKey($identity->employee_id)->lockForUpdate()->firstOrFail();
+            $this->authorizeIssuer($currentIssuer, $employee);
             $invitation = EmployeeInvitation::query()->whereKey($invitationId)->lockForUpdate()->firstOrFail();
+
+            try {
+                Gate::forUser($currentIssuer)->authorize('cancel', $invitation);
+            } catch (AuthorizationException) {
+                throw ValidationException::withMessages(['employee' => 'Invitation is outside the issuer scope.']);
+            }
 
             if ($invitation->status !== 'pending') {
                 throw ValidationException::withMessages(['invitation' => 'Invitation is no longer pending.']);
@@ -80,6 +100,7 @@ class EmployeeInvitationService
             $invitation->status = 'cancelled';
             $invitation->cancelled_at = CarbonImmutable::now('UTC');
             $invitation->save();
+            $this->recordAudit($currentIssuer->id, 'invitation.cancelled', $invitation->id, ['status' => 'pending'], ['status' => 'cancelled']);
 
             return $invitation->refresh();
         }, 3);
@@ -92,7 +113,7 @@ class EmployeeInvitationService
         }
 
         Validator::make(['password' => $password], [
-            'password' => ['required', Password::min(12)->mixedCase()->letters()->numbers()->symbols()],
+            'password' => ['required', 'string', 'max:255', Password::min(12)->mixedCase()->letters()->numbers()->symbols()],
         ])->validate();
 
         $tokenHash = hash('sha256', $token);
@@ -111,7 +132,8 @@ class EmployeeInvitationService
             if ($user === null || $employee === null || $invitation->status !== 'pending'
                 || $invitation->expires_at->lessThanOrEqualTo($now)
                 || $employee->user_id !== $user->id || $employee->status !== 'active'
-                || $user->account_status !== 'pending'
+                || $employee->archived_at !== null || $employee->employment_ended_at !== null
+                || $user->account_status !== 'pending' || $user->email_verified_at !== null
                 || mb_strtolower($user->email) !== $invitation->recipient_email) {
                 throw ValidationException::withMessages(['invitation' => 'Invalid or expired invitation.']);
             }
@@ -122,20 +144,84 @@ class EmployeeInvitationService
             $user->temporary_password_expires_at = null;
             $user->password_changed_at = $now;
             $user->email_verified_at = $now;
+            $user->remember_token = Str::random(60);
             $user->save();
+
+            DB::connection(config('session.connection'))
+                ->table(config('session.table', 'sessions'))
+                ->where('user_id', $user->id)
+                ->delete();
+            $user->tokens()->delete();
 
             $invitation->status = 'accepted';
             $invitation->accepted_at = $now;
             $invitation->save();
+            $this->recordAudit($user->id, 'invitation.accepted', $invitation->id, ['status' => 'pending'], ['status' => 'accepted']);
 
             return $invitation->refresh();
         }, 3);
     }
 
-    private function authorizeIssuer(User $issuer): void
+    /** @return array{invitation: EmployeeInvitation, token: string} */
+    public function reissue(User $issuer, int $invitationId, CarbonInterface $expiresAt): array
     {
-        if ($issuer->account_status !== 'active' || $issuer->trashed() || ! $issuer->can('employees.invite')) {
+        $identity = EmployeeInvitation::query()->whereKey($invitationId)->firstOrFail();
+        $this->authorizeIssuer($issuer);
+
+        return DB::transaction(function () use ($issuer, $identity, $expiresAt): array {
+            $currentIssuer = User::query()->whereKey($issuer->id)->lockForUpdate()->firstOrFail();
+            $this->authorizeIssuer($currentIssuer);
+            User::query()->whereKey($identity->user_id)->lockForUpdate()->firstOrFail();
+            $employee = Employee::query()->whereKey($identity->employee_id)->lockForUpdate()->firstOrFail();
+            $this->authorizeIssuer($currentIssuer, $employee);
+            $invitation = EmployeeInvitation::query()->whereKey($identity->id)->lockForUpdate()->firstOrFail();
+
+            try {
+                Gate::forUser($currentIssuer)->authorize('reissue', $invitation);
+            } catch (AuthorizationException) {
+                throw ValidationException::withMessages(['employee' => 'Invitation is outside the issuer scope.']);
+            }
+
+            if ($invitation->status !== 'pending') {
+                throw ValidationException::withMessages(['invitation' => 'Invitation is no longer pending.']);
+            }
+
+            return $this->issue($currentIssuer, $invitation->employee_id, $expiresAt);
+        }, 3);
+    }
+
+    private function authorizeIssuer(User $issuer, ?Employee $employee = null): void
+    {
+        if (
+            (! $issuer->canAuthenticate() && ! app(MfaSessionVerifier::class)->currentSessionMatches($issuer))
+            || ! app(EmployeeScopedAuthorization::class)->hasPermission($issuer, 'employees.invite')
+            || ! in_array(app(WorkspaceContext::class)->activeRoleName($issuer), ['Admin', 'Manager'], true)
+        ) {
             throw ValidationException::withMessages(['issuer' => 'Invitation issuer is not authorized.']);
         }
+
+        if ($employee === null) {
+            return;
+        }
+
+        try {
+            Gate::forUser($issuer)->authorize('issue', [EmployeeInvitation::class, $employee]);
+        } catch (AuthorizationException) {
+            throw ValidationException::withMessages(['employee' => 'Employee is outside the issuer scope.']);
+        }
+    }
+
+    /** @param array<string, mixed>|null $before @param array<string, mixed> $after */
+    private function recordAudit(int $actorId, string $action, int $invitationId, ?array $before, array $after): void
+    {
+        DB::table('audit_logs')->insert([
+            'actor_user_id' => $actorId,
+            'action' => $action,
+            'entity_type' => 'employee_invitation',
+            'entity_id' => $invitationId,
+            'before_state' => $before === null ? null : json_encode($before, JSON_THROW_ON_ERROR),
+            'after_state' => json_encode($after, JSON_THROW_ON_ERROR),
+            'occurred_at_utc' => CarbonImmutable::now('UTC'),
+        ]);
     }
 }

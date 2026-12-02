@@ -13,11 +13,21 @@ use App\Models\Employee;
 use App\Models\Office;
 use App\Models\Shift;
 use App\Models\User;
+use App\Services\Attendance\AttendanceAuthorization;
+use App\Services\Attendance\AttendanceCorrectionService;
+use App\Services\Attendance\AttendanceReconciliationService;
+use App\Services\Attendance\AttendanceService;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use PDO;
+use Spatie\Permission\Models\Permission;
+use Spatie\Permission\Models\Role;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Tests\TestCase;
 
 class AttendanceFoundationTest extends TestCase
@@ -77,13 +87,37 @@ class AttendanceFoundationTest extends TestCase
 
         $this->assertSame($settings['database'], $identity->schema_name);
         $this->assertNotSame('eev_workforce', $identity->schema_name, 'Aiven must never be used for synthetic test records.');
-        $this->assertNotSame('eev_app', explode('@', $identity->account_name)[0]);
+        $this->assertSame('eev_test_runner', explode('@', $identity->account_name)[0]);
+        $version = $this->testConnection->selectOne('SELECT VERSION() AS version');
+        $this->assertStringStartsWith('8.4.13', (string) $version->version);
+        $schemaSettings = $this->testConnection->selectOne('SELECT @@character_set_database AS charset, @@collation_database AS collation, @@default_storage_engine AS engine');
+        $this->assertSame('utf8mb4', $schemaSettings->charset);
+        $this->assertSame('utf8mb4_unicode_ci', $schemaSettings->collation);
+        $this->assertSame('InnoDB', $schemaSettings->engine);
         $cipher = $this->testConnection->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'");
         $this->assertNotEmpty($cipher->Value ?? null, 'The isolated MySQL test connection must use verified TLS.');
 
-        foreach (['attendance_days', 'attendance_sessions', 'attendance_correction_requests', 'biometric_attendance_punches'] as $table) {
+        foreach (['attendance_days', 'attendance_sessions', 'attendance_correction_requests', 'attendance_break_sessions', 'attendance_location_records', 'attendance_reconciliations', 'biometric_attendance_punches'] as $table) {
             $this->assertTrue(Schema::connection('attendance_test')->hasTable($table));
         }
+        $tableCount = $this->testConnection->table('information_schema.tables')
+            ->where('table_schema', $settings['database'])
+            ->where('table_type', 'BASE TABLE')
+            ->count();
+        $this->assertSame(122, $tableCount);
+        $migrationCount = $this->testConnection->table('migrations')->count();
+        $this->assertSame(42, $migrationCount);
+
+        $grants = $this->testConnection->select('SHOW GRANTS');
+        $grantText = implode("\n", array_map(static fn (object $grant): string => (string) array_values((array) $grant)[0], $grants));
+        $this->assertStringContainsString('eev_workforce_test', $grantText);
+        $this->assertStringNotContainsString('GRANT OPTION', strtoupper($grantText));
+        $globalGrants = array_filter(
+            array_map(static fn (object $grant): string => (string) array_values((array) $grant)[0], $grants),
+            static fn (string $grant): bool => str_contains($grant, 'ON *.*'),
+        );
+        $this->assertCount(1, $globalGrants);
+        $this->assertStringContainsString('GRANT USAGE ON *.*', reset($globalGrants));
 
         $this->testConnection->beginTransaction();
     }
@@ -399,6 +433,449 @@ class AttendanceFoundationTest extends TestCase
         $this->assertSame(1, AttendanceSession::query()->where('attendance_day_id', $day->id)->count());
     }
 
+    public function test_work_session_start_requires_current_location_and_rejects_duplicate_checkin(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.sessions.manage-own']);
+        $this->testConnection->table('approved_work_locations')->insert([
+            'office_id' => $context['office']->id,
+            'employee_id' => null,
+            'approved_by_user_id' => $context['user']->id,
+            'name' => 'Attendance test office geofence',
+            'location_type' => 'office',
+            'latitude' => 12.9716,
+            'longitude' => 77.5946,
+            'geofence_radius_meters' => 250,
+            'effective_from' => '2026-12-01',
+            'effective_to' => null,
+            'status' => 'approved',
+            'approved_at_utc' => '2026-12-01 00:00:00',
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 08:00:00', 'UTC'));
+        $request = Request::create('/api/v1/attendance/work-sessions', 'POST');
+
+        try {
+            $this->assertThrowsValidation(fn () => app(AttendanceService::class)->start(
+                $context['user'],
+                $request,
+                ['work_mode' => 'office', 'office_id' => $context['office']->id],
+            ));
+
+            $data = [
+                'work_mode' => 'office',
+                'office_id' => $context['office']->id,
+                'location' => [
+                    'latitude' => 12.9716,
+                    'longitude' => 77.5946,
+                    'accuracy_meters' => 10.0,
+                    'captured_at' => '2026-12-02T08:00:00Z',
+                ],
+            ];
+            $session = app(AttendanceService::class)->start($context['user'], $request, $data);
+
+            $this->assertSame('manual_entry', $session->check_in_source);
+            $this->assertSame('verified', $this->testConnection->table('attendance_location_records')
+                ->where('attendance_session_id', $session->getKey())
+                ->value('verification_status'));
+            $this->assertSame(1, $this->testConnection->table('attendance_location_records')
+                ->where('attendance_session_id', $session->getKey())->count());
+
+            $this->assertThrowsConflict(fn () => app(AttendanceService::class)->start($context['user'], $request, $data));
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_active_wfh_approval_exempts_location_and_revocation_immediately_reinstates_requirement(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.sessions.manage-own']);
+        CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 08:00:00', 'UTC'));
+        $wfhRequestId = $this->testConnection->table('employee_wfh_requests')->insertGetId([
+            'employee_id' => $context['employee']->id,
+            'requested_by_user_id' => $context['user']->id,
+            'period_type' => 'full_day',
+            'reason' => 'Isolated attendance WFH exemption test.',
+            'work_timezone' => 'Asia/Kolkata',
+            'starts_at_utc' => '2026-12-02 07:00:00',
+            'ends_at_utc' => '2026-12-02 10:00:00',
+            'status' => 'approved',
+            'requested_at_utc' => '2026-12-01 08:00:00',
+            'decided_by_user_id' => $context['otherUser']->id,
+            'decided_at_utc' => '2026-12-01 09:00:00',
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $attendance = app(AttendanceService::class);
+        $request = Request::create('/api/v1/attendance/work-sessions', 'POST');
+
+        try {
+            $session = $attendance->start($context['user'], $request, ['work_mode' => 'remote']);
+            $this->assertSame('not_provided', $this->testConnection->table('attendance_location_records')
+                ->where('attendance_session_id', $session->getKey())
+                ->value('verification_status'));
+
+            $this->testConnection->table('employee_wfh_requests')->where('id', $wfhRequestId)->update([
+                'status' => 'revoked',
+                'revoked_by_user_id' => $context['otherUser']->id,
+                'revoked_at_utc' => '2026-12-02 08:01:00',
+                'revocation_reason' => 'Revoked for isolated verification.',
+                'updated_at' => '2026-12-02 08:01:00',
+            ]);
+
+            $this->assertThrowsValidation(fn () => $attendance->end(
+                $context['user'],
+                $request,
+                (int) $session->getKey(),
+                [],
+            ));
+            $this->assertNull($session->fresh()->check_out_at_utc);
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_break_sessions_are_serialized_and_end_after_the_start(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.sessions.manage-own']);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-12-02',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-12-02 06:00:00',
+            'check_in_source' => 'manual_entry',
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+        CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:30:00', 'UTC'));
+
+        try {
+            $attendance = app(AttendanceService::class);
+            $break = $attendance->startBreak($context['user'], (int) $session->getKey(), ['break_type' => 'scheduled']);
+            $this->assertSame('active', $break->status);
+            $this->assertThrowsConflict(fn () => $attendance->startBreak(
+                $context['user'],
+                (int) $session->getKey(),
+                ['break_type' => 'unscheduled'],
+            ));
+
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:45:00', 'UTC'));
+            $ended = $attendance->endBreak($context['user'], (int) $session->getKey(), (int) $break->getKey());
+            $this->assertSame('ended', $ended->status);
+            $this->assertSame(900, abs(
+                CarbonImmutable::parse($ended->ended_at_utc)->getTimestamp()
+                - CarbonImmutable::parse($ended->started_at_utc)->getTimestamp(),
+            ));
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_break_and_location_foreign_keys_reject_cross_employee_links_and_invalid_break_state(): void
+    {
+        $context = $this->createContext();
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-12-02',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-12-02 06:00:00',
+            'check_in_source' => 'manual_entry',
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+
+        $this->assertQueryFails(fn () => $this->testConnection->table('attendance_break_sessions')->insert([
+            'attendance_day_id' => $day->id,
+            'attendance_session_id' => $session->id,
+            'employee_id' => $context['otherEmployee']->id,
+            'started_by_user_id' => $context['user']->id,
+            'break_type' => 'scheduled',
+            'started_at_utc' => '2026-12-02 06:15:00',
+            'status' => 'active',
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]));
+        $this->assertQueryFails(fn () => $this->testConnection->table('attendance_break_sessions')->insert([
+            'attendance_day_id' => $day->id,
+            'attendance_session_id' => $session->id,
+            'employee_id' => $context['employee']->id,
+            'started_by_user_id' => $context['user']->id,
+            'break_type' => 'scheduled',
+            'started_at_utc' => '2026-12-02 06:15:00',
+            'status' => 'ended',
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]));
+        $this->assertQueryFails(fn () => $this->testConnection->table('attendance_location_records')->insert([
+            'employee_id' => $context['otherEmployee']->id,
+            'attendance_session_id' => $session->id,
+            'system_access_session_id' => null,
+            'approved_work_location_id' => null,
+            'event_type' => 'attendance_checkin',
+            'captured_at_utc' => '2026-12-02 06:00:00',
+            'verification_status' => 'pending',
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]));
+    }
+
+    public function test_reconciliation_is_idempotent_keeps_sources_separate_and_never_marks_absence(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], [
+            'attendance.reconciliation.run',
+            'attendance.history.view.all',
+        ]);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-11-30',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+
+        $reconciler = app(AttendanceReconciliationService::class);
+        $first = $reconciler->reconcile($context['user'], (int) $day->getKey());
+        $second = $reconciler->reconcile($context['user'], (int) $day->getKey());
+
+        $this->assertSame((int) $first->id, (int) $second->id);
+        $this->assertSame('partial', $second->biometric_status);
+        $this->assertSame('missing', $second->system_session_status);
+        $this->assertSame('missing', $second->tcr_status);
+        $this->assertSame('review_required', $second->result_status);
+        $this->assertSame(1, $this->testConnection->table('attendance_reconciliations')
+            ->where('attendance_day_id', $day->getKey())->count());
+        $this->assertSame(4, $this->testConnection->table('attendance_exceptions')
+            ->where('attendance_day_id', $day->getKey())->count());
+        $this->assertSame(3, $this->testConnection->table('biometric_attendance_punches')
+            ->whereIn('id', [$context['punches'][0], $context['punches'][1], $context['otherPunch']])->count());
+
+        AttendanceSession::query()->create([
+            'attendance_day_id' => $day->getKey(),
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-11-30 16:30:00',
+            'check_in_source' => 'biometric',
+            'check_in_punch_id' => $context['punches'][0],
+            'check_out_at_utc' => '2026-12-01 00:30:00',
+            'check_out_source' => 'biometric',
+            'check_out_punch_id' => $context['punches'][1],
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+        $this->testConnection->table('system_access_sessions')->insert([
+            'employee_id' => $context['employee']->id,
+            'session_fingerprint' => hash('sha256', $this->code('SESSION')),
+            'logged_in_at_utc' => '2026-11-30 16:20:00',
+            'logged_out_at_utc' => '2026-12-01 00:40:00',
+            'status' => 'closed',
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $this->testConnection->table('daily_tcr_reports')->insert([
+            'employee_id' => $context['employee']->id,
+            'submitted_by_user_id' => $context['user']->id,
+            'work_date' => '2026-11-30',
+            'work_timezone' => 'Asia/Kolkata',
+            'version' => 1,
+            'status' => 'submitted',
+            'submitted_at_utc' => '2026-12-01 01:00:00',
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $reconciled = $reconciler->reconcile($context['user'], (int) $day->getKey());
+        $this->assertSame('present', $reconciled->biometric_status);
+        $this->assertSame('present', $reconciled->system_session_status);
+        $this->assertSame('submitted', $reconciled->tcr_status);
+        $this->assertSame('tcr_pending', $reconciled->result_status);
+        $this->assertSame(4, $this->testConnection->table('attendance_exceptions')
+            ->where('attendance_day_id', $day->getKey())
+            ->where('status', 'resolved')
+            ->count());
+    }
+
+    public function test_correction_review_is_scoped_blocks_self_approval_and_preserves_raw_punch_evidence(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.corrections.manage-own']);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-11-30',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-11-30 16:30:00',
+            'check_in_source' => 'biometric',
+            'check_in_punch_id' => $context['punches'][0],
+            'check_out_at_utc' => '2026-12-01 00:30:00',
+            'check_out_source' => 'biometric',
+            'check_out_punch_id' => $context['punches'][1],
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+        $corrections = app(AttendanceCorrectionService::class);
+        $request = $corrections->request($context['user'], [
+            'attendance_day_id' => $day->id,
+            'attendance_session_id' => $session->id,
+            'boundary' => 'check_in',
+            'action' => 'change',
+            'proposed_at_utc' => '2026-11-30T16:40:00Z',
+            'reason' => 'Correct a verified device timestamp variance.',
+        ]);
+
+        $this->assertSame('pending', $request->status);
+        $this->assertSame('2026-11-30 16:30:00.000000', $request->original_at_utc->format('Y-m-d H:i:s.u'));
+        $this->assertSame('2026-11-30 16:30:00.000000', $this->testConnection->table('biometric_attendance_punches')
+            ->where('id', $context['punches'][0])->value('occurred_at_utc'));
+        $this->assertThrowsConflict(fn () => $corrections->request($context['user'], [
+            'attendance_day_id' => $day->id,
+            'attendance_session_id' => $session->id,
+            'boundary' => 'check_in',
+            'action' => 'change',
+            'proposed_at_utc' => '2026-11-30T16:41:00Z',
+            'reason' => 'A duplicate pending correction.',
+        ]));
+        $this->assertThrowsHttpStatus(
+            fn () => $corrections->review($context['user'], (int) $request->getKey(), 'approved'),
+            403,
+        );
+
+        $reviewer = $this->createUser('reviewer');
+        $this->grantWorkspace($reviewer, [
+            'attendance.history.view.all',
+            'attendance.corrections.review.all',
+        ]);
+        $approved = $corrections->review($reviewer, (int) $request->getKey(), 'approved', 'Evidence reviewed.');
+
+        $session->refresh();
+        $this->assertSame('approved', $approved->status);
+        $this->assertSame((int) $reviewer->getKey(), (int) $approved->reviewed_by_user_id);
+        $this->assertSame('2026-11-30 16:40:00.000000', $session->check_in_at_utc->format('Y-m-d H:i:s.u'));
+        $this->assertSame('approved_correction', $session->check_in_source);
+        $this->assertSame((int) $context['punches'][0], (int) $session->check_in_punch_id);
+        $this->assertSame('2026-11-30 16:30:00.000000', $this->testConnection->table('biometric_attendance_punches')
+            ->where('id', $context['punches'][0])->value('occurred_at_utc'));
+        $this->assertSame(1, $this->testConnection->table('audit_logs')
+            ->where('entity_type', 'attendance_correction_request')
+            ->where('entity_id', $request->getKey())
+            ->where('action', 'attendance.correction.approved')
+            ->count());
+        $this->assertThrowsConflict(fn () => $corrections->review($reviewer, (int) $request->getKey(), 'approved'));
+    }
+
+    public function test_team_attendance_scope_requires_an_effective_team_lead_assignment(): void
+    {
+        $context = $this->createContext();
+        $thirdUser = $this->createUser('third');
+        $thirdEmployee = $this->createEmployee($thirdUser, $context['designation'], $context['office']);
+        $team = $this->testConnection->table('teams')->insertGetId([
+            'department_id' => $context['department']->id,
+            'office_id' => $context['office']->id,
+            'code' => $this->code('TEAM'),
+            'name' => 'Attendance leader scope test team',
+            'status' => 'active',
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $otherTeam = $this->testConnection->table('teams')->insertGetId([
+            'department_id' => $context['department']->id,
+            'office_id' => $context['office']->id,
+            'code' => $this->code('TEAM'),
+            'name' => 'Attendance unrelated scope test team',
+            'status' => 'active',
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $effectiveFrom = CarbonImmutable::now('UTC')->subDay();
+        foreach ([[$team, $context['employee']], [$team, $context['otherEmployee']], [$otherTeam, $thirdEmployee]] as [$teamId, $member]) {
+            $this->testConnection->table('team_members')->insert([
+                'employee_id' => $member->id,
+                'team_id' => $teamId,
+                'membership_type' => 'primary',
+                'status' => 'active',
+                'effective_from' => $effectiveFrom,
+                'created_at' => now('UTC'),
+                'updated_at' => now('UTC'),
+            ]);
+        }
+        $this->testConnection->table('team_lead_assignments')->insert([
+            'team_id' => $team,
+            'employee_id' => $context['employee']->id,
+            'assigned_by_user_id' => $context['user']->id,
+            'status' => 'active',
+            'effective_from' => $effectiveFrom,
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $this->grantWorkspace($context['user'], ['attendance.history.view.team']);
+
+        $visibleIds = app(AttendanceAuthorization::class)->viewableEmployees($context['user'])
+            ->pluck('employees.id')
+            ->map(fn ($id): int => (int) $id)
+            ->all();
+        $this->assertEqualsCanonicalizing([$context['employee']->id, $context['otherEmployee']->id], $visibleIds);
+
+        $this->grantWorkspace($context['otherUser'], ['attendance.history.view.team']);
+        $nonLeaderIds = app(AttendanceAuthorization::class)->viewableEmployees($context['otherUser'])->pluck('employees.id')->all();
+        $this->assertSame([], $nonLeaderIds);
+    }
+
+    public function test_department_attendance_scope_does_not_include_other_departments(): void
+    {
+        $context = $this->createContext();
+        $otherDepartment = Department::query()->create([
+            'code' => $this->code('DEP'),
+            'name' => 'Attendance unrelated department',
+        ]);
+        $otherDesignation = Designation::query()->create([
+            'department_id' => $otherDepartment->id,
+            'code' => $this->code('DSG'),
+            'name' => 'Attendance unrelated designation',
+        ]);
+        $outsideEmployee = $this->createEmployee(
+            $this->createUser('outside-department'),
+            $otherDesignation,
+            $context['office'],
+        );
+        $this->grantWorkspace($context['user'], ['attendance.history.view.department']);
+
+        $authorization = app(AttendanceAuthorization::class);
+        $visibleIds = $authorization->viewableEmployees($context['user'])
+            ->pluck('employees.id')
+            ->map(fn ($id): int => (int) $id)
+            ->all();
+        $this->assertEqualsCanonicalizing(
+            [$context['employee']->id, $context['otherEmployee']->id],
+            $visibleIds,
+        );
+        $this->assertThrowsHttpStatus(
+            fn () => $authorization->assertCanViewEmployee($context['user'], $outsideEmployee),
+            404,
+        );
+    }
+
     private function createContext(): array
     {
         $department = Department::query()->create(['code' => $this->code('DEP'), 'name' => 'Attendance test department']);
@@ -531,6 +1008,40 @@ class AttendanceFoundationTest extends TestCase
         } catch (ValidationException) {
             $this->addToAssertionCount(1);
         }
+    }
+
+    private function assertThrowsConflict(callable $operation): void
+    {
+        try {
+            $operation();
+            $this->fail('A conflicting attendance operation must be rejected.');
+        } catch (ConflictHttpException) {
+            $this->addToAssertionCount(1);
+        }
+    }
+
+    private function assertThrowsHttpStatus(callable $operation, int $status): void
+    {
+        try {
+            $operation();
+            $this->fail('The unauthorized attendance operation must be rejected.');
+        } catch (HttpExceptionInterface $exception) {
+            $this->assertSame($status, $exception->getStatusCode());
+        }
+    }
+
+    /** @param list<string> $permissions */
+    private function grantWorkspace(User $user, array $permissions): void
+    {
+        $roleName = 'Attendance Test '.$this->suffix();
+        $role = Role::query()->create(['name' => $roleName, 'guard_name' => 'web']);
+        $records = collect($permissions)->map(fn (string $name) => Permission::query()->firstOrCreate([
+            'name' => $name,
+            'guard_name' => 'web',
+        ]));
+        $role->givePermissionTo($records);
+        $user->assignRole($role);
+        $this->selectWorkspaceForTest($user, $roleName);
     }
 
     private function code(string $prefix): string

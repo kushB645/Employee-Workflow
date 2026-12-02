@@ -7,11 +7,14 @@ use App\Models\BiometricDevice;
 use App\Models\BiometricDeviceEmployeeMapping;
 use App\Models\BiometricIngestionBatch;
 use App\Models\BiometricIngestionRecord;
+use App\Models\Office;
 use App\Models\User;
 use Carbon\CarbonImmutable;
 use DateTimeZone;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\QueryException;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
@@ -23,6 +26,14 @@ class BiometricIngestionService
 
     private const MAX_RETRIES = 5;
 
+    private const FILE_ROW_ERRORS = [
+        'unexpected_column_count',
+        'invalid_text_encoding',
+        'formula_cell_not_supported',
+        'invalid_cell_reference',
+        'text_only_cells_required',
+    ];
+
     public function __construct(
         private readonly BiometricAuthorizationService $authorization,
         private readonly BiometricTimestampNormalizer $timestamps,
@@ -33,10 +44,75 @@ class BiometricIngestionService
         return $this->ingest('manual_import', $deviceId, $idempotencyKey, $records, $actor, null, null);
     }
 
-    /**
-     * Trusted internal entry point for a future authenticated device sync worker.
-     * Do not expose this method through an HTTP route until machine authentication exists.
-     */
+    /** @param list<array<string, mixed>> $records Parsed rows from the guarded attendance file parser. */
+    public function confirmManualPreview(User $actor, int $deviceId, string $idempotencyKey, array $records): BiometricIngestionBatch
+    {
+        return $this->ingest('manual_import', $deviceId, $idempotencyKey, $records, $actor, null, null, true, true);
+    }
+
+    public function queueManualPreview(User $actor, int $deviceId, string $idempotencyKey, array $records): BiometricIngestionBatch
+    {
+        Validator::make(['idempotency_key' => $idempotencyKey], [
+            'idempotency_key' => ['required', 'string', 'size:64', 'regex:/\A[a-f0-9]{64}\z/'],
+        ])->validate();
+        if (! array_is_list($records) || count($records) > self::MAX_RECORDS_PER_BATCH) {
+            throw ValidationException::withMessages(['records' => 'A batch must be a list of no more than 500 records.']);
+        }
+
+        $requestFingerprint = $this->requestFingerprint('manual_import', $records, null, null);
+
+        return DB::transaction(function () use ($actor, $deviceId, $idempotencyKey, $records, $requestFingerprint): BiometricIngestionBatch {
+            $device = BiometricDevice::query()->whereKey($deviceId)->lockForUpdate()->firstOrFail();
+            $this->assertDeviceReady($device);
+            $currentActor = $this->authorization->activeActor($actor);
+            $this->authorization->assertDeviceScope($currentActor, 'attendance.import', $device);
+            if (BiometricIngestionBatch::query()->where('device_id', $device->id)->where('idempotency_key', $idempotencyKey)->exists()) {
+                throw ValidationException::withMessages(['preview_key' => 'The import preview key is already in use.']);
+            }
+
+            try {
+                return BiometricIngestionBatch::query()->create([
+                    'device_id' => $device->id,
+                    'issued_by_user_id' => $currentActor->id,
+                    'source' => 'manual_import',
+                    'idempotency_key' => $idempotencyKey,
+                    'request_fingerprint' => $requestFingerprint,
+                    'status' => 'queued',
+                    'records_seen' => count($records),
+                ]);
+            } catch (QueryException $exception) {
+                if ($exception->getCode() !== '23000') {
+                    throw $exception;
+                }
+
+                throw ValidationException::withMessages(['preview_key' => 'The import preview key is already in use.']);
+            }
+        }, 3);
+    }
+
+    public function batches(User $actor, int $deviceId, int $perPage = 20): LengthAwarePaginator
+    {
+        $device = BiometricDevice::query()->whereKey($deviceId)->firstOrFail();
+        $currentActor = $this->authorization->activeActor($actor);
+        $this->authorization->assertDeviceScope($currentActor, 'attendance.import', $device);
+
+        return BiometricIngestionBatch::query()->where('device_id', $device->id)
+            ->orderByDesc('created_at')->orderByDesc('id')
+            ->paginate(max(1, min($perPage, 100)));
+    }
+
+    public function batch(User $actor, int $batchId): BiometricIngestionBatch
+    {
+        $batch = BiometricIngestionBatch::query()->with(['records' => fn (Builder $records) => $records->orderBy('row_number')])
+            ->whereKey($batchId)->firstOrFail();
+        $device = BiometricDevice::query()->whereKey($batch->device_id)->firstOrFail();
+        $currentActor = $this->authorization->activeActor($actor);
+        $this->authorization->assertDeviceScope($currentActor, 'attendance.import', $device);
+
+        return $batch;
+    }
+
+    /** Process an agent batch; HTTP callers must pass through biometric device authentication middleware. */
     public function ingestAutomaticBatch(int $deviceId, string $idempotencyKey, array $records, ?string $checkpointBefore = null, ?string $checkpointAfter = null): BiometricIngestionBatch
     {
         Validator::make([
@@ -50,7 +126,7 @@ class BiometricIngestionService
         return $this->ingest('automatic_sync', $deviceId, $idempotencyKey, $records, null, $checkpointBefore, $checkpointAfter);
     }
 
-    private function ingest(string $source, int $deviceId, string $idempotencyKey, array $records, ?User $actor, ?string $checkpointBefore, ?string $checkpointAfter): BiometricIngestionBatch
+    private function ingest(string $source, int $deviceId, string $idempotencyKey, array $records, ?User $actor, ?string $checkpointBefore, ?string $checkpointAfter, bool $parsedUpload = false, bool $requireQueuedPreview = false): BiometricIngestionBatch
     {
         Validator::make(['idempotency_key' => $idempotencyKey], [
             'idempotency_key' => ['required', 'string', 'size:64', 'regex:/\A[a-f0-9]{64}\z/'],
@@ -70,6 +146,7 @@ class BiometricIngestionService
             $actor,
             $checkpointBefore,
             $checkpointAfter,
+            $requireQueuedPreview,
         );
 
         if (! $shouldProcess) {
@@ -77,14 +154,14 @@ class BiometricIngestionService
         }
 
         try {
-            DB::transaction(function () use ($batchId, $deviceId, $source, $records, $actor): void {
+            DB::transaction(function () use ($batchId, $deviceId, $source, $records, $actor, $parsedUpload): void {
                 $device = BiometricDevice::query()->whereKey($deviceId)->lockForUpdate()->firstOrFail();
                 $batch = BiometricIngestionBatch::query()->whereKey($batchId)->lockForUpdate()->firstOrFail();
 
                 if ($batch->status !== 'processing') {
                     return;
                 }
-                if ($device->status !== 'active' || $device->archived_at !== null) {
+                if ($device->status !== 'active' || $device->archived_at !== null || ! $this->officeIsActive($device->office_id)) {
                     throw new AuthorizationException('The biometric device is unavailable.');
                 }
 
@@ -103,7 +180,7 @@ class BiometricIngestionService
                 ];
 
                 foreach ($records as $offset => $input) {
-                    $this->processRecord($batch, $device, $input, $offset + 1, $currentActor, $counts);
+                    $this->processRecord($batch, $device, $input, $offset + 1, $currentActor, $counts, $parsedUpload);
                 }
 
                 $now = CarbonImmutable::now('UTC');
@@ -150,12 +227,11 @@ class BiometricIngestionService
         ?User $actor,
         ?string $checkpointBefore,
         ?string $checkpointAfter,
+        bool $requireQueuedPreview,
     ): array {
-        return DB::transaction(function () use ($source, $deviceId, $idempotencyKey, $requestFingerprint, $recordCount, $actor, $checkpointBefore, $checkpointAfter): array {
+        return DB::transaction(function () use ($source, $deviceId, $idempotencyKey, $requestFingerprint, $recordCount, $actor, $checkpointBefore, $checkpointAfter, $requireQueuedPreview): array {
             $device = BiometricDevice::query()->whereKey($deviceId)->lockForUpdate()->firstOrFail();
-            if ($device->status !== 'active' || $device->archived_at !== null) {
-                throw ValidationException::withMessages(['device' => 'An active biometric device is required.']);
-            }
+            $this->assertDeviceReady($device);
 
             $currentActor = null;
             if ($source === 'manual_import') {
@@ -175,6 +251,20 @@ class BiometricIngestionService
                 }
                 if ($source === 'manual_import' && (int) $batch->issued_by_user_id !== (int) $currentActor->id) {
                     throw new AuthorizationException('The batch is outside the acting account scope.');
+                }
+                if ($requireQueuedPreview && $batch->status === 'queued' && $batch->source !== 'manual_import') {
+                    throw ValidationException::withMessages(['preview_key' => 'A valid import preview is required before confirmation.']);
+                }
+                if ($batch->status === 'queued' && $batch->source === 'manual_import'
+                    && $batch->created_at->lessThan(CarbonImmutable::now('UTC')->subMinutes(20))) {
+                    $expiredAt = CarbonImmutable::now('UTC');
+                    $batch->status = 'cancelled';
+                    $batch->started_at = $expiredAt;
+                    $batch->completed_at = $expiredAt;
+                    $batch->last_error_code = 'preview_expired';
+                    $batch->save();
+
+                    return [$batch->id, false];
                 }
                 if (in_array($batch->status, ['completed', 'completed_with_errors', 'processing', 'cancelled'], true)) {
                     return [$batch->id, false];
@@ -199,6 +289,10 @@ class BiometricIngestionService
                 $batch->save();
 
                 return [$batch->id, true];
+            }
+
+            if ($requireQueuedPreview) {
+                throw ValidationException::withMessages(['preview_key' => 'A valid import preview is required before confirmation.']);
             }
 
             try {
@@ -226,9 +320,30 @@ class BiometricIngestionService
         }, 3);
     }
 
-    private function processRecord(BiometricIngestionBatch $batch, BiometricDevice $device, mixed $input, int $rowNumber, ?User $actor, array &$counts): void
+    private function processRecord(BiometricIngestionBatch $batch, BiometricDevice $device, mixed $input, int $rowNumber, ?User $actor, array &$counts, bool $parsedUpload = false): void
     {
-        $data = $this->validatedEventFields($input, $device);
+        $fileError = null;
+        if ($parsedUpload && is_array($input)) {
+            $sourceRow = filter_var($input['__file_row_number'] ?? null, FILTER_VALIDATE_INT);
+            if ($sourceRow !== false && $sourceRow !== null && $sourceRow >= 2 && $sourceRow <= 1_048_576) {
+                $rowNumber = $sourceRow;
+            }
+            $candidateError = $input['__file_error'] ?? null;
+            if (is_string($candidateError) && in_array($candidateError, self::FILE_ROW_ERRORS, true)) {
+                $fileError = $candidateError;
+            }
+            unset($input['__file_row_number'], $input['__file_error']);
+        }
+        $data = $fileError === null
+            ? $this->validatedEventFields($input, $device)
+            : [
+                'source_record_id' => null,
+                'external_employee_identifier' => null,
+                'original_timestamp' => null,
+                'source_timezone' => null,
+                'source_event_type' => null,
+                'error' => $fileError,
+            ];
         $result = 'rejected';
         $safeError = $data['error'];
         $occurredAt = null;
@@ -504,5 +619,17 @@ class BiometricIngestionService
         } catch (Throwable) {
             // The original failure is returned through the batch state when the database is available.
         }
+    }
+
+    private function assertDeviceReady(BiometricDevice $device): void
+    {
+        if ($device->status !== 'active' || $device->archived_at !== null || ! $this->officeIsActive($device->office_id)) {
+            throw ValidationException::withMessages(['device' => 'An active biometric device and office are required.']);
+        }
+    }
+
+    private function officeIsActive(int $officeId): bool
+    {
+        return Office::query()->whereKey($officeId)->where('status', 'active')->exists();
     }
 }

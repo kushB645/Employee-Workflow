@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use App\Events\EmployeeInvitationIssued;
+use App\Http\Controllers\Api\V1\EmployeeInvitationController;
 use App\Models\Department;
 use App\Models\Designation;
 use App\Models\Employee;
@@ -12,17 +14,25 @@ use App\Models\Team;
 use App\Models\User;
 use App\Services\Employees\EmployeeArchiveService;
 use App\Services\Employees\EmployeeInvitationService;
+use App\Services\Employees\EmployeeScopedAuthorization;
 use App\Services\Employees\ReportingRelationshipService;
 use App\Services\Employees\TeamMembershipService;
 use Carbon\CarbonImmutable;
+use Database\Seeders\DatabaseSeeder;
 use Illuminate\Database\QueryException;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\TransientToken;
 use PDO;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\TestCase;
 
 class EmployeeFoundationTest extends TestCase
@@ -115,11 +125,15 @@ class EmployeeFoundationTest extends TestCase
 
             if ($employeeIds !== []) {
                 $this->testConnection->table('employee_invitations')->whereIn('employee_id', $employeeIds)->delete();
+                $this->testConnection->table('audit_logs')->whereIn('actor_user_id', $this->created['users'])->delete();
+                $this->testConnection->table('sessions')->whereIn('user_id', $this->created['users'])->delete();
                 $this->testConnection->table('reporting_relationships')
                     ->whereIn('employee_id', $employeeIds)
                     ->orWhereIn('reports_to_employee_id', $employeeIds)
                     ->delete();
                 $this->testConnection->table('team_members')->whereIn('employee_id', $employeeIds)->delete();
+                $this->testConnection->table('attendance_location_records')->whereIn('employee_id', $employeeIds)->delete();
+                $this->testConnection->table('system_access_sessions')->whereIn('employee_id', $employeeIds)->delete();
                 $this->testConnection->table('employees')->whereIn('id', $employeeIds)->delete();
             }
 
@@ -194,8 +208,16 @@ class EmployeeFoundationTest extends TestCase
         $organization = $this->createOrganization();
         $issuerEmployee = $this->createEmployee($organization['designation'], $organization['office']);
         $employee = $this->createEmployee($organization['designation'], $organization['office']);
+        $employee->user->forceFill(['password' => Hash::make('InitialPendingPassword!123')])->save();
+        $this->assertFalse($employee->user->fresh()->canAuthenticate());
+        $this->postJson('/login', [
+            'email' => $employee->user->email,
+            'password' => 'InitialPendingPassword!123',
+        ])->assertUnprocessable();
         $issuer = $issuerEmployee->user;
         $issuer->account_status = 'active';
+        $issuer->must_change_password = false;
+        $issuer->email_verified_at = now('UTC');
         $issuer->save();
         $service = app(EmployeeInvitationService::class);
 
@@ -210,11 +232,16 @@ class EmployeeFoundationTest extends TestCase
         $createdPermission = $permission->wasRecentlyCreated;
         $role = Role::query()->create(['name' => 'Invitation issuer '.$this->suffix(), 'guard_name' => 'web']);
         $otherRole = Role::query()->create(['name' => 'Invitation secondary '.$this->suffix(), 'guard_name' => 'web']);
+        $adminRole = Role::query()->firstOrCreate(['name' => 'Admin', 'guard_name' => 'web']);
+        $createdAdminRole = $adminRole->wasRecentlyCreated;
+        $adminHadPermission = $adminRole->hasPermissionTo($permission);
 
         try {
             $role->givePermissionTo($permission);
-            $issuer->assignRole($role, $otherRole);
-            $this->assertCount(2, $issuer->fresh()->roles);
+            $adminRole->givePermissionTo($permission);
+            $issuer->assignRole($role, $otherRole, $adminRole);
+            $this->assertCount(3, $issuer->fresh()->roles);
+            $this->selectWorkspaceForTest($issuer->fresh(), 'Admin');
 
             $staleIssuer = $issuer->fresh();
             $issuer->account_status = 'suspended';
@@ -238,6 +265,22 @@ class EmployeeFoundationTest extends TestCase
             $this->assertSame('cancelled', $first['invitation']->fresh()->status);
             $this->assertNotNull($first['invitation']->fresh()->cancelled_at);
             $this->assertSame(1, EmployeeInvitation::query()->where('employee_id', $employee->id)->where('status', 'pending')->count());
+
+            $reissueEmployee = $this->createEmployee($organization['designation'], $organization['office']);
+            $toReissue = $service->issue($issuer->fresh(), $reissueEmployee->id, CarbonImmutable::now('UTC')->addDay());
+            $reissued = $service->reissue($issuer->fresh(), $toReissue['invitation']->id, CarbonImmutable::now('UTC')->addDays(2));
+            $this->assertSame('cancelled', $toReissue['invitation']->fresh()->status);
+            $this->assertSame('pending', $reissued['invitation']->fresh()->status);
+            $this->assertNotSame($toReissue['token'], $reissued['token']);
+            $this->assertSame(1, EmployeeInvitation::query()->where('employee_id', $reissueEmployee->id)->where('status', 'pending')->count());
+
+            try {
+                $service->accept($toReissue['token'], 'Valid!Password123456');
+                $this->fail('A superseded token must not activate its account.');
+            } catch (ValidationException) {
+                $this->addToAssertionCount(1);
+            }
+            $service->cancel($issuer->fresh(), $reissued['invitation']->id);
 
             $this->assertQueryRejected(fn () => DB::table('employee_invitations')->insert([
                 'employee_id' => $employee->id,
@@ -273,12 +316,38 @@ class EmployeeFoundationTest extends TestCase
             $this->assertSame('pending', $secondEmployee->user->fresh()->account_status);
             $this->assertSame('cancelled', $service->cancel($issuer->fresh(), $expiring['invitation']->id)->status);
 
+            $this->postJson('/api/v1/invitations/activate', [
+                'token' => $second['token'],
+                'password' => 'weak',
+                'password_confirmation' => 'weak',
+            ])->assertUnprocessable()->assertJsonValidationErrors('password');
+            $this->postJson('/api/v1/invitations/activate', [
+                'token' => $second['token'],
+                'password' => 'Valid!Password123456',
+                'password_confirmation' => 'Different!Password123456',
+            ])->assertUnprocessable()->assertJsonValidationErrors('password');
+            $this->assertSame('pending', $second['invitation']->fresh()->status);
+
             $accepted = $service->accept($second['token'], 'Valid!Password123456');
             $this->assertSame('accepted', $accepted->status);
             $this->assertNotNull($accepted->accepted_at);
             $this->assertSame('active', $employee->user->fresh()->account_status);
             $this->assertTrue(Hash::check('Valid!Password123456', $employee->user->fresh()->password));
             $this->assertNotNull($employee->user->fresh()->email_verified_at);
+            $this->assertTrue($employee->user->fresh()->canAuthenticate());
+            $this->assertGuest('web');
+            $this->assertSame(0, DB::table('sessions')->where('user_id', $employee->user_id)->count());
+            $this->postJson('/login', [
+                'email' => $employee->user->email,
+                'password' => 'Valid!Password123456',
+                'location' => [
+                    'latitude' => 19.076,
+                    'longitude' => 72.8777,
+                    'accuracy_meters' => 20,
+                    'captured_at' => now('UTC')->toIso8601String(),
+                ],
+            ])->assertOk();
+            $this->assertAuthenticatedAs($employee->user->fresh(), 'web');
 
             try {
                 $service->accept($second['token'], 'Valid!Password123456');
@@ -301,10 +370,232 @@ class EmployeeFoundationTest extends TestCase
         } finally {
             $role->delete();
             $otherRole->delete();
+            if ($createdAdminRole) {
+                $adminRole->delete();
+            }
+            if (! $adminHadPermission && $adminRole->exists) {
+                $adminRole->revokePermissionTo($permission);
+            }
             if ($createdPermission) {
                 $permission->delete();
             }
         }
+    }
+
+    public function test_invitation_issuance_requires_admin_or_a_scoped_manager_with_permission(): void
+    {
+        $organization = $this->createOrganization();
+        $manager = $this->createEmployee($organization['designation'], $organization['office']);
+        $directReport = $this->createEmployee($organization['designation'], $organization['office']);
+        $outOfScope = $this->createEmployee($organization['designation'], $organization['office']);
+        $permission = Permission::query()->firstOrCreate(['name' => 'employees.invite', 'guard_name' => 'web']);
+        $createdPermission = $permission->wasRecentlyCreated;
+        $role = Role::query()->firstOrCreate(['name' => 'Manager', 'guard_name' => 'web']);
+        $managerHadPermission = $role->hasPermissionTo($permission);
+        $role->givePermissionTo($permission);
+        $employeeRole = null;
+        $employeeHadPermission = false;
+        $manager->user->forceFill([
+            'account_status' => 'active', 'must_change_password' => false, 'email_verified_at' => now('UTC'),
+        ])->save();
+        $manager->user->assignRole($role);
+        $this->selectWorkspaceForTest($manager->user->fresh(), 'Manager');
+        app(ReportingRelationshipService::class)->assign(
+            $directReport->id,
+            $manager->id,
+            'primary',
+            CarbonImmutable::now('UTC')->subMinute(),
+        );
+
+        try {
+            $service = app(EmployeeInvitationService::class);
+            $issued = $service->issue($manager->user->fresh(), $directReport->id, CarbonImmutable::now('UTC')->addDay());
+            $this->assertSame('pending', $issued['invitation']->status);
+
+            try {
+                $service->issue($manager->user->fresh(), $outOfScope->id, CarbonImmutable::now('UTC')->addDay());
+                $this->fail('Managers must not invite outside their active direct report scope.');
+            } catch (ValidationException) {
+                $this->addToAssertionCount(1);
+            }
+
+            $deliveredEvent = null;
+            Event::listen(EmployeeInvitationIssued::class, function (EmployeeInvitationIssued $event) use (&$deliveredEvent): void {
+                $deliveredEvent = $event;
+            });
+            config([
+                'app.invitation_url' => 'https://portal.example.test/activate',
+                'mail.default' => 'smtp',
+            ]);
+            $authenticatedManager = $manager->user->fresh();
+            $authenticatedManager->withAccessToken(new TransientToken($authenticatedManager));
+            Auth::guard('sanctum')->setUser($authenticatedManager);
+            $this->postJson('/api/v1/employee-invitations', ['employee_id' => $outOfScope->id])
+                ->assertUnprocessable();
+            $apiResponse = $this->postJson('/api/v1/employee-invitations', ['employee_id' => $directReport->id], ['Host' => 'untrusted.example.test'])
+                ->assertCreated()
+                ->assertJsonMissingPath('data.token');
+            $this->assertInstanceOf(EmployeeInvitationIssued::class, $deliveredEvent);
+            $this->assertSame($apiResponse->json('data.id'), $deliveredEvent->invitation->id);
+            $this->assertSame('https://portal.example.test/activate', config('app.invitation_url'));
+            $this->assertSame(
+                hash('sha256', $deliveredEvent->token),
+                DB::table('employee_invitations')->where('id', $deliveredEvent->invitation->id)->value('token_hash'),
+            );
+
+            $employeeRole = Role::query()->firstOrCreate(['name' => 'Employee', 'guard_name' => 'web']);
+            $employeeHadPermission = $employeeRole->hasPermissionTo($permission);
+            $employeeRole->givePermissionTo($permission);
+            $employeeUser = $outOfScope->user;
+            $employeeUser->forceFill([
+                'account_status' => 'active', 'must_change_password' => false, 'email_verified_at' => now('UTC'),
+            ])->save();
+            $employeeUser->assignRole($employeeRole);
+            $this->selectWorkspaceForTest($employeeUser->fresh(), 'Employee');
+
+            try {
+                $service->issue($employeeUser->fresh(), $directReport->id, CarbonImmutable::now('UTC')->addDay());
+                $this->fail('An employee role must not issue invitations even when granted the permission.');
+            } catch (ValidationException) {
+                $this->addToAssertionCount(1);
+            }
+
+            $manager->user->forceFill(['two_factor_confirmed_at' => now('UTC')])->save();
+            $this->selectWorkspaceForTest($manager->user->fresh(), 'Manager');
+
+            try {
+                $service->issue($manager->user->fresh(), $directReport->id, CarbonImmutable::now('UTC')->addDay());
+                $this->fail('An account blocked by pending MFA must not issue invitations.');
+            } catch (ValidationException) {
+                $this->addToAssertionCount(1);
+            }
+
+            $audit = DB::table('audit_logs')->where('entity_type', 'employee_invitation')->where('entity_id', $issued['invitation']->id)->first();
+            $this->assertNotNull($audit);
+            $this->assertSame('invitation.issued', $audit->action);
+            $this->assertStringNotContainsString($issued['token'], json_encode([$audit->before_state, $audit->after_state]));
+        } finally {
+            if (! $managerHadPermission) {
+                $role->revokePermissionTo($permission);
+            }
+            if ($employeeRole !== null && ! $employeeHadPermission) {
+                $employeeRole->revokePermissionTo($permission);
+            }
+            if ($createdPermission) {
+                $permission->delete();
+            }
+        }
+    }
+
+    public function test_scoped_authorization_uses_active_workspace_and_temporal_employee_scope(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        $tableCount = $this->testConnection->selectOne(
+            "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
+        );
+        $this->assertSame(122, (int) $tableCount->table_count);
+        $organization = $this->createOrganization();
+        $manager = $this->createEmployee($organization['designation'], $organization['office']);
+        $directReport = $this->createEmployee($organization['designation'], $organization['office']);
+        $indirectReport = $this->createEmployee($organization['designation'], $organization['office']);
+        $teammate = $this->createEmployee($organization['designation'], $organization['office']);
+        $expiredReport = $this->createEmployee($organization['designation'], $organization['office']);
+        $unrelated = $this->createEmployee($organization['designation'], $organization['office']);
+
+        $managerUser = $manager->user;
+        $managerUser->forceFill([
+            'account_status' => 'active',
+            'must_change_password' => false,
+            'email_verified_at' => now('UTC'),
+        ])->save();
+        $managerRole = Role::findByName('Manager', 'web');
+        $employeeRole = Role::findByName('Employee', 'web');
+        $managerUser->assignRole($managerRole, $employeeRole);
+
+        $from = CarbonImmutable::now('UTC')->subMinute();
+        app(ReportingRelationshipService::class)->assign($directReport->id, $manager->id, 'primary', $from);
+        app(ReportingRelationshipService::class)->assign($indirectReport->id, $directReport->id, 'primary', $from);
+        app(ReportingRelationshipService::class)->assign(
+            $expiredReport->id,
+            $manager->id,
+            'primary',
+            CarbonImmutable::now('UTC')->subDays(2),
+            CarbonImmutable::now('UTC')->subDay(),
+        );
+        app(TeamMembershipService::class)->assign($manager->id, $organization['team']->id, 'primary', $from);
+        app(TeamMembershipService::class)->assign($teammate->id, $organization['team']->id, 'secondary', $from);
+
+        $scope = app(EmployeeScopedAuthorization::class);
+        $this->selectWorkspaceForTest($managerUser, 'Employee');
+        $this->assertFalse($scope->hasPermission($managerUser, 'wfh.requests.decide'));
+        $this->assertSame([], $scope->employees($managerUser, 'wfh.requests.decide', ['direct_reports'])->pluck('employees.id')->all());
+
+        $this->selectWorkspaceForTest($managerUser, 'Manager');
+        $directIds = $scope->employees($managerUser, 'wfh.requests.decide', ['direct_reports'])->pluck('employees.id')->map(intval(...))->all();
+        $this->assertContains($directReport->id, $directIds);
+        $this->assertNotContains($indirectReport->id, $directIds);
+        $this->assertNotContains($expiredReport->id, $directIds);
+        $this->assertNotContains($unrelated->id, $directIds);
+        $this->assertTrue(Gate::forUser($managerUser)->allows('view', [$directReport, 'wfh.requests.decide', ['direct_reports']]));
+        $this->assertFalse(Gate::forUser($managerUser)->allows('view', [$unrelated, 'wfh.requests.decide', ['direct_reports']]));
+
+        $indirectIds = $scope->employees($managerUser, 'wfh.requests.decide', ['indirect_reports'])->pluck('employees.id')->map(intval(...))->all();
+        $this->assertContains($indirectReport->id, $indirectIds);
+        $this->assertNotContains($directReport->id, $indirectIds);
+        $this->assertSame([$manager->id], $scope->employees($managerUser, 'wfh.requests.manage-own', ['self'])->pluck('employees.id')->map(intval(...))->all());
+
+        $teamIds = $scope->employees($managerUser, 'wfh.requests.decide', ['shared_teams'])->pluck('employees.id')->map(intval(...))->all();
+        $this->assertContains($teammate->id, $teamIds);
+        $this->assertNotContains($unrelated->id, $teamIds);
+
+        $plan = $this->testConnection->select(
+            'EXPLAIN SELECT employee_id FROM reporting_relationships WHERE reports_to_employee_id = ? AND relationship_type = ? AND status = ? AND effective_from <= ? AND (effective_to IS NULL OR effective_to > ?)',
+            [$manager->id, 'primary', 'active', $from, $from],
+        );
+        $this->assertSame('reporting_manager_status_from_index', $plan[0]->key);
+
+        $teamPlan = $this->testConnection->select(
+            'EXPLAIN SELECT employee_id FROM team_members WHERE team_id = ? AND status = ? AND effective_from <= ? AND (effective_to IS NULL OR effective_to > ?)',
+            [$organization['team']->id, 'active', $from, $from],
+        );
+        $this->assertSame('team_members_team_status_from_index', $teamPlan[0]->key);
+
+        $this->testConnection->table('reporting_relationships')->insert([
+            'employee_id' => $manager->id,
+            'reports_to_employee_id' => $indirectReport->id,
+            'relationship_type' => 'primary',
+            'status' => 'active',
+            'effective_from' => $from,
+            'effective_to' => null,
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $this->assertSame([], $scope->employees($managerUser, 'wfh.requests.decide', ['indirect_reports'])->pluck('employees.id')->all());
+
+        $this->selectWorkspaceForTest($managerUser, 'Manager');
+        $managerUser->removeRole($managerRole);
+        $this->assertFalse($scope->hasPermission($managerUser->fresh(), 'wfh.requests.decide'));
+        $this->assertSame([], $scope->employees($managerUser->fresh(), 'wfh.requests.decide', ['organization'])->pluck('employees.id')->all());
+    }
+
+    public function test_invitation_api_fails_closed_without_trusted_delivery_contract(): void
+    {
+        $organization = $this->createOrganization();
+        $employee = $this->createEmployee($organization['designation'], $organization['office']);
+        $request = Request::create('/api/v1/employee-invitations', 'POST', [
+            'employee_id' => $employee->id,
+        ]);
+        $request->setUserResolver(static fn (): User => new User);
+        config(['app.invitation_url' => null, 'mail.default' => 'array']);
+
+        try {
+            app(EmployeeInvitationController::class)->store($request, app(EmployeeInvitationService::class));
+            $this->fail('Invitation issuance must fail when its trusted email integration is missing.');
+        } catch (HttpException $exception) {
+            $this->assertSame(503, $exception->getStatusCode());
+        }
+
+        $this->assertSame(0, EmployeeInvitation::query()->where('employee_id', $employee->id)->count());
     }
 
     public function test_concurrent_invitation_inserts_allow_only_one_pending_record(): void
@@ -379,6 +670,146 @@ class EmployeeFoundationTest extends TestCase
         $this->assertSame(1, DB::table('employee_invitations')->where('employee_id', $employee->id)->where('status', 'pending')->count());
     }
 
+    public function test_concurrent_activation_requests_consume_invitation_once_on_isolated_mysql(): void
+    {
+        $organization = $this->createOrganization();
+        $issuerEmployee = $this->createEmployee($organization['designation'], $organization['office']);
+        $employee = $this->createEmployee($organization['designation'], $organization['office']);
+        $issuer = $issuerEmployee->user;
+        $issuer->forceFill([
+            'account_status' => 'active', 'must_change_password' => false, 'email_verified_at' => now('UTC'),
+        ])->save();
+        $permission = Permission::query()->firstOrCreate(['name' => 'employees.invite', 'guard_name' => 'web']);
+        $createdPermission = $permission->wasRecentlyCreated;
+        $adminRole = Role::query()->firstOrCreate(['name' => 'Admin', 'guard_name' => 'web']);
+        $issuer->assignRole($adminRole);
+        $adminHadPermission = $adminRole->hasPermissionTo($permission);
+        $adminRole->givePermissionTo($permission);
+        $employeeRole = Role::query()->firstOrCreate(['name' => 'Employee', 'guard_name' => 'web']);
+        $employee->user->assignRole($employeeRole);
+        $this->selectWorkspaceForTest($issuer->fresh(), 'Admin');
+        $employee->user->forceFill([
+            'two_factor_secret' => 'preserved-mfa-secret',
+            'two_factor_recovery_codes' => 'preserved-recovery-codes',
+            'two_factor_confirmed_at' => now('UTC'),
+            'remember_token' => 'old-remember-token',
+        ])->save();
+        $issued = app(EmployeeInvitationService::class)->issue(
+            $issuer->fresh(), $employee->id, CarbonImmutable::now('UTC')->addDay(),
+        );
+        $preActivationSession = 'activation-session-'.bin2hex(random_bytes(8));
+        DB::table('sessions')->insert([
+            'id' => $preActivationSession, 'user_id' => $employee->user_id, 'payload' => 'test', 'last_activity' => time(),
+        ]);
+        DB::table('personal_access_tokens')->insert([
+            'tokenable_type' => User::class,
+            'tokenable_id' => $employee->user_id,
+            'name' => 'activation-test',
+            'token' => hash('sha256', bin2hex(random_bytes(32))),
+            'abilities' => '["*"]',
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+
+        try {
+            $worker = <<<'PHP'
+                require 'vendor/autoload.php';
+                $app = require 'bootstrap/app.php';
+                $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+                if (getenv('ORG_TEST_DB_HOST') !== '127.0.0.1' || getenv('ORG_TEST_DB_PORT') !== '13318'
+                    || getenv('ORG_TEST_DB_DATABASE') !== 'eev_workforce_test' || getenv('ORG_TEST_DB_USERNAME') !== 'eev_test_runner') {
+                    exit(2);
+                }
+                $connection = config('database.connections.mysql');
+                $connection['host'] = getenv('ORG_TEST_DB_HOST');
+                $connection['port'] = getenv('ORG_TEST_DB_PORT');
+                $connection['database'] = getenv('ORG_TEST_DB_DATABASE');
+                $connection['username'] = getenv('ORG_TEST_DB_USERNAME');
+                $connection['password'] = getenv('ORG_TEST_DB_PASSWORD');
+                $connection['options'] = [PDO::MYSQL_ATTR_SSL_CA => getenv('ORG_TEST_DB_SSL_CA'), PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true];
+                config(['database.default' => 'mysql', 'database.connections.mysql' => $connection]);
+                app('db')->purge('mysql');
+                $identity = app('db')->connection()->selectOne('SELECT DATABASE() schema_name, CURRENT_USER() account_name');
+                if ($identity->schema_name !== 'eev_workforce_test' || $identity->account_name !== 'eev_test_runner@127.0.0.1'
+                    || empty(app('db')->connection()->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'")->Value)) {
+                    exit(3);
+                }
+                echo "READY\n";
+                flush();
+                fgets(STDIN);
+                $request = Illuminate\Http\Request::create('/api/v1/invitations/activate', 'POST', [
+                    'token' => getenv('TEST_INVITATION_TOKEN'),
+                    'password' => getenv('TEST_ACTIVATION_PASSWORD'),
+                    'password_confirmation' => getenv('TEST_ACTIVATION_PASSWORD'),
+                ], [], [], ['HTTP_ACCEPT' => 'application/json']);
+                $response = $app->make(Illuminate\Contracts\Http\Kernel::class)->handle($request);
+                echo $response->getStatusCode();
+                $app->make(Illuminate\Contracts\Http\Kernel::class)->terminate($request, $response);
+                PHP;
+
+            $environment = getenv();
+            $this->assertIsArray($environment);
+            $environment['TEST_INVITATION_TOKEN'] = $issued['token'];
+            $workers = [];
+            foreach (['FirstActivationPassword!123', 'SecondActivationPassword!123'] as $password) {
+                $environment['TEST_ACTIVATION_PASSWORD'] = $password;
+                $pipes = [];
+                $process = proc_open([PHP_BINARY, '-r', $worker], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, base_path(), $environment);
+                $this->assertIsResource($process);
+                $workers[] = [$process, $pipes, $password];
+            }
+
+            $ready = [];
+            foreach ($workers as [, $pipes]) {
+                stream_set_timeout($pipes[1], 15);
+                $ready[] = trim((string) fgets($pipes[1]));
+            }
+            foreach ($workers as [, $pipes]) {
+                fwrite($pipes[0], "go\n");
+                fclose($pipes[0]);
+            }
+
+            $outcomes = [];
+            foreach ($workers as $index => [$process, $pipes, $password]) {
+                $stdout = stream_get_contents($pipes[1]);
+                $stderr = stream_get_contents($pipes[2]);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                $this->assertSame('READY', $ready[$index], 'An activation worker did not connect to the verified isolated MySQL database.');
+                $this->assertSame('', $stderr, 'An activation worker emitted an error.');
+                $this->assertSame(0, proc_close($process), 'An activation worker failed.');
+                $outcomes[$password] = trim($stdout);
+            }
+
+            $this->assertEqualsCanonicalizing(['200', '422'], array_values($outcomes));
+            $winner = array_search('200', $outcomes, true);
+            $loser = array_search('422', $outcomes, true);
+            $activated = $employee->user->fresh();
+            $this->assertTrue(Hash::check($winner, $activated->password));
+            $this->assertFalse(Hash::check($loser, $activated->password));
+            $this->assertSame('active', $activated->account_status);
+            $this->assertFalse($activated->must_change_password);
+            $this->assertNotNull($activated->email_verified_at);
+            $this->assertSame('preserved-mfa-secret', $activated->two_factor_secret);
+            $this->assertSame('preserved-recovery-codes', $activated->two_factor_recovery_codes);
+            $this->assertNotNull($activated->two_factor_confirmed_at);
+            $this->assertNotSame('old-remember-token', $activated->getRememberToken());
+            $this->assertFalse($activated->canAuthenticate());
+            $this->assertSame(['Employee'], $activated->roles()->pluck('name')->all());
+            $this->assertSame('accepted', $issued['invitation']->fresh()->status);
+            $this->assertSame('invitation.accepted', DB::table('audit_logs')->where('entity_id', $issued['invitation']->id)->where('action', 'invitation.accepted')->value('action'));
+            $this->assertSame(0, DB::table('sessions')->where('id', $preActivationSession)->count());
+            $this->assertSame(0, DB::table('personal_access_tokens')->where('tokenable_type', User::class)->where('tokenable_id', $activated->id)->count());
+        } finally {
+            if (! $adminHadPermission) {
+                $adminRole->revokePermissionTo($permission);
+            }
+            if ($createdPermission) {
+                $permission->delete();
+            }
+        }
+    }
+
     public function test_multi_level_reporting_and_temporal_reassignment_reject_cycles(): void
     {
         $organization = $this->createOrganization();
@@ -417,7 +848,10 @@ class EmployeeFoundationTest extends TestCase
         $reassignment = $service->assign($first->id, $third->id, 'primary', $futureStart);
 
         $this->assertSame('scheduled', $reassignment->status);
-        $this->assertSame('ended', $firstToSecond->fresh()->status);
+        $currentAssignment = $firstToSecond->fresh();
+        $this->assertSame('active', $currentAssignment->status);
+        $this->assertTrue($currentAssignment->effective_to->equalTo($futureStart));
+        $this->assertFalse(ReportingRelationship::query()->effectiveAt($futureStart)->whereKey($currentAssignment->id)->exists());
         $this->assertTrue(ReportingRelationship::query()->effectiveAt($futureStart)->whereKey($reassignment->id)->exists());
         $this->assertSame($second->id, $first->fresh()->reportsToEmployees()->whereKey($second->id)->value('employees.id'));
     }

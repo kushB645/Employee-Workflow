@@ -35,6 +35,10 @@ class AttendanceSession extends Model
             app(AttendanceSessionIntegrity::class)->assertCreationIsSafe($session);
         });
 
+        static::updating(function (self $session): void {
+            app(AttendanceSessionIntegrity::class)->assertUpdateIsSafe($session);
+        });
+
         static::saving(function (self $session): void {
             $toUtcText = static function (mixed $value): DateTimeInterface|string|null {
                 return $value instanceof DateTimeInterface
@@ -81,5 +85,10 @@ class AttendanceSession extends Model
     public function correctionRequests(): HasMany
     {
         return $this->hasMany(AttendanceCorrectionRequest::class);
+    }
+
+    public function breakSessions(): HasMany
+    {
+        return $this->hasMany(AttendanceBreakSession::class);
     }
 }

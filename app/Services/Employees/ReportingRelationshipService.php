@@ -4,8 +4,10 @@ namespace App\Services\Employees;
 
 use App\Models\Employee;
 use App\Models\ReportingRelationship;
+use App\Models\User;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
+use Closure;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -22,6 +24,8 @@ class ReportingRelationshipService
         string $relationshipType,
         CarbonInterface $effectiveFrom,
         ?CarbonInterface $effectiveTo = null,
+        ?Closure $authorize = null,
+        ?User $actor = null,
     ): ReportingRelationship {
         if ($employeeId === $managerId) {
             throw ValidationException::withMessages(['reports_to_employee_id' => 'An employee cannot report to themselves.']);
@@ -38,7 +42,7 @@ class ReportingRelationshipService
             throw ValidationException::withMessages(['effective_to' => 'The end time must be later than the start time.']);
         }
 
-        return $this->structureLock->run(function () use ($employeeId, $managerId, $relationshipType, $from, $to): ReportingRelationship {
+        return $this->structureLock->run(function () use ($employeeId, $managerId, $relationshipType, $from, $to, $authorize, $actor): ReportingRelationship {
             $employees = Employee::query()
                 ->whereKey([$employeeId, $managerId])
                 ->orderBy('id')
@@ -56,12 +60,16 @@ class ReportingRelationshipService
                 }
             }
 
+            if ($authorize !== null) {
+                $authorize($employees->get($employeeId), $employees->get($managerId));
+            }
+
             $now = CarbonImmutable::now('UTC');
             $status = $to !== null && $to->lessThanOrEqualTo($now)
                 ? 'ended'
                 : ($from->greaterThan($now) ? 'scheduled' : 'active');
 
-            $this->closeReplacedPrimaryAssignment($employeeId, $relationshipType, $from, $status);
+            $replacedAssignment = $this->closeReplacedPrimaryAssignment($employeeId, $relationshipType, $from, $status);
             $this->assertNoOverlappingAssignment($employeeId, $managerId, $relationshipType, $from, $to);
             $this->assertAcyclicDuringInterval($employeeId, $managerId, $from, $to);
 
@@ -75,6 +83,17 @@ class ReportingRelationshipService
                 ]);
                 $relationship->status = $status;
                 $relationship->save();
+
+                if ($actor !== null) {
+                    app(OrganizationAudit::class)->record(
+                        $actor,
+                        $replacedAssignment === null ? 'organization.reporting.assigned' : 'organization.reporting.reassigned',
+                        'reporting_relationship',
+                        (int) $relationship->getKey(),
+                        $replacedAssignment,
+                        $relationship->only(['id', 'employee_id', 'reports_to_employee_id', 'relationship_type', 'status', 'effective_from', 'effective_to']),
+                    );
+                }
 
                 return $relationship;
             } catch (QueryException $exception) {
@@ -92,34 +111,55 @@ class ReportingRelationshipService
         string $relationshipType,
         CarbonImmutable $from,
         string $status,
-    ): void {
+    ): ?array {
         if ($relationshipType !== 'primary' || $status === 'ended') {
-            return;
+            return null;
         }
 
-        $current = ReportingRelationship::query()
+        $assignments = ReportingRelationship::query()
             ->where('employee_id', $employeeId)
             ->where('relationship_type', 'primary')
-            ->where('status', 'active')
-            ->where(function ($query) use ($from): void {
-                $query->whereNull('effective_to')->orWhere('effective_to', '>', $from);
-            })
+            ->whereIn('status', ['active', 'scheduled'])
+            ->orderBy('effective_from')
             ->lockForUpdate()
-            ->first();
+            ->get();
 
-        if ($current === null) {
-            return;
+        $changed = [];
+        $now = CarbonImmutable::now('UTC');
+
+        foreach ($assignments as $assignment) {
+            $assignmentStart = CarbonImmutable::parse($assignment->effective_from, 'UTC');
+            $assignmentEnd = $assignment->effective_to === null ? null : CarbonImmutable::parse($assignment->effective_to, 'UTC');
+            $before = $assignment->only(['id', 'employee_id', 'reports_to_employee_id', 'relationship_type', 'status', 'effective_from', 'effective_to']);
+
+            if ($assignmentStart->equalTo($from)) {
+                throw ValidationException::withMessages(['effective_from' => 'A primary reporting assignment already starts at this time.']);
+            }
+
+            if ($assignmentStart->greaterThan($from)) {
+                $assignment->status = 'cancelled';
+                $assignment->save();
+                $changed[] = $before;
+
+                continue;
+            }
+
+            $updated = false;
+            if ($assignmentEnd === null || $assignmentEnd->greaterThan($from)) {
+                $assignment->effective_to = $from;
+                $updated = true;
+            }
+            if ($from->lessThanOrEqualTo($now) || ($assignmentEnd !== null && $assignmentEnd->lessThanOrEqualTo($now))) {
+                $assignment->status = 'ended';
+                $updated = true;
+            }
+            if ($updated) {
+                $assignment->save();
+                $changed[] = $before;
+            }
         }
 
-        $currentStart = CarbonImmutable::parse($current->effective_from, 'UTC');
-
-        if ($from->lessThanOrEqualTo($currentStart)) {
-            throw ValidationException::withMessages(['effective_from' => 'The new primary reporting assignment must start after the existing assignment.']);
-        }
-
-        $current->status = 'ended';
-        $current->effective_to = $from;
-        $current->save();
+        return $changed === [] ? null : $changed;
     }
 
     private function assertNoOverlappingAssignment(

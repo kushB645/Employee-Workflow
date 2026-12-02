@@ -81,15 +81,95 @@ class RbacFoundationTest extends TestCase
         $this->assertSame('web', Guard::getDefaultName($user));
     }
 
-    public function test_role_seed_is_idempotent_and_assigns_no_permissions_or_users(): void
+    public function test_role_seed_is_idempotent_and_assigns_scoped_permissions_without_assigning_users(): void
     {
         $this->seed(DatabaseSeeder::class);
         $this->seed(DatabaseSeeder::class);
 
         $this->assertSame(5, Role::query()->where('guard_name', 'web')->count());
-        $this->assertSame(0, Permission::query()->count());
+        $permissions = Permission::query()->where('guard_name', 'web')->orderBy('name')->pluck('name')->all();
+        $this->assertSame([
+            'attendance.corrections.manage-own',
+            'attendance.corrections.review.all',
+            'attendance.corrections.review.department',
+            'attendance.corrections.review.team',
+            'attendance.history.export-own',
+            'attendance.history.export.all',
+            'attendance.history.export.department',
+            'attendance.history.export.team',
+            'attendance.history.view-own',
+            'attendance.history.view.all',
+            'attendance.history.view.department',
+            'attendance.history.view.team',
+            'attendance.import.all',
+            'attendance.import.department',
+            'attendance.import.team',
+            'attendance.reconciliation.run',
+            'attendance.sessions.manage-own',
+            'biometric.devices.manage.all',
+            'biometric.devices.manage.department',
+            'biometric.mappings.manage.all',
+            'biometric.mappings.manage.department',
+            'biometric.mappings.manage.team',
+            'employees.chart.view',
+            'employees.invite',
+            'employees.reporting.view',
+            'employees.team-members.manage',
+            'employees.team-members.view',
+            'organization.chart.view',
+            'organization.departments.archive',
+            'organization.departments.manage',
+            'organization.departments.view',
+            'organization.designations.archive',
+            'organization.designations.manage',
+            'organization.designations.view',
+            'organization.offices.archive',
+            'organization.offices.manage',
+            'organization.offices.view',
+            'organization.reporting.manage',
+            'organization.reporting.view',
+            'organization.structure.manage',
+            'organization.structure.view',
+            'organization.team-leadership.manage',
+            'organization.teams.archive',
+            'organization.teams.manage',
+            'organization.teams.view',
+            'schedules.manage.all',
+            'schedules.manage.department',
+            'schedules.manage.team',
+            'wfh.requests.decide',
+            'wfh.requests.manage-own',
+        ], $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(0, DB::table('role_has_permissions')->count());
+        $this->assertSame(104, DB::table('role_has_permissions')->count());
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('employees.invite'));
+        $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('employees.invite'));
+        $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('employees.invite'));
+        $this->assertTrue(Role::findByName('Employee', 'web')->hasPermissionTo('wfh.requests.manage-own'));
+        $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('wfh.requests.manage-own'));
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('wfh.requests.manage-own'));
+        $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('wfh.requests.decide'));
+        $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('wfh.requests.decide'));
+        $this->assertFalse(Role::findByName('Admin', 'web')->hasPermissionTo('wfh.requests.decide'));
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('organization.structure.manage'));
+        $this->assertFalse(Role::findByName('Manager', 'web')->hasPermissionTo('organization.structure.manage'));
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('organization.team-leadership.manage'));
+        $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('organization.team-leadership.manage'));
+        $this->assertFalse(Role::findByName('Manager', 'web')->hasPermissionTo('organization.team-leadership.manage'));
+        $this->assertFalse(Role::findByName('Team Leader', 'web')->hasPermissionTo('organization.team-leadership.manage'));
+        $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('organization.team-leadership.manage'));
+        $this->assertFalse(Role::findByName('Team Leader', 'web')->hasPermissionTo('employees.team-members.manage'));
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('schedules.manage.all'));
+        $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('schedules.manage.all'));
+        $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('schedules.manage.department'));
+        $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('schedules.manage.team'));
+        $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('schedules.manage.team'));
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('attendance.import.all'));
+        $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('biometric.devices.manage.all'));
+        $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('biometric.mappings.manage.department'));
+        $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('attendance.import.team'));
+        $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('attendance.import.team'));
+        $this->assertFalse(Permission::query()->where('name', 'biometric.devices.manage.team')->exists());
     }
 
     public function test_admin_role_alone_does_not_authorize_a_permission_protected_action(): void

@@ -6,10 +6,13 @@ use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Laravel\Sanctum\HasApiTokens;
 
 #[Fillable(['office_id', 'registered_by_user_id', 'code', 'name', 'manufacturer', 'model', 'serial_number', 'source_timezone', 'status', 'last_seen_at', 'last_synced_at', 'archived_at'])]
 class BiometricDevice extends Model
 {
+    use HasApiTokens;
+
     protected $dateFormat = 'Y-m-d H:i:s.u';
 
     protected function casts(): array

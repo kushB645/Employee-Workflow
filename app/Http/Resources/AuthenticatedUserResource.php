@@ -1,0 +1,34 @@
+<?php
+
+namespace App\Http\Resources;
+
+use App\Services\Employees\WorkspaceContext;
+use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\JsonResource;
+
+class AuthenticatedUserResource extends JsonResource
+{
+    public function toArray(Request $request): array
+    {
+        $employee = $this->employee;
+        $designation = $employee?->designation;
+        $workspaceContext = app(WorkspaceContext::class);
+        $workspaces = $workspaceContext->workspacesFor($this->resource);
+
+        return [
+            'id' => (int) $this->id,
+            'name' => $this->name,
+            'email' => $this->email,
+            'roles' => collect($workspaces)->pluck('name')->sort()->values(),
+            'workspaces' => $workspaces,
+            'active_workspace' => $workspaceContext->activeWorkspace($request, $this->resource, $workspaces),
+            'employee' => $employee === null ? null : [
+                'id' => (int) $employee->id,
+                'employee_number' => $employee->employee_number,
+                'designation' => $designation?->name,
+                'department' => $designation?->department?->name,
+                'office' => $employee->office?->name,
+            ],
+        ];
+    }
+}

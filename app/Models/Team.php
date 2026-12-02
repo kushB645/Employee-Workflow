@@ -31,6 +31,11 @@ class Team extends Model
         return $this->hasMany(TeamMember::class);
     }
 
+    public function leadershipAssignments(): HasMany
+    {
+        return $this->hasMany(TeamLeadAssignment::class);
+    }
+
     public function employees(): BelongsToMany
     {
         $now = CarbonImmutable::now('UTC');

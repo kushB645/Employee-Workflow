@@ -1,0 +1,139 @@
+<?php
+
+namespace App\Services\Employees;
+
+use App\Models\Employee;
+use App\Models\User;
+use Carbon\CarbonImmutable;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use RuntimeException;
+
+class SystemAccessSessionService
+{
+    /** @param array{latitude: float, longitude: float, accuracy_meters: float, captured_at: string}|null $location */
+    public function recordLogin(User $user, Request $request, ?array $location): void
+    {
+        if (! $request->hasSession()) {
+            return;
+        }
+
+        $employee = Employee::query()
+            ->where('user_id', $user->getKey())
+            ->where('status', 'active')
+            ->whereNull('archived_at')
+            ->whereNull('employment_ended_at')
+            ->first();
+
+        if ($employee === null) {
+            return;
+        }
+
+        $fingerprint = hash('sha256', $request->session()->getId());
+        $now = CarbonImmutable::now('UTC');
+        $accessSessionId = DB::transaction(function () use ($employee, $fingerprint, $now): int {
+            $existing = DB::table('system_access_sessions')
+                ->where('session_fingerprint', $fingerprint)
+                ->lockForUpdate()
+                ->first();
+
+            if ($existing !== null) {
+                if ((int) $existing->employee_id !== (int) $employee->getKey() || $existing->status !== 'active') {
+                    throw new RuntimeException('The authenticated system session cannot be safely recorded.');
+                }
+
+                return (int) $existing->id;
+            }
+
+            return (int) DB::table('system_access_sessions')->insertGetId([
+                'employee_id' => $employee->getKey(),
+                'session_fingerprint' => $fingerprint,
+                'logged_in_at_utc' => $now,
+                'status' => 'active',
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+        }, 3);
+
+        $this->recordLocation($employee, $accessSessionId, 'login', $location, $now);
+    }
+
+    public function recordLogout(User $user, Request $request): void
+    {
+        if (! $request->hasSession()) {
+            return;
+        }
+
+        $employee = Employee::query()->where('user_id', $user->getKey())->first();
+        if ($employee === null) {
+            return;
+        }
+
+        $fingerprint = hash('sha256', $request->session()->getId());
+        $now = CarbonImmutable::now('UTC');
+        $accessSessionId = DB::transaction(function () use ($employee, $fingerprint, $now): ?int {
+            $accessSession = DB::table('system_access_sessions')
+                ->where('employee_id', $employee->getKey())
+                ->where('session_fingerprint', $fingerprint)
+                ->lockForUpdate()
+                ->first();
+
+            if ($accessSession === null || $accessSession->logged_out_at_utc !== null) {
+                return null;
+            }
+
+            DB::table('system_access_sessions')
+                ->where('id', $accessSession->id)
+                ->whereNull('logged_out_at_utc')
+                ->update([
+                    'logged_out_at_utc' => $now,
+                    'status' => 'closed',
+                    'updated_at' => $now,
+                ]);
+
+            return (int) $accessSession->id;
+        }, 3);
+
+        if ($accessSessionId !== null) {
+            $this->recordLocation($employee, $accessSessionId, 'logout', null, $now);
+        }
+    }
+
+    public function activeSessionIdForEmployee(int $employeeId, Request $request): ?int
+    {
+        if (! $request->hasSession()) {
+            return null;
+        }
+
+        $fingerprint = hash('sha256', $request->session()->getId());
+
+        $id = DB::table('system_access_sessions')
+            ->where('employee_id', $employeeId)
+            ->where('session_fingerprint', $fingerprint)
+            ->where('status', 'active')
+            ->whereNull('logged_out_at_utc')
+            ->value('id');
+
+        return $id === null ? null : (int) $id;
+    }
+
+    /** @param array{latitude: float, longitude: float, accuracy_meters: float, captured_at: string}|null $location */
+    private function recordLocation(Employee $employee, int $accessSessionId, string $event, ?array $location, CarbonImmutable $receivedAt): void
+    {
+        $hasLocation = $location !== null;
+        DB::table('attendance_location_records')->insert([
+            'employee_id' => $employee->getKey(),
+            'system_access_session_id' => $accessSessionId,
+            'attendance_session_id' => null,
+            'approved_work_location_id' => null,
+            'event_type' => $event,
+            'latitude' => $hasLocation ? $location['latitude'] : null,
+            'longitude' => $hasLocation ? $location['longitude'] : null,
+            'accuracy_meters' => $hasLocation ? $location['accuracy_meters'] : null,
+            'captured_at_utc' => $hasLocation ? CarbonImmutable::parse($location['captured_at'])->utc() : $receivedAt,
+            'verification_status' => $hasLocation ? 'pending' : 'not_provided',
+            'created_at' => $receivedAt,
+            'updated_at' => $receivedAt,
+        ]);
+    }
+}

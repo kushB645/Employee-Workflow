@@ -6,15 +6,31 @@ use App\Models\BiometricDevice;
 use App\Models\BiometricDeviceEmployeeMapping;
 use App\Models\Employee;
 use App\Models\User;
+use App\Services\Employees\OrganizationAudit;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
 class BiometricMappingService
 {
-    public function __construct(private readonly BiometricAuthorizationService $authorization) {}
+    public function __construct(
+        private readonly BiometricAuthorizationService $authorization,
+        private readonly OrganizationAudit $audit,
+    ) {}
+
+    public function history(User $actor, int $deviceId, int $perPage = 20): LengthAwarePaginator
+    {
+        $currentActor = $this->authorization->activeActor($actor);
+        $device = BiometricDevice::query()->whereKey($deviceId)->firstOrFail();
+        $this->authorization->assertDeviceScope($currentActor, 'biometric.mappings.manage', $device);
+
+        return BiometricDeviceEmployeeMapping::query()->with(['employee.designation', 'assignedBy'])
+            ->where('device_id', $device->id)->orderByDesc('effective_from')->orderByDesc('id')
+            ->paginate(max(1, min($perPage, 100)));
+    }
 
     public function assign(User $actor, int $deviceId, int $employeeId, string $externalIdentifier, string $effectiveFrom, ?string $effectiveTo = null): BiometricDeviceEmployeeMapping
     {
@@ -82,7 +98,7 @@ class BiometricMappingService
                 : ($from->greaterThan($now) ? 'scheduled' : 'active');
 
             try {
-                return BiometricDeviceEmployeeMapping::query()->create([
+                $mapping = BiometricDeviceEmployeeMapping::query()->create([
                     'device_id' => $device->id,
                     'employee_id' => $employee->id,
                     'assigned_by_user_id' => $currentActor->id,
@@ -91,6 +107,9 @@ class BiometricMappingService
                     'effective_to' => $to,
                     'status' => $status,
                 ]);
+                $this->audit->record($currentActor, 'biometric.employee_mapping_assigned', 'biometric_employee_mapping', $mapping->id, null, $this->auditState($mapping));
+
+                return $mapping;
             } catch (QueryException $exception) {
                 if ($exception->getCode() !== '23000') {
                     throw $exception;
@@ -133,10 +152,18 @@ class BiometricMappingService
                 throw ValidationException::withMessages(['mapping' => 'Only a future scheduled mapping can be cancelled.']);
             }
 
+            $before = $this->auditState($mapping);
             $mapping->status = 'cancelled';
             $mapping->save();
+            $this->audit->record($currentActor, 'biometric.employee_mapping_cancelled', 'biometric_employee_mapping', $mapping->id, $before, $this->auditState($mapping));
 
             return $mapping->refresh();
         }, 3);
+    }
+
+    /** @return array<string, mixed> */
+    private function auditState(BiometricDeviceEmployeeMapping $mapping): array
+    {
+        return $mapping->only(['id', 'device_id', 'employee_id', 'assigned_by_user_id', 'external_employee_identifier', 'effective_from', 'effective_to', 'status']);
     }
 }

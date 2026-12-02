@@ -1,0 +1,348 @@
+<?php
+
+namespace App\Services\Employees;
+
+use App\Models\User;
+use BackedEnum;
+use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Http\Request;
+use Illuminate\Session\Store;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Spatie\Permission\Contracts\Permission as PermissionContract;
+use Spatie\Permission\Models\Role;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
+
+class WorkspaceContext
+{
+    private const ACTIVE_ROLE_KEY = 'auth.active_workspace_role_id';
+
+    private const INVALIDATED_KEY = 'auth.active_workspace_invalidated';
+
+    public function initialize(Request $request, User $user): ?Role
+    {
+        $session = $this->sessionFor($request);
+        $roles = $this->assignedRoles($user);
+
+        if ($session === null) {
+            return null;
+        }
+
+        $invalidated = $session->get(self::INVALIDATED_KEY);
+        if (is_array($invalidated) && (int) ($invalidated['user_id'] ?? 0) !== (int) $user->getKey()) {
+            $session->forget(self::INVALIDATED_KEY);
+            $invalidated = null;
+        }
+
+        $storedActiveState = $session->get(self::ACTIVE_ROLE_KEY);
+        if (is_array($storedActiveState) && (int) ($storedActiveState['user_id'] ?? 0) !== (int) $user->getKey()) {
+            $session->forget(self::ACTIVE_ROLE_KEY);
+        }
+
+        if ($session->has(self::ACTIVE_ROLE_KEY)) {
+            $activeState = $session->get(self::ACTIVE_ROLE_KEY);
+            $activeRoleId = is_array($activeState)
+                && (int) ($activeState['user_id'] ?? 0) === (int) $user->getKey()
+                ? filter_var($activeState['role_id'] ?? null, FILTER_VALIDATE_INT)
+                : false;
+            $activeRole = $activeRoleId === false ? null : $roles->firstWhere('id', (int) $activeRoleId);
+
+            if ($activeRole !== null) {
+                $this->setRequestContext($request, $user, $activeRole);
+
+                return $activeRole;
+            }
+
+            $session->forget(self::ACTIVE_ROLE_KEY);
+            $session->put(self::INVALIDATED_KEY, [
+                'user_id' => (int) $user->getKey(),
+                'invalidated_at' => now('UTC')->toIso8601String(),
+            ]);
+            $invalidated = $session->get(self::INVALIDATED_KEY);
+        }
+
+        if (is_array($invalidated)) {
+            $request->attributes->set('workspace.invalidated', true);
+
+            return null;
+        }
+
+        $initialRole = $this->initialRole($roles);
+        if ($initialRole === null) {
+            return null;
+        }
+
+        $session->put(self::ACTIVE_ROLE_KEY, [
+            'user_id' => (int) $user->getKey(),
+            'role_id' => (int) $initialRole->getKey(),
+        ]);
+        $this->setRequestContext($request, $user, $initialRole);
+
+        return $initialRole;
+    }
+
+    /** @return list<array{id: int, name: string, permissions: list<string>}> */
+    public function workspacesFor(User $user): array
+    {
+        $roles = $this->prioritizedRoles($this->assignedRoles($user));
+        $permissionNames = $this->permissionsByRole($roles->modelKeys());
+
+        return $roles->map(static fn (Role $role): array => [
+            'id' => (int) $role->getKey(),
+            'name' => (string) $role->name,
+            'permissions' => $permissionNames[(int) $role->getKey()] ?? [],
+        ])->values()->all();
+    }
+
+    /** @param list<array{id: int, name: string, permissions: list<string>}>|null $workspaces */
+    public function activeWorkspace(Request $request, User $user, ?array $workspaces = null): ?array
+    {
+        $roleId = $request->attributes->get('workspace.role_id');
+
+        $session = $this->sessionFor($request);
+        if ($roleId === null && $session !== null) {
+            $activeState = $session->get(self::ACTIVE_ROLE_KEY);
+            $roleId = is_array($activeState)
+                && (int) ($activeState['user_id'] ?? 0) === (int) $user->getKey()
+                ? $activeState['role_id'] ?? null
+                : null;
+        }
+
+        if (! is_numeric($roleId)) {
+            return null;
+        }
+
+        $workspaces ??= $this->workspacesFor($user);
+
+        return collect($workspaces)->firstWhere('id', (int) $roleId);
+    }
+
+    public function hasInvalidatedWorkspace(Request $request, User $user): bool
+    {
+        $state = $this->sessionFor($request)?->get(self::INVALIDATED_KEY);
+
+        return is_array($state) && (int) ($state['user_id'] ?? 0) === (int) $user->getKey();
+    }
+
+    public function activeRoleName(User $user): ?string
+    {
+        $request = app('request');
+        $contextUserId = $request->attributes->get('workspace.user_id');
+        $roleId = $request->attributes->get('workspace.role_id');
+
+        if ((int) $contextUserId !== (int) $user->getKey() || ! is_numeric($roleId)) {
+            return null;
+        }
+
+        $query = $user->roles()
+            ->whereKey((int) $roleId)
+            ->where('roles.guard_name', 'web');
+
+        if (DB::transactionLevel() > 0) {
+            $query->lockForUpdate();
+        }
+
+        return $query->value('roles.name');
+    }
+
+    public function allowsPermission(User $user, mixed $permission, ?string $guardName = null, bool $lock = false): bool
+    {
+        $request = app('request');
+        $contextUserId = $request->attributes->get('workspace.user_id');
+        $roleId = $request->attributes->get('workspace.role_id');
+
+        if (
+            (int) $contextUserId !== (int) $user->getKey()
+            || ! is_numeric($roleId)
+            || ($guardName !== null && $guardName !== 'web')
+            || ! $this->isAssignedRole($user, (int) $roleId, $lock)
+        ) {
+            return false;
+        }
+
+        $guardName = 'web';
+        if ($permission instanceof PermissionContract) {
+            if ($permission->guard_name !== $guardName) {
+                return false;
+            }
+            $permission = $permission->name;
+        } elseif ($permission instanceof BackedEnum) {
+            $permission = $permission->value;
+        }
+
+        $tables = config('permission.table_names');
+        $columns = config('permission.column_names');
+        $rolePivot = $columns['role_pivot_key'] ?? 'role_id';
+        $permissionPivot = $columns['permission_pivot_key'] ?? 'permission_id';
+
+        if (is_int($permission)) {
+            $permission = DB::table($tables['permissions'])
+                ->where('id', $permission)
+                ->where('guard_name', $guardName)
+                ->value('name');
+        }
+
+        if (! is_string($permission) || $permission === '') {
+            return false;
+        }
+
+        $query = DB::table($tables['role_has_permissions'].' as role_permissions')
+            ->join($tables['permissions'].' as permissions', 'permissions.id', '=', 'role_permissions.'.$permissionPivot)
+            ->where('role_permissions.'.$rolePivot, (int) $roleId)
+            ->where('permissions.guard_name', $guardName)
+            ->where('permissions.name', $permission)
+            ->select('role_permissions.'.$rolePivot);
+
+        if ($lock) {
+            $query->lockForUpdate();
+
+            return $query->first() !== null;
+        }
+
+        return $query->exists();
+    }
+
+    /** @return array{id: int, name: string, permissions: list<string>} */
+    public function switch(Request $request, User $user, int $roleId): array
+    {
+        $session = $this->sessionFor($request);
+        abort_unless($session !== null, 409, 'Workspace switching requires an authenticated session.');
+
+        $workspace = DB::transaction(function () use ($session, $user, $roleId): array {
+            $lockedUser = User::query()->whereKey($user->getKey())->lockForUpdate()->firstOrFail();
+            $role = $lockedUser->roles()
+                ->whereKey($roleId)
+                ->where('roles.guard_name', 'web')
+                ->lockForUpdate()
+                ->first();
+
+            if ($role === null) {
+                throw new NotFoundHttpException;
+            }
+
+            $previousState = $session->get(self::ACTIVE_ROLE_KEY);
+            $previousRoleId = is_array($previousState)
+                && (int) ($previousState['user_id'] ?? 0) === (int) $lockedUser->getKey()
+                ? $previousState['role_id'] ?? null
+                : null;
+            $previousRoleName = is_numeric($previousRoleId)
+                ? $lockedUser->roles()->whereKey((int) $previousRoleId)->value('roles.name')
+                : null;
+
+            app(AuthenticationSecurityAudit::class)->record(
+                $lockedUser,
+                'auth.workspace_switched',
+                'from='.($previousRoleName ?? 'none').';to='.$role->name,
+            );
+
+            return [
+                'id' => (int) $role->getKey(),
+                'name' => (string) $role->name,
+                'permissions' => $this->permissionsByRole([(int) $role->getKey()])[(int) $role->getKey()] ?? [],
+            ];
+        }, 3);
+
+        $session->put(self::ACTIVE_ROLE_KEY, [
+            'user_id' => (int) $user->getKey(),
+            'role_id' => $workspace['id'],
+        ]);
+        $session->forget(self::INVALIDATED_KEY);
+        $request->attributes->set('workspace.user_id', (int) $user->getKey());
+        $request->attributes->set('workspace.role_id', $workspace['id']);
+        $request->attributes->set('workspace.role_name', $workspace['name']);
+        $request->attributes->set('workspace.invalidated', false);
+
+        return $workspace;
+    }
+
+    /** @param Collection<int, Role> $roles */
+    public function initialRole(Collection $roles): ?Role
+    {
+        return $this->prioritizedRoles($roles)->first();
+    }
+
+    /** @param Collection<int, Role> $roles
+     * @return Collection<int, Role>
+     */
+    private function prioritizedRoles(Collection $roles): Collection
+    {
+        $priority = array_flip(config('auth.workspace.initial_role_priority', []));
+
+        return $roles->sort(function (Role $left, Role $right) use ($priority): int {
+            $leftPriority = $priority[$left->name] ?? PHP_INT_MAX;
+            $rightPriority = $priority[$right->name] ?? PHP_INT_MAX;
+
+            return [$leftPriority, strtolower($left->name), (int) $left->getKey()]
+                <=> [$rightPriority, strtolower($right->name), (int) $right->getKey()];
+        })->values();
+    }
+
+    /** @return Collection<int, Role> */
+    private function assignedRoles(User $user): Collection
+    {
+        return $user->roles()
+            ->where('roles.guard_name', 'web')
+            ->get();
+    }
+
+    private function isAssignedRole(User $user, int $roleId, bool $lock = false): bool
+    {
+        $query = $user->roles()
+            ->whereKey($roleId)
+            ->where('roles.guard_name', 'web');
+
+        if ($lock) {
+            $query->lockForUpdate();
+
+            return $query->first() !== null;
+        }
+
+        return $query->exists();
+    }
+
+    /** @param list<int> $roleIds
+     * @return array<int, list<string>>
+     */
+    private function permissionsByRole(array $roleIds): array
+    {
+        if ($roleIds === []) {
+            return [];
+        }
+
+        $tables = config('permission.table_names');
+        $columns = config('permission.column_names');
+        $rolePivot = $columns['role_pivot_key'] ?? 'role_id';
+        $permissionPivot = $columns['permission_pivot_key'] ?? 'permission_id';
+
+        return DB::table($tables['role_has_permissions'].' as role_permissions')
+            ->join($tables['permissions'].' as permissions', 'permissions.id', '=', 'role_permissions.'.$permissionPivot)
+            ->whereIn('role_permissions.'.$rolePivot, $roleIds)
+            ->where('permissions.guard_name', 'web')
+            ->get([
+                'role_permissions.'.$rolePivot.' as role_id',
+                'permissions.name',
+            ])
+            ->groupBy('role_id')
+            ->map(static fn ($rows): array => $rows->pluck('name')->sort(SORT_STRING)->values()->all())
+            ->all();
+    }
+
+    private function setRequestContext(Request $request, User $user, Role $role): void
+    {
+        $request->attributes->set('workspace.user_id', (int) $user->getKey());
+        $request->attributes->set('workspace.role_id', (int) $role->getKey());
+        $request->attributes->set('workspace.role_name', (string) $role->name);
+        $request->attributes->set('workspace.invalidated', false);
+    }
+
+    private function sessionFor(Request $request): ?Store
+    {
+        if ($request->hasSession()) {
+            return $request->session();
+        }
+
+        $session = Auth::guard('web')->getSession();
+
+        return $session instanceof Store ? $session : null;
+    }
+}

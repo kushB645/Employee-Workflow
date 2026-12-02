@@ -3,6 +3,7 @@
 namespace Database\Seeders;
 
 use Illuminate\Database\Seeder;
+use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 
 class DatabaseSeeder extends Seeder
@@ -12,11 +13,141 @@ class DatabaseSeeder extends Seeder
      */
     public function run(): void
     {
+        $roles = [];
+
         foreach (['Employee', 'Team Leader', 'Manager', 'HR', 'Admin'] as $name) {
-            Role::query()->firstOrCreate([
+            $roles[$name] = Role::query()->firstOrCreate([
                 'name' => $name,
                 'guard_name' => 'web',
             ]);
+        }
+
+        $permissionsByRole = [
+            'Employee' => [
+                'wfh.requests.manage-own',
+                'employees.reporting.view',
+                'attendance.sessions.manage-own',
+                'attendance.history.view-own',
+                'attendance.history.export-own',
+                'attendance.corrections.manage-own',
+            ],
+            'Team Leader' => [
+                'wfh.requests.manage-own',
+                'wfh.requests.decide',
+                'schedules.manage.team',
+                'employees.team-members.view',
+                'employees.reporting.view',
+                'employees.chart.view',
+                'biometric.mappings.manage.team',
+                'attendance.import.team',
+                'attendance.sessions.manage-own',
+                'attendance.history.view-own',
+                'attendance.history.view.team',
+                'attendance.history.export-own',
+                'attendance.history.export.team',
+                'attendance.corrections.manage-own',
+                'attendance.corrections.review.team',
+            ],
+            'Manager' => [
+                'employees.invite',
+                'wfh.requests.manage-own',
+                'wfh.requests.decide',
+                'schedules.manage.department',
+                'employees.team-members.view',
+                'employees.team-members.manage',
+                'employees.reporting.view',
+                'employees.chart.view',
+                'biometric.devices.manage.department',
+                'biometric.mappings.manage.department',
+                'attendance.import.department',
+                'attendance.sessions.manage-own',
+                'attendance.history.view-own',
+                'attendance.history.view.department',
+                'attendance.history.export-own',
+                'attendance.history.export.department',
+                'attendance.corrections.manage-own',
+                'attendance.corrections.review.department',
+            ],
+            'HR' => [
+                'wfh.requests.manage-own',
+                'employees.reporting.view',
+                'schedules.manage.all',
+                'organization.departments.view',
+                'organization.departments.manage',
+                'organization.departments.archive',
+                'organization.designations.view',
+                'organization.designations.manage',
+                'organization.designations.archive',
+                'organization.offices.view',
+                'organization.offices.manage',
+                'organization.offices.archive',
+                'organization.teams.view',
+                'organization.teams.manage',
+                'organization.teams.archive',
+                'organization.structure.view',
+                'organization.structure.manage',
+                'organization.team-leadership.manage',
+                'organization.reporting.view',
+                'organization.reporting.manage',
+                'organization.chart.view',
+                'biometric.devices.manage.all',
+                'biometric.mappings.manage.all',
+                'attendance.import.all',
+                'attendance.sessions.manage-own',
+                'attendance.history.view-own',
+                'attendance.history.view.all',
+                'attendance.history.export-own',
+                'attendance.history.export.all',
+                'attendance.corrections.manage-own',
+                'attendance.corrections.review.all',
+                'attendance.reconciliation.run',
+            ],
+            'Admin' => [
+                'employees.invite',
+                'wfh.requests.manage-own',
+                'employees.reporting.view',
+                'schedules.manage.all',
+                'organization.departments.view',
+                'organization.departments.manage',
+                'organization.departments.archive',
+                'organization.designations.view',
+                'organization.designations.manage',
+                'organization.designations.archive',
+                'organization.offices.view',
+                'organization.offices.manage',
+                'organization.offices.archive',
+                'organization.teams.view',
+                'organization.teams.manage',
+                'organization.teams.archive',
+                'organization.structure.view',
+                'organization.structure.manage',
+                'organization.team-leadership.manage',
+                'organization.reporting.view',
+                'organization.reporting.manage',
+                'organization.chart.view',
+                'biometric.devices.manage.all',
+                'biometric.mappings.manage.all',
+                'attendance.import.all',
+                'attendance.sessions.manage-own',
+                'attendance.history.view-own',
+                'attendance.history.view.all',
+                'attendance.history.export-own',
+                'attendance.history.export.all',
+                'attendance.corrections.manage-own',
+                'attendance.corrections.review.all',
+                'attendance.reconciliation.run',
+            ],
+        ];
+
+        foreach ($permissionsByRole as $roleName => $permissionNames) {
+            foreach ($permissionNames as $permissionName) {
+                $permission = Permission::query()->firstOrCreate([
+                    'name' => $permissionName,
+                    'guard_name' => 'web',
+                ]);
+
+                $roles[$roleName]->givePermissionTo($permission);
+            }
         }
     }
 }

@@ -5,8 +5,10 @@ namespace App\Services\Employees;
 use App\Models\Employee;
 use App\Models\Team;
 use App\Models\TeamMember;
+use App\Models\User;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
+use Closure;
 use Illuminate\Database\QueryException;
 use Illuminate\Validation\ValidationException;
 
@@ -20,6 +22,8 @@ class TeamMembershipService
         string $membershipType,
         CarbonInterface $effectiveFrom,
         ?CarbonInterface $effectiveTo = null,
+        ?Closure $authorize = null,
+        ?User $actor = null,
     ): TeamMember {
         if (! in_array($membershipType, ['primary', 'secondary'], true)) {
             throw ValidationException::withMessages(['membership_type' => 'The team membership type is invalid.']);
@@ -32,7 +36,7 @@ class TeamMembershipService
             throw ValidationException::withMessages(['effective_to' => 'The end time must be later than the start time.']);
         }
 
-        return $this->structureLock->run(function () use ($employeeId, $teamId, $membershipType, $from, $to): TeamMember {
+        return $this->structureLock->run(function () use ($employeeId, $teamId, $membershipType, $from, $to, $authorize, $actor): TeamMember {
             $employee = Employee::query()->whereKey($employeeId)->lockForUpdate()->first();
             $team = Team::query()->whereKey($teamId)->lockForUpdate()->first();
 
@@ -44,12 +48,20 @@ class TeamMembershipService
                 throw ValidationException::withMessages(['team_membership' => 'Only active employees and teams can be assigned.']);
             }
 
+            if ((int) $employee->designation()->value('department_id') !== (int) $team->department_id) {
+                throw ValidationException::withMessages(['team_id' => 'The team must belong to the employee\'s department.']);
+            }
+
+            if ($authorize !== null) {
+                $authorize($employee, $team);
+            }
+
             $now = CarbonImmutable::now('UTC');
             $status = $to !== null && $to->lessThanOrEqualTo($now)
                 ? 'ended'
                 : ($from->greaterThan($now) ? 'scheduled' : 'active');
 
-            $this->closeReplacedPrimaryMembership($employeeId, $membershipType, $from, $status);
+            $replacedMembership = $this->closeReplacedPrimaryMembership($employeeId, $membershipType, $from, $status);
             $this->assertNoOverlappingMembership($employeeId, $teamId, $membershipType, $from, $to);
 
             try {
@@ -62,6 +74,23 @@ class TeamMembershipService
                 ]);
                 $membership->status = $status;
                 $membership->save();
+
+                app(TeamLeadershipService::class)->reconcileMembershipChangeWithinTransaction(
+                    $employeeId,
+                    $from,
+                    $actor,
+                );
+
+                if ($actor !== null) {
+                    app(OrganizationAudit::class)->record(
+                        $actor,
+                        $replacedMembership === null ? 'organization.team_membership.assigned' : 'organization.team_membership.transferred',
+                        'team_member',
+                        (int) $membership->getKey(),
+                        $replacedMembership,
+                        $membership->only(['id', 'employee_id', 'team_id', 'membership_type', 'status', 'effective_from', 'effective_to']),
+                    );
+                }
 
                 return $membership;
             } catch (QueryException $exception) {
@@ -79,32 +108,55 @@ class TeamMembershipService
         string $membershipType,
         CarbonImmutable $from,
         string $status,
-    ): void {
+    ): ?array {
         if ($membershipType !== 'primary' || $status === 'ended') {
-            return;
+            return null;
         }
 
-        $current = TeamMember::query()
+        $assignments = TeamMember::query()
             ->where('employee_id', $employeeId)
             ->where('membership_type', 'primary')
-            ->where('status', 'active')
-            ->where(function ($query) use ($from): void {
-                $query->whereNull('effective_to')->orWhere('effective_to', '>', $from);
-            })
+            ->whereIn('status', ['active', 'scheduled'])
+            ->orderBy('effective_from')
             ->lockForUpdate()
-            ->first();
+            ->get();
 
-        if ($current === null) {
-            return;
+        $changed = [];
+        $now = CarbonImmutable::now('UTC');
+
+        foreach ($assignments as $assignment) {
+            $assignmentStart = CarbonImmutable::parse($assignment->effective_from, 'UTC');
+            $assignmentEnd = $assignment->effective_to === null ? null : CarbonImmutable::parse($assignment->effective_to, 'UTC');
+            $before = $assignment->only(['id', 'employee_id', 'team_id', 'membership_type', 'status', 'effective_from', 'effective_to']);
+
+            if ($assignmentStart->equalTo($from)) {
+                throw ValidationException::withMessages(['effective_from' => 'A primary team assignment already starts at this time.']);
+            }
+
+            if ($assignmentStart->greaterThan($from)) {
+                $assignment->status = 'cancelled';
+                $assignment->save();
+                $changed[] = $before;
+
+                continue;
+            }
+
+            $updated = false;
+            if ($assignmentEnd === null || $assignmentEnd->greaterThan($from)) {
+                $assignment->effective_to = $from;
+                $updated = true;
+            }
+            if ($from->lessThanOrEqualTo($now) || ($assignmentEnd !== null && $assignmentEnd->lessThanOrEqualTo($now))) {
+                $assignment->status = 'ended';
+                $updated = true;
+            }
+            if ($updated) {
+                $assignment->save();
+                $changed[] = $before;
+            }
         }
 
-        if ($from->lessThanOrEqualTo(CarbonImmutable::parse($current->effective_from, 'UTC'))) {
-            throw ValidationException::withMessages(['effective_from' => 'The new primary team membership must start after the existing membership.']);
-        }
-
-        $current->status = 'ended';
-        $current->effective_to = $from;
-        $current->save();
+        return $changed === [] ? null : $changed;
     }
 
     private function assertNoOverlappingMembership(

@@ -4,6 +4,20 @@ use App\Models\User;
 
 return [
 
+    'workspace' => [
+        'initial_role_priority' => ['Employee', 'Team Leader', 'Manager', 'HR', 'Admin'],
+    ],
+
+    'location' => [
+        'max_accuracy_meters' => (float) env('LOGIN_LOCATION_MAX_ACCURACY_METERS', 100),
+        'max_age_seconds' => (int) env('LOGIN_LOCATION_MAX_AGE_SECONDS', 120),
+        'future_skew_seconds' => (int) env('LOGIN_LOCATION_FUTURE_SKEW_SECONDS', 10),
+    ],
+
+    'mfa' => [
+        'challenge_ttl_seconds' => (int) env('MFA_CHALLENGE_TTL_SECONDS', 300),
+    ],
+
     /*
     |--------------------------------------------------------------------------
     | Authentication Defaults
@@ -113,5 +127,7 @@ return [
     */
 
     'password_timeout' => env('AUTH_PASSWORD_TIMEOUT', 10800),
+
+    'employee_invitation_expire_minutes' => (int) env('EMPLOYEE_INVITATION_EXPIRE_MINUTES', 10080),
 
 ];

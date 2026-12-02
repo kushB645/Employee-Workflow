@@ -3,6 +3,7 @@
 namespace App\Models;
 
 // use Illuminate\Contracts\Auth\MustVerifyEmail;
+use App\Services\Employees\WorkspaceContext;
 use Database\Factories\UserFactory;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
@@ -23,7 +24,20 @@ class User extends Authenticatable
     protected $guard_name = 'web';
 
     /** @use HasFactory<UserFactory> */
-    use HasApiTokens, HasFactory, HasRoles, Notifiable, SoftDeletes, TwoFactorAuthenticatable;
+    use HasApiTokens, HasFactory, HasRoles, Notifiable, SoftDeletes, TwoFactorAuthenticatable {
+        hasPermissionTo as protected hasPermissionToAcrossAssignedRoles;
+    }
+
+    public function hasPermissionTo($permission, ?string $guardName = null): bool
+    {
+        $request = app('request');
+
+        if ($request->is('api/*')) {
+            return app(WorkspaceContext::class)->allowsPermission($this, $permission, $guardName);
+        }
+
+        return $this->hasPermissionToAcrossAssignedRoles($permission, $guardName);
+    }
 
     /**
      * Get the attributes that should be cast.
@@ -44,6 +58,55 @@ class User extends Authenticatable
         ];
     }
 
+    public function canAuthenticate(): bool
+    {
+        return $this->canCompleteAuthentication() && $this->two_factor_confirmed_at === null;
+    }
+
+    public function canCompleteAuthentication(): bool
+    {
+        if (
+            $this->trashed()
+            || $this->account_status !== 'active'
+            || $this->email_verified_at === null
+            || $this->must_change_password
+            || ($this->temporary_password_expires_at !== null && $this->temporary_password_expires_at->isPast())
+        ) {
+            return false;
+        }
+
+        $employee = $this->relationLoaded('employee')
+            ? $this->getRelation('employee')
+            : $this->employee()->first();
+
+        return $employee instanceof Employee
+            && $employee->status === 'active'
+            && $employee->archived_at === null
+            && $employee->employment_ended_at === null;
+    }
+
+    public function canRecoverPassword(): bool
+    {
+        if (
+            $this->trashed()
+            || $this->account_status !== 'active'
+            || $this->email_verified_at === null
+            || $this->must_change_password
+            || ($this->temporary_password_expires_at !== null && $this->temporary_password_expires_at->isPast())
+        ) {
+            return false;
+        }
+
+        $employee = $this->relationLoaded('employee')
+            ? $this->getRelation('employee')
+            : $this->employee()->first();
+
+        return $employee instanceof Employee
+            && $employee->status === 'active'
+            && $employee->archived_at === null
+            && $employee->employment_ended_at === null;
+    }
+
     public function employee(): HasOne
     {
         return $this->hasOne(Employee::class);
@@ -62,5 +125,15 @@ class User extends Authenticatable
     public function issuedShiftAssignments(): HasMany
     {
         return $this->hasMany(EmployeeShiftAssignment::class, 'assigned_by_user_id');
+    }
+
+    public function assignedTeamLeadAssignments(): HasMany
+    {
+        return $this->hasMany(TeamLeadAssignment::class, 'assigned_by_user_id');
+    }
+
+    public function submittedWfhRequests(): HasMany
+    {
+        return $this->hasMany(EmployeeWfhRequest::class, 'requested_by_user_id');
     }
 }

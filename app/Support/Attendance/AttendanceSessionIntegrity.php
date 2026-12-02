@@ -17,6 +17,9 @@ final class AttendanceSessionIntegrity
             throw new LogicException('Attendance sessions must be recorded inside a database transaction.');
         }
 
+        if ($connection->table('employees')->where('id', $session->employee_id)->lockForUpdate()->first(['id']) === null) {
+            throw new LogicException('An attendance session requires an existing employee.');
+        }
         $day = AttendanceDay::query()
             ->whereKey($session->attendance_day_id)
             ->lockForUpdate()
@@ -63,7 +66,7 @@ final class AttendanceSessionIntegrity
         }
 
         $sessions = $connection->table('attendance_sessions')
-            ->where('attendance_day_id', $day->id)
+            ->where('employee_id', $session->employee_id)
             ->where('status', 'active')
             ->orderBy('id')
             ->lockForUpdate()
@@ -79,6 +82,44 @@ final class AttendanceSessionIntegrity
 
             if ($window->overlaps($existingWindow)) {
                 throw ValidationException::withMessages(['session' => 'Attendance session time ranges cannot overlap.']);
+            }
+        }
+    }
+
+    public function assertUpdateIsSafe(AttendanceSession $session): void
+    {
+        $connection = $session->getConnection();
+        if ($connection->transactionLevel() < 1) {
+            throw new LogicException('Attendance session changes must be recorded inside a database transaction.');
+        }
+
+        if ($connection->table('employees')->where('id', $session->employee_id)->lockForUpdate()->first(['id']) === null) {
+            throw new LogicException('An attendance session requires an existing employee.');
+        }
+        $day = AttendanceDay::query()
+            ->whereKey($session->attendance_day_id)
+            ->lockForUpdate()
+            ->firstOrFail();
+
+        if ((int) $day->employee_id !== (int) $session->employee_id) {
+            throw ValidationException::withMessages(['employee_id' => 'A session must belong to the attendance day employee.']);
+        }
+
+        $window = AttendanceSessionWindow::fromUtc($session->check_in_at_utc, $session->check_out_at_utc);
+        $sessions = $connection->table('attendance_sessions')
+            ->where('employee_id', $session->employee_id)
+            ->where('status', 'active')
+            ->where('id', '<>', $session->getKey())
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get(['check_in_at_utc', 'check_out_at_utc']);
+
+        foreach ($sessions as $existing) {
+            $existingWindow = AttendanceSessionWindow::fromUtc($existing->check_in_at_utc, $existing->check_out_at_utc);
+            if (($window->checkInAtUtc !== null && $window->checkInAtUtc == $existingWindow->checkInAtUtc)
+                || ($window->checkOutAtUtc !== null && $window->checkOutAtUtc == $existingWindow->checkOutAtUtc)
+                || $window->overlaps($existingWindow)) {
+                throw ValidationException::withMessages(['session' => 'Attendance session time ranges cannot overlap or reuse a boundary.']);
             }
         }
     }

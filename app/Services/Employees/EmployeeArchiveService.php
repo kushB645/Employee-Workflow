@@ -13,13 +13,13 @@ class EmployeeArchiveService
 {
     public function __construct(private readonly EmployeeStructureLock $structureLock) {}
 
-    public function archive(int $employeeId, ?CarbonInterface $archivedAt = null): Employee
+    public function archive(int $employeeId, ?CarbonInterface $archivedAt = null, ?User $actor = null): Employee
     {
         $at = $archivedAt === null
             ? CarbonImmutable::now('UTC')
             : CarbonImmutable::instance($archivedAt)->utc();
 
-        return $this->structureLock->run(function () use ($employeeId, $at): Employee {
+        return $this->structureLock->run(function () use ($employeeId, $at, $actor): Employee {
             $employee = Employee::query()->whereKey($employeeId)->lockForUpdate()->firstOrFail();
 
             if ($employee->status === 'archived') {
@@ -35,6 +35,12 @@ class EmployeeArchiveService
             }
 
             $this->closeTeamMemberships($employeeId, $at);
+            app(TeamLeadershipService::class)->reconcileMembershipChangeWithinTransaction(
+                $employeeId,
+                $at,
+                $actor,
+                'employee_archived',
+            );
             $this->closeReportingRelationships($employeeId, $at);
 
             $user = User::withTrashed()->whereKey($employee->user_id)->lockForUpdate()->firstOrFail();

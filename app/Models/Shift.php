@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Services\Shifts\ShiftTiming;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -29,5 +30,10 @@ class Shift extends Model
     public function attendanceDays(): HasMany
     {
         return $this->hasMany(AttendanceDay::class);
+    }
+
+    public function expectedWorkingMinutes(): int
+    {
+        return ShiftTiming::paidMinutes($this->start_time, $this->end_time, (int) $this->break_duration_minutes);
     }
 }

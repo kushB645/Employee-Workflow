@@ -2,6 +2,7 @@
 
 namespace Tests;
 
+use App\Models\User;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use RuntimeException;
 
@@ -11,7 +12,7 @@ abstract class TestCase extends BaseTestCase
 
     private const TEST_DB_HOST = '127.0.0.1';
 
-    private const TEST_DB_PORT = '13317';
+    private const TEST_DB_PORT = '13318';
 
     private const TEST_DB_USERNAME = 'eev_test_runner';
 
@@ -68,10 +69,26 @@ abstract class TestCase extends BaseTestCase
         }
 
         $providedCaPath = realpath($settings['ORG_TEST_DB_SSL_CA']);
-        $expectedCaPath = realpath(sys_get_temp_dir().DIRECTORY_SEPARATOR.'EEV-Workforce-MySQL-Integration-Test'.DIRECTORY_SEPARATOR.'ca.pem');
+        $localAppDataPath = getenv('LOCALAPPDATA');
+        $expectedCaPath = is_string($localAppDataPath)
+            ? realpath($localAppDataPath.DIRECTORY_SEPARATOR.'EEV-Workforce-MySQL-8.4.13.1'.DIRECTORY_SEPARATOR.'tls'.DIRECTORY_SEPARATOR.'ca.pem')
+            : false;
 
         if ($providedCaPath === false || $expectedCaPath === false || $providedCaPath !== $expectedCaPath) {
             throw new RuntimeException('MySQL integration tests require the dedicated local test CA certificate.');
         }
+    }
+
+    protected function selectWorkspaceForTest(User $user, string $roleName): void
+    {
+        $role = $user->roles()
+            ->where('roles.name', $roleName)
+            ->where('roles.guard_name', 'web')
+            ->firstOrFail();
+        $request = app('request');
+        $request->attributes->set('workspace.user_id', (int) $user->getKey());
+        $request->attributes->set('workspace.role_id', (int) $role->getKey());
+        $request->attributes->set('workspace.role_name', (string) $role->name);
+        $request->attributes->set('workspace.invalidated', false);
     }
 }

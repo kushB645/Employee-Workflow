@@ -8,7 +8,6 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Validation\ValidationException;
-use Throwable;
 
 #[Fillable(['employee_id', 'shift_id', 'office_id', 'work_date', 'work_timezone'])]
 class AttendanceDay extends Model
@@ -29,9 +28,7 @@ class AttendanceDay extends Model
     protected static function booted(): void
     {
         static::saving(function (self $attendanceDay): void {
-            try {
-                new DateTimeZone((string) $attendanceDay->work_timezone);
-            } catch (Throwable) {
+            if (! in_array((string) $attendanceDay->work_timezone, DateTimeZone::listIdentifiers(DateTimeZone::ALL_WITH_BC), true)) {
                 throw ValidationException::withMessages(['work_timezone' => 'A valid IANA timezone is required.']);
             }
         });
@@ -55,6 +52,11 @@ class AttendanceDay extends Model
     public function sessions(): HasMany
     {
         return $this->hasMany(AttendanceSession::class);
+    }
+
+    public function breakSessions(): HasMany
+    {
+        return $this->hasMany(AttendanceBreakSession::class);
     }
 
     public function correctionRequests(): HasMany

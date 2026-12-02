@@ -53,6 +53,11 @@ class Employee extends Model
         return $this->hasMany(TeamMember::class);
     }
 
+    public function teamLeadAssignments(): HasMany
+    {
+        return $this->hasMany(TeamLeadAssignment::class);
+    }
+
     public function teams(): BelongsToMany
     {
         $now = CarbonImmutable::now('UTC');
@@ -110,6 +115,16 @@ class Employee extends Model
     public function attendanceCorrectionRequests(): HasMany
     {
         return $this->hasMany(AttendanceCorrectionRequest::class);
+    }
+
+    public function attendanceBreakSessions(): HasMany
+    {
+        return $this->hasMany(AttendanceBreakSession::class);
+    }
+
+    public function wfhRequests(): HasMany
+    {
+        return $this->hasMany(EmployeeWfhRequest::class);
     }
 
     public function managerRelationships(): HasMany

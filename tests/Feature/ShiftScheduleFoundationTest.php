@@ -6,14 +6,19 @@ use App\Models\Department;
 use App\Models\Designation;
 use App\Models\Employee;
 use App\Models\EmployeeShiftAssignment;
+use App\Models\Shift;
 use App\Models\Team;
 use App\Models\User;
+use App\Models\WeeklyWorkSchedule;
+use App\Services\Shifts\WorkScheduleResolver;
 use App\Services\Shifts\WorkScheduleService;
 use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\Sanctum;
 use PDO;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
@@ -68,6 +73,9 @@ class ShiftScheduleFoundationTest extends TestCase
     protected function tearDown(): void
     {
         if ($this->connection !== null) {
+            if ($this->created['users'] !== []) {
+                $this->connection->table('audit_logs')->whereIn('actor_user_id', $this->created['users'])->delete();
+            }
             if ($this->created['employees'] !== []) {
                 $this->connection->table('employee_shift_assignments')->whereIn('employee_id', $this->created['employees'])->delete();
             }
@@ -177,12 +185,256 @@ class ShiftScheduleFoundationTest extends TestCase
 
         $this->assertSame('archived', $service->archiveShift($admin, $shift->id)->status);
         $this->assertSame($shift->id, $schedule->days()->where('day_of_week', 1)->firstOrFail()->shift_id);
+        $archivedShiftTarget = $this->createEmployee($department['designation'], 'archived-shift-target');
+        try {
+            $service->assignEmployee($admin, $archivedShiftTarget->id, $schedule->id, $from);
+            $this->fail('A schedule that references an archived shift cannot receive new assignments.');
+        } catch (ValidationException) {
+            $this->addToAssertionCount(1);
+        }
+        $inactiveTarget = $this->createEmployee($department['designation'], 'inactive-shift-target');
+        $inactiveTarget->status = 'inactive';
+        $inactiveTarget->save();
+        try {
+            $service->assignEmployee($admin, $inactiveTarget->id, $schedule->id, $from);
+            $this->fail('Inactive employees cannot receive shift assignments.');
+        } catch (ValidationException) {
+            $this->addToAssertionCount(1);
+        }
         try {
             $service->setDay($admin, $schedule->id, 1, false, $overnight->id);
             $this->fail('Published schedule history must be immutable.');
         } catch (ValidationException) {
             $this->addToAssertionCount(1);
         }
+    }
+
+    public function test_api_enforces_active_workspace_permissions_and_preserves_shift_versions(): void
+    {
+        $admin = $this->createAuthorizedUser(['schedules.manage.all']);
+        $this->authenticateForApi($admin, $admin->roles()->firstOrFail()->name);
+
+        $shiftResponse = $this->postJson('/api/v1/shifts', [
+            'code' => 'API-'.strtoupper(bin2hex(random_bytes(3))),
+            'version' => 1,
+            'name' => 'API draft shift',
+            'start_time' => '09:00',
+            'end_time' => '17:00',
+            'break_duration_minutes' => 30,
+            'arrival_grace_minutes' => 10,
+            'departure_grace_minutes' => 5,
+        ]);
+        $this->assertSame(201, $shiftResponse->status(), $shiftResponse->getContent());
+        $versionOne = $shiftResponse->json('data');
+        $this->assertSame(450, $versionOne['expected_working_minutes']);
+
+        $this->patchJson('/api/v1/shifts/'.$versionOne['id'], ['name' => 'Updated draft shift'])
+            ->assertOk()->assertJsonPath('data.name', 'Updated draft shift');
+        $this->postJson('/api/v1/shifts/'.$versionOne['id'].'/publish')->assertOk()->assertJsonPath('data.status', 'published');
+        $this->patchJson('/api/v1/shifts/'.$versionOne['id'], ['name' => 'Retroactive edit'])
+            ->assertUnprocessable()->assertJsonValidationErrors('shift');
+
+        $versionTwo = $this->postJson('/api/v1/shifts', [
+            'code' => $versionOne['code'],
+            'version' => 2,
+            'name' => 'Replacement shift version',
+            'start_time' => '10:00',
+            'end_time' => '18:00',
+            'break_duration_minutes' => 30,
+            'arrival_grace_minutes' => 5,
+            'departure_grace_minutes' => 5,
+        ])->assertCreated()->json('data');
+        $this->assertSame('09:00:00', $this->getJson('/api/v1/shifts/'.$versionOne['id'])->assertOk()->json('data.start_time'));
+        $this->assertSame(2, (int) $versionTwo['version']);
+        $this->assertSame(2, (int) $this->getJson('/api/v1/shifts?code='.$versionOne['code'])->assertOk()->json('meta.total'));
+        $this->assertGreaterThanOrEqual(4, $this->connection->table('audit_logs')->where('actor_user_id', $admin->id)->where('entity_type', 'shift')->count());
+
+        $department = $this->createDepartment('api-schedule');
+        $employee = $this->createEmployee($department['designation'], 'api-schedule');
+        $schedule = $this->postJson('/api/v1/work-schedules', [
+            'department_id' => $department['department']->id,
+            'code' => 'API-WEEK-'.strtoupper(bin2hex(random_bytes(2))), 'version' => 1,
+            'name' => 'API weekly schedule', 'timezone' => 'Asia/Kolkata',
+        ])->assertCreated()->json('data');
+        $this->created['schedules'][] = $schedule['id'];
+        foreach (range(0, 6) as $dayOfWeek) {
+            $this->putJson('/api/v1/work-schedules/'.$schedule['id'].'/days/'.$dayOfWeek, [
+                'is_weekly_off' => false,
+                'shift_id' => $versionOne['id'],
+            ])->assertOk();
+        }
+        $this->postJson('/api/v1/work-schedules/'.$schedule['id'].'/publish')->assertOk()->assertJsonPath('data.status', 'published');
+        $this->patchJson('/api/v1/work-schedules/'.$schedule['id'], ['name' => 'Published schedule edit'])
+            ->assertUnprocessable()->assertJsonValidationErrors('schedule');
+        $assignmentDate = CarbonImmutable::now('Asia/Kolkata')->addDays(30)->toDateString();
+        $assignment = $this->postJson('/api/v1/employees/'.$employee->id.'/shift-assignments', [
+            'weekly_work_schedule_id' => $schedule['id'],
+            'effective_from' => $assignmentDate,
+        ])->assertCreated()->json('data');
+        $this->created['assignments'][] = $assignment['id'];
+        $this->getJson('/api/v1/employees/'.$employee->id.'/shift-assignments')->assertOk()->assertJsonPath('meta.total', 1);
+        $this->getJson('/api/v1/employees/'.$employee->id.'/resolved-schedule?work_date='.$assignmentDate)
+            ->assertOk()->assertJsonPath('data.schedule.id', $schedule['id'])->assertJsonPath('data.shift.expected_working_minutes', 450);
+        $this->postJson('/api/v1/shift-assignments/'.$assignment['id'].'/cancel')->assertOk()->assertJsonPath('data.status', 'cancelled');
+        $this->postJson('/api/v1/work-schedules/'.$schedule['id'].'/archive')->assertOk()->assertJsonPath('data.status', 'archived');
+
+        $limitedWorkspace = Role::query()->create(['name' => 'Limited schedule workspace '.bin2hex(random_bytes(3)), 'guard_name' => 'web']);
+        $this->created['roles'][] = $limitedWorkspace->id;
+        $admin->assignRole($limitedWorkspace);
+        $this->withSession(['auth.active_workspace_role_id' => ['user_id' => (int) $admin->id, 'role_id' => (int) $limitedWorkspace->id]]);
+        $this->authenticateForApi($admin, $limitedWorkspace->name);
+        $this->getJson('/api/v1/shifts')->assertForbidden();
+
+        $reader = $this->createAuthorizedUser([]);
+        $this->authenticateForApi($reader, $reader->roles()->firstOrFail()->name);
+        $this->getJson('/api/v1/shifts')->assertForbidden();
+        Auth::forgetGuards();
+        $this->getJson('/api/v1/shifts')->assertUnauthorized();
+    }
+
+    public function test_schedule_resolver_applies_local_weekday_timezone_and_overnight_boundaries(): void
+    {
+        $service = app(WorkScheduleService::class);
+        $admin = $this->createAuthorizedUser(['schedules.manage.all']);
+        $department = $this->createDepartment('resolver');
+        $employee = $this->createEmployee($department['designation'], 'resolver');
+        $shift = $service->createShift($admin, [
+            'code' => 'RESOLVE-'.strtoupper(bin2hex(random_bytes(3))), 'version' => 1, 'name' => 'Overnight resolver shift',
+            'start_time' => '22:00', 'end_time' => '06:00', 'break_duration_minutes' => 45,
+            'arrival_grace_minutes' => 5, 'departure_grace_minutes' => 5,
+        ]);
+        $this->created['shifts'][] = $shift->id;
+        $service->publishShift($admin, $shift->id);
+
+        $schedule = $service->createSchedule($admin, [
+            'department_id' => $department['department']->id,
+            'code' => 'RESOLVE-'.strtoupper(bin2hex(random_bytes(3))), 'version' => 1,
+            'name' => 'Local overnight schedule', 'timezone' => 'Asia/Kolkata',
+        ]);
+        $this->created['schedules'][] = $schedule->id;
+        $workDate = CarbonImmutable::now('Asia/Kolkata')->addWeeks(3)->toDateString();
+        $workingDay = CarbonImmutable::parse($workDate, 'Asia/Kolkata')->dayOfWeek;
+        foreach (range(0, 6) as $dayOfWeek) {
+            $isOff = $dayOfWeek !== $workingDay;
+            $service->setDay($admin, $schedule->id, $dayOfWeek, $isOff, $isOff ? null : $shift->id);
+        }
+        $service->publishSchedule($admin, $schedule->id);
+        $assignment = $service->assignEmployee($admin, $employee->id, $schedule->id, $workDate, CarbonImmutable::parse($workDate, 'Asia/Kolkata')->addDays(6)->toDateString());
+        $this->created['assignments'][] = $assignment->id;
+        $this->assertSame(1, DB::table('employee_shift_assignments')->where('employee_id', $employee->id)->where('effective_from', '<=', $workDate)->where(fn ($query) => $query->whereNull('effective_to')->orWhere('effective_to', '>=', $workDate))->count());
+        $this->assertSame(1, EmployeeShiftAssignment::query()->where('employee_id', $employee->id)->where('effective_from', '<=', $workDate)->where(fn ($query) => $query->whereNull('effective_to')->orWhere('effective_to', '>=', $workDate))->count());
+
+        $resolver = app(WorkScheduleResolver::class);
+        $resolved = $resolver->resolve($employee, $workDate);
+        $this->assertNotNull($resolved, 'Expected the effective published employee schedule to resolve.');
+        $expectedStart = CarbonImmutable::createFromFormat('!Y-m-d H:i', $workDate.' 22:00', 'Asia/Kolkata')->utc()->toIso8601String();
+        $expectedEnd = CarbonImmutable::createFromFormat('!Y-m-d H:i', CarbonImmutable::parse($workDate, 'Asia/Kolkata')->addDay()->toDateString().' 06:00', 'Asia/Kolkata')->utc()->toIso8601String();
+
+        $this->assertSame($expectedStart, $resolved['start_at_utc']);
+        $this->assertSame($expectedEnd, $resolved['end_at_utc']);
+        $this->assertTrue($resolved['overnight']);
+        $this->assertSame(435, $resolved['shift']['expected_working_minutes']);
+        $weeklyOff = $resolver->resolve($employee, CarbonImmutable::parse($workDate, 'Asia/Kolkata')->addDay()->toDateString());
+        $this->assertTrue($weeklyOff['is_weekly_off']);
+        $this->assertNull($weeklyOff['shift']);
+        $this->assertNull($weeklyOff['end_at_utc']);
+        $this->assertNull($resolver->resolve($employee, CarbonImmutable::parse($workDate, 'Asia/Kolkata')->subDay()->toDateString()));
+        $this->assertNull($resolver->resolve($employee, CarbonImmutable::parse($workDate, 'Asia/Kolkata')->addDays(7)->toDateString()));
+
+        $employee->status = 'inactive';
+        $employee->save();
+        $this->assertNull($resolver->resolve($employee->fresh(), $workDate));
+        $this->expectException(ValidationException::class);
+        $resolver->resolve($employee, '2026-02-30');
+    }
+
+    public function test_replacement_preserves_history_and_bulk_scope_failure_is_atomic(): void
+    {
+        $service = app(WorkScheduleService::class);
+        $globalAdmin = $this->createAuthorizedUser(['schedules.manage.all']);
+        $department = $this->createDepartment('replace');
+        $employee = $this->createEmployee($department['designation'], 'replace-target');
+        $firstShift = $service->createShift($globalAdmin, [
+            'code' => 'REPLACE-A-'.strtoupper(bin2hex(random_bytes(2))), 'version' => 1, 'name' => 'First version',
+            'start_time' => '08:00', 'end_time' => '16:00', 'break_duration_minutes' => 30,
+            'arrival_grace_minutes' => 0, 'departure_grace_minutes' => 0,
+        ]);
+        $secondShift = $service->createShift($globalAdmin, [
+            'code' => 'REPLACE-B-'.strtoupper(bin2hex(random_bytes(2))), 'version' => 1, 'name' => 'Second version',
+            'start_time' => '10:00', 'end_time' => '18:00', 'break_duration_minutes' => 30,
+            'arrival_grace_minutes' => 0, 'departure_grace_minutes' => 0,
+        ]);
+        $this->created['shifts'] = [$firstShift->id, $secondShift->id];
+        $service->publishShift($globalAdmin, $firstShift->id);
+        $service->publishShift($globalAdmin, $secondShift->id);
+        $firstSchedule = $this->createPublishedSchedule($service, $globalAdmin, $department['department']->id, null, 'REPLACE-A', $firstShift);
+        $secondSchedule = $this->createPublishedSchedule($service, $globalAdmin, $department['department']->id, null, 'REPLACE-B', $secondShift);
+
+        $today = CarbonImmutable::now('UTC')->toDateString();
+        $from = CarbonImmutable::now('UTC')->addDays(30)->toDateString();
+        $firstAssignment = $service->assignEmployee($globalAdmin, $employee->id, $firstSchedule->id, $today, CarbonImmutable::now('UTC')->addDays(90)->toDateString());
+        $this->created['assignments'][] = $firstAssignment->id;
+        $replacement = $service->replaceAssignment($globalAdmin, $firstAssignment->id, $secondSchedule->id, $from);
+        $this->created['assignments'][] = $replacement->id;
+
+        $this->assertSame('ended', $firstAssignment->fresh()->status);
+        $this->assertSame(CarbonImmutable::parse($from, 'UTC')->subDay()->toDateString(), $firstAssignment->fresh()->effective_to->toDateString());
+        $this->assertSame('scheduled', $replacement->status);
+        $this->assertSame($firstSchedule->id, $service->assignmentForWorkDate($globalAdmin, $employee->id, $today)->weekly_work_schedule_id);
+        $this->assertSame($secondSchedule->id, $service->assignmentForWorkDate($globalAdmin, $employee->id, $from)->weekly_work_schedule_id);
+        $this->assertCount(2, $service->assignmentsForEmployee($globalAdmin, $employee->id)->items());
+
+        $teamOne = $this->createTeam($department['department'], 'bulk-one');
+        $teamTwo = $this->createTeam($department['department'], 'bulk-two');
+        $teamLeadEmployee = $this->createEmployee($department['designation'], 'bulk-lead');
+        $validTarget = $this->createEmployee($department['designation'], 'bulk-valid');
+        $outsideTarget = $this->createEmployee($department['designation'], 'bulk-outside');
+        $this->addToTeam($teamLeadEmployee, $teamOne);
+        $this->addToTeam($validTarget, $teamOne);
+        $this->addToTeam($outsideTarget, $teamTwo);
+        $teamLead = $this->createAuthorizedUser(['schedules.manage.team'], $teamLeadEmployee->user);
+        $this->selectWorkspaceForTest($teamLead, $teamLead->roles()->firstOrFail()->name);
+        $teamSchedule = $this->createPublishedSchedule($service, $teamLead, $department['department']->id, $teamOne->id, 'BULK-TEAM', $firstShift, 'Asia/Kolkata');
+        $teamWorkDate = CarbonImmutable::now('Asia/Kolkata')->toDateString();
+        $teamWorkDateStart = CarbonImmutable::createFromFormat('!Y-m-d', $teamWorkDate, 'Asia/Kolkata');
+        $this->connection->table('team_members')->where('employee_id', $validTarget->id)->where('team_id', $teamOne->id)
+            ->update(['effective_from' => $teamWorkDateStart->utc()->addMinute()]);
+        try {
+            $service->assignEmployee($teamLead, $validTarget->id, $teamSchedule->id, $teamWorkDate);
+            $this->fail('A team membership beginning after local work-date start must not cover that full work date.');
+        } catch (AuthorizationException) {
+            $this->addToAssertionCount(1);
+        }
+        $this->connection->table('team_members')->where('employee_id', $validTarget->id)->where('team_id', $teamOne->id)
+            ->update(['effective_from' => $teamWorkDateStart->utc()]);
+
+        try {
+            $service->assignEmployees($teamLead, [$validTarget->id, $outsideTarget->id], $teamSchedule->id, $teamWorkDate);
+            $this->fail('Cross-team bulk assignment must fail.');
+        } catch (AuthorizationException) {
+            $this->addToAssertionCount(1);
+        }
+        $this->assertSame(0, EmployeeShiftAssignment::query()->whereIn('employee_id', [$validTarget->id, $outsideTarget->id])->count());
+
+        $bulk = $service->assignEmployees($teamLead, [$validTarget->id], $teamSchedule->id, $teamWorkDate);
+        $this->created['assignments'][] = $bulk[0]->id;
+        $this->assertCount(1, $bulk);
+
+        $this->selectWorkspaceForTest($globalAdmin, $globalAdmin->roles()->firstOrFail()->name);
+        $outsideSchedule = $this->createPublishedSchedule($service, $globalAdmin, $department['department']->id, $teamTwo->id, 'BULK-OUTSIDE', $firstShift);
+        $this->selectWorkspaceForTest($teamLead, $teamLead->roles()->firstOrFail()->name);
+        Sanctum::actingAs($teamLead, [], 'web');
+        $this->getJson('/api/v1/work-schedules/'.$outsideSchedule->id)->assertForbidden();
+
+        $anotherValidTarget = $this->createEmployee($department['designation'], 'bulk-api-valid');
+        $this->addToTeam($anotherValidTarget, $teamOne);
+        $bulkResponse = $this->postJson('/api/v1/shift-assignments/bulk', [
+            'employee_ids' => [$anotherValidTarget->id],
+            'weekly_work_schedule_id' => $teamSchedule->id,
+            'effective_from' => $from,
+        ])->assertCreated();
+        $this->created['assignments'][] = $bulkResponse->json('data.0.id');
+        $this->assertSame($anotherValidTarget->id, $bulkResponse->json('data.0.employee_id'));
     }
 
     public function test_team_permissions_cannot_configure_or_assign_across_teams(): void
@@ -204,8 +456,10 @@ class ShiftScheduleFoundationTest extends TestCase
             'break_duration_minutes' => 30, 'arrival_grace_minutes' => 0, 'departure_grace_minutes' => 0,
         ]);
         $this->created['shifts'][] = $shift->id;
-        $service->publishShift($this->createAuthorizedUser(['schedules.manage.all']), $shift->id);
+        $globalShiftAdmin = $this->createAuthorizedUser(['schedules.manage.all']);
+        $service->publishShift($globalShiftAdmin, $shift->id);
 
+        $this->selectWorkspaceForTest($actorUser, $actorUser->roles()->firstOrFail()->name);
         $schedule = $service->createSchedule($actorUser, [
             'department_id' => $department['department']->id, 'team_id' => $teamOne->id, 'code' => 'TEAM-ONLY', 'version' => 1,
             'name' => 'Team one schedule', 'timezone' => 'UTC',
@@ -233,6 +487,7 @@ class ShiftScheduleFoundationTest extends TestCase
             'name' => 'Team two schedule', 'timezone' => 'UTC',
         ]);
         $this->created['schedules'][] = $teamTwoSchedule->id;
+        $this->selectWorkspaceForTest($actorUser, $actorUser->roles()->firstOrFail()->name);
         try {
             $service->setDay($actorUser, $teamTwoSchedule->id, 0, true, null);
             $this->fail('Team scoped manager must not modify another team schedule.');
@@ -268,6 +523,7 @@ class ShiftScheduleFoundationTest extends TestCase
         $env['TEST_SHIFT_EMPLOYEE_ID'] = (string) $employee->id;
         $env['TEST_SHIFT_SCHEDULE_ID'] = (string) $schedule->id;
         $env['TEST_SHIFT_ACTOR_ID'] = (string) $admin->id;
+        $env['TEST_SHIFT_ROLE_ID'] = (string) $admin->roles()->where('roles.guard_name', 'web')->value('roles.id');
         $env['TEST_SHIFT_DATE'] = CarbonImmutable::now('UTC')->addDays(40)->toDateString();
         $worker = <<<'PHP'
             require 'vendor/autoload.php';
@@ -297,6 +553,12 @@ class ShiftScheduleFoundationTest extends TestCase
             }
             $app = require 'bootstrap/app.php';
             $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+            $request = Illuminate\Http\Request::create('/api/v1/test', 'POST');
+            $request->attributes->set('workspace.user_id', (int) getenv('TEST_SHIFT_ACTOR_ID'));
+            $request->attributes->set('workspace.role_id', (int) getenv('TEST_SHIFT_ROLE_ID'));
+            $request->attributes->set('workspace.role_name', 'Schedule test');
+            $request->attributes->set('workspace.invalidated', false);
+            $app->instance('request', $request);
             $connection = config('database.connections.mysql');
             $connection['host'] = getenv('ORG_TEST_DB_HOST');
             $connection['port'] = getenv('ORG_TEST_DB_PORT');
@@ -389,13 +651,51 @@ class ShiftScheduleFoundationTest extends TestCase
         $this->created['team_members'][] = $employee->id;
     }
 
+    private function createPublishedSchedule(WorkScheduleService $service, User $actor, int $departmentId, ?int $teamId, string $code, Shift $shift, string $timezone = 'UTC'): WeeklyWorkSchedule
+    {
+        $schedule = $service->createSchedule($actor, [
+            'department_id' => $departmentId,
+            'team_id' => $teamId,
+            'code' => $code.'-'.strtoupper(bin2hex(random_bytes(2))),
+            'version' => 1,
+            'name' => $code.' schedule',
+            'timezone' => $timezone,
+        ]);
+        $this->created['schedules'][] = $schedule->id;
+
+        foreach (range(0, 6) as $dayOfWeek) {
+            $isWeeklyOff = in_array($dayOfWeek, [0, 6], true);
+            $service->setDay($actor, $schedule->id, $dayOfWeek, $isWeeklyOff, $isWeeklyOff ? null : $shift->id);
+        }
+
+        return $service->publishSchedule($actor, $schedule->id);
+    }
+
+    private function authenticateForApi(User $user, string $roleName): void
+    {
+        Auth::forgetGuards();
+        $this->selectWorkspaceForTest($user, $roleName);
+        Sanctum::actingAs($user, [], 'web');
+    }
+
     private function createAuthorizedUser(array $permissions, ?User $user = null): User
     {
         if ($user === null) {
             $user = User::query()->create(['name' => 'Schedule admin', 'email' => 'admin-'.bin2hex(random_bytes(4)).'@example.test', 'password' => bin2hex(random_bytes(16))]);
             $this->created['users'][] = $user->id;
+            $department = $this->createDepartment('actor-'.bin2hex(random_bytes(3)));
+            $employee = Employee::query()->create([
+                'user_id' => $user->id,
+                'designation_id' => $department['designation']->id,
+                'employee_number' => 'EMP-'.strtoupper(bin2hex(random_bytes(4))),
+                'employment_started_at' => CarbonImmutable::now('UTC')->subYear()->toDateString(),
+            ]);
+            $this->created['employees'][] = $employee->id;
         }
         $user->account_status = 'active';
+        $user->email_verified_at ??= CarbonImmutable::now('UTC');
+        $user->must_change_password = false;
+        $user->password_changed_at ??= CarbonImmutable::now('UTC');
         $user->save();
         $role = Role::query()->create(['name' => 'Schedule role '.bin2hex(random_bytes(4)), 'guard_name' => 'web']);
         $this->created['roles'][] = $role->id;
@@ -407,6 +707,7 @@ class ShiftScheduleFoundationTest extends TestCase
             $role->givePermissionTo($permission);
         }
         $user->assignRole($role);
+        $this->selectWorkspaceForTest($user, $role->name);
 
         return $user->fresh();
     }

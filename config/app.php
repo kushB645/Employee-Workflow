@@ -54,6 +54,10 @@ return [
 
     'url' => env('APP_URL', 'http://localhost'),
 
+    'password_recovery_url' => env('PASSWORD_RECOVERY_URL'),
+
+    'invitation_url' => env('INVITATION_URL'),
+
     /*
     |--------------------------------------------------------------------------
     | Application Timezone
@@ -66,6 +70,8 @@ return [
     */
 
     'timezone' => 'UTC',
+
+    'business_timezone' => env('WORKFORCE_BUSINESS_TIMEZONE', 'Asia/Kolkata'),
 
     /*
     |--------------------------------------------------------------------------

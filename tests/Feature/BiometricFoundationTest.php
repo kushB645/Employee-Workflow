@@ -12,11 +12,14 @@ use App\Models\Office;
 use App\Models\Team;
 use App\Models\TeamMember;
 use App\Models\User;
+use App\Services\Biometrics\BiometricAttendanceImportService;
+use App\Services\Biometrics\BiometricDeviceCredentialService;
 use App\Services\Biometrics\BiometricDeviceService;
 use App\Services\Biometrics\BiometricIngestionService;
 use App\Services\Biometrics\BiometricMappingService;
 use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
@@ -235,6 +238,117 @@ class BiometricFoundationTest extends TestCase
         $this->assertArrayNotHasKey('auth_token', Schema::getColumnListing('biometric_ingestion_records'));
     }
 
+    public function test_file_import_preview_is_scoped_bound_to_the_file_and_idempotently_confirmed(): void
+    {
+        $context = $this->createContext('office');
+        $contents = "employee_identifier,timestamp,timezone,event_type,source_record_id\n"
+            .$context['target']->employee_number.',2026-11-29 09:00:00,Asia/Kolkata,0,FILE-IMPORT-001'."\n";
+        $file = UploadedFile::fake()->createWithContent('attendance.csv', $contents);
+        $imports = app(BiometricAttendanceImportService::class);
+        $preview = $imports->preview($context['actor'], $context['device']->id, $file);
+
+        $this->assertSame(1, $preview['rows_valid']);
+        $this->assertSame(0, $preview['rows_invalid']);
+        $this->assertSame(2, $preview['preview_rows'][0]['row_number']);
+        $this->assertTrue($preview['preview_rows'][0]['employee_identifier_present']);
+        $this->assertArrayNotHasKey('employee_identifier', $preview['preview_rows'][0]);
+        $this->assertArrayNotHasKey('source_record_id', $preview['preview_rows'][0]);
+
+        try {
+            $imports->confirm($context['actor'], $context['device']->id, $preview['preview_key'], UploadedFile::fake()->createWithContent('attendance.csv', str_replace('FILE-IMPORT-001', 'FILE-IMPORT-002', $contents)));
+            $this->fail('Confirmation must reject a file that differs from the preview.');
+        } catch (ValidationException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $batch = $imports->confirm($context['actor'], $context['device']->id, $preview['preview_key'], UploadedFile::fake()->createWithContent('attendance.csv', $contents));
+        $this->assertSame('completed', $batch->status);
+        $this->assertSame(1, $batch->records_accepted);
+        $this->assertSame(2, $batch->records()->firstOrFail()->row_number);
+
+        $replayed = $imports->confirm($context['actor'], $context['device']->id, $preview['preview_key'], UploadedFile::fake()->createWithContent('attendance.csv', $contents));
+        $this->assertSame($batch->id, $replayed->id);
+        $this->assertSame(1, BiometricAttendancePunch::query()->where('source_record_id', 'FILE-IMPORT-001')->count());
+    }
+
+    public function test_manual_file_import_records_safe_errors_and_does_not_create_a_punch_for_invalid_time(): void
+    {
+        $context = $this->createContext('office');
+        $contents = "employee_identifier,timestamp,timezone\n"
+            .$context['target']->employee_number.',2025-03-09 02:30:00,America/New_York'."\n";
+        $imports = app(BiometricAttendanceImportService::class);
+        $preview = $imports->preview($context['actor'], $context['device']->id, UploadedFile::fake()->createWithContent('attendance.csv', $contents));
+
+        $this->assertSame(1, $preview['rows_invalid']);
+        $this->assertSame('invalid_source_timestamp', $preview['row_errors'][0]['error_code']);
+
+        $batch = $imports->confirm($context['actor'], $context['device']->id, $preview['preview_key'], UploadedFile::fake()->createWithContent('attendance.csv', $contents));
+        $record = $batch->records()->firstOrFail();
+        $this->assertSame('rejected', $record->result);
+        $this->assertSame('invalid_source_timestamp', $record->safe_error_code);
+        $this->assertSame($context['target']->employee_number, $record->external_employee_identifier);
+        $this->assertSame(0, BiometricAttendancePunch::query()->count());
+    }
+
+    public function test_manual_file_import_preview_expires_and_cannot_be_confirmed_later(): void
+    {
+        $context = $this->createContext('office');
+        $contents = "employee_identifier,timestamp,timezone\n"
+            .$context['target']->employee_number.',2026-11-29 09:00:00,Asia/Kolkata'."\n";
+        $imports = app(BiometricAttendanceImportService::class);
+        $preview = $imports->preview($context['actor'], $context['device']->id, UploadedFile::fake()->createWithContent('attendance.csv', $contents));
+        CarbonImmutable::setTestNow(CarbonImmutable::now('UTC')->addMinutes(21));
+
+        try {
+            $expired = $imports->confirm($context['actor'], $context['device']->id, $preview['preview_key'], UploadedFile::fake()->createWithContent('attendance.csv', $contents));
+            $this->assertSame('cancelled', $expired->status);
+            $this->assertSame('preview_expired', $expired->last_error_code);
+            $this->assertSame(0, BiometricAttendancePunch::query()->count());
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_device_ingestion_requires_device_token_and_https_then_revocation_takes_effect(): void
+    {
+        $context = $this->createContext('office');
+        $credentials = app(BiometricDeviceCredentialService::class);
+        $issued = $credentials->rotate($context['actor'], $context['device']->id);
+        $event = [
+            'source_record_id' => 'DEVICE-API-001',
+            'employee_identifier' => $context['target']->employee_number,
+            'timestamp' => '2026-11-29 09:00:00',
+            'timezone' => 'Asia/Kolkata',
+        ];
+
+        $this->postJson('/api/v1/device-ingestion/biometric/batches', ['records' => [$event]], [
+            'Authorization' => 'Bearer '.$issued['token'],
+            'Idempotency-Key' => hash('sha256', 'device-api-call'),
+        ])->assertStatus(400);
+
+        $response = $this->postJson('https://localhost/api/v1/device-ingestion/biometric/batches', ['records' => [$event]], [
+            'Authorization' => 'Bearer '.$issued['token'],
+            'Idempotency-Key' => hash('sha256', 'device-api-call'),
+        ]);
+        $response->assertOk()->assertJsonPath('data.records_accepted', 1);
+        $this->assertStringNotContainsString($context['target']->employee_number, $response->getContent());
+        $replay = $this->postJson('https://localhost/api/v1/device-ingestion/biometric/batches', ['records' => [$event]], [
+            'Authorization' => 'Bearer '.$issued['token'],
+            'Idempotency-Key' => hash('sha256', 'device-api-call'),
+        ]);
+        $replay->assertOk()->assertJsonPath('data.id', $response->json('data.id'));
+        $this->assertSame(1, BiometricAttendancePunch::query()->where('source_record_id', 'DEVICE-API-001')->count());
+        $auditStates = DB::table('audit_logs')->where('entity_type', 'biometric_device')->pluck('after_state')->implode(' ');
+        $this->assertStringNotContainsString($issued['token'], $auditStates);
+
+        $this->selectWorkspaceForTest($context['actor'], (string) $context['actor']->roles()->firstOrFail()->name);
+        $credentials->revoke($context['actor'], $context['device']->id);
+        $this->postJson('https://localhost/api/v1/device-ingestion/biometric/batches', ['records' => [$event]], [
+            'Authorization' => 'Bearer '.$issued['token'],
+            'Idempotency-Key' => hash('sha256', 'device-api-after-revoke'),
+        ])->assertUnauthorized();
+    }
+
     public function test_overlapping_mappings_and_cross_office_mapping_are_rejected(): void
     {
         $context = $this->createContext('office');
@@ -302,6 +416,12 @@ class BiometricFoundationTest extends TestCase
     public function test_team_permissions_allow_shared_team_scope_and_deny_other_team_employees(): void
     {
         $context = $this->createContext('team');
+        try {
+            app(BiometricDeviceService::class)->device($context['actor'], $context['device']->id);
+            $this->fail('Team-scoped operators must not administer office-level biometric devices.');
+        } catch (AuthorizationException) {
+            $this->addToAssertionCount(1);
+        }
         $otherUser = $this->createUser();
         $otherEmployee = Employee::query()->create([
             'user_id' => $otherUser->id,
@@ -337,6 +457,19 @@ class BiometricFoundationTest extends TestCase
             'name' => 'Unprivileged device',
             'source_timezone' => 'Asia/Kolkata',
         ]);
+    }
+
+    public function test_device_history_uses_scoped_audit_records_without_credentials(): void
+    {
+        $context = $this->createContext('office');
+        $devices = app(BiometricDeviceService::class);
+        $devices->updateConfiguration($context['actor'], $context['device']->id, ['name' => 'Renamed test device']);
+        $history = $devices->history($context['actor'], $context['device']->id);
+
+        $this->assertSame(2, $history->total());
+        $this->assertSame('biometric.device_configuration_updated', $history->items()[0]->action);
+        $this->assertSame('biometric.device_registered', $history->items()[1]->action);
+        $this->assertStringNotContainsString('token', (string) $history->items()[0]->after_state);
     }
 
     public function test_concurrent_automatic_batches_cannot_create_duplicate_canonical_source_punches(): void
@@ -494,11 +627,11 @@ class BiometricFoundationTest extends TestCase
             }
         }
 
-        $suffix = $scope === 'team' ? 'team' : 'office';
+        $deviceScope = $scope === 'team' ? 'office' : $scope;
         $this->grant($actor, [
-            'biometric.devices.manage.'.$suffix,
-            'biometric.mappings.manage.'.$suffix,
-            'attendance.import.'.$suffix,
+            'biometric.devices.manage.'.$deviceScope,
+            'biometric.mappings.manage.'.$scope,
+            'attendance.import.'.$scope,
         ]);
 
         $device = app(BiometricDeviceService::class)->register($actor, [
@@ -516,6 +649,10 @@ class BiometricFoundationTest extends TestCase
             $target->employee_number,
             '2025-01-01 00:00:00',
         );
+
+        if ($scope === 'team') {
+            $actor->roles()->firstOrFail()->revokePermissionTo('biometric.devices.manage.office');
+        }
 
         return compact('actor', 'actorEmployee', 'target', 'department', 'designation', 'office', 'device');
     }
@@ -558,6 +695,7 @@ class BiometricFoundationTest extends TestCase
         ]);
         $role->givePermissionTo($permissions);
         $user->assignRole($role);
+        $this->selectWorkspaceForTest($user, $role->name);
     }
 
     private function code(string $prefix): string
