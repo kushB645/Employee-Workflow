@@ -150,6 +150,16 @@ class EmployeeProfileRoutesTest extends TestCase
             'last_activity' => now('UTC')->subMinutes((int) config('session.lifetime') + 1)->timestamp,
         ]);
         $this->assertSame('', $this->app['session']->driver()->getHandler()->read($sessionId));
+
+        // A test application keeps managers alive between HTTP requests. Clear their
+        // cached state so this request must authenticate from the persisted session.
+        $this->app->forgetInstance('session.store');
+        $this->app['session']->forgetDrivers();
+        $this->app['auth']->forgetGuards();
+
+        $this->withCookie(config('session.cookie'), $sessionId)
+            ->getJson($uri)
+            ->assertUnauthorized();
     }
 
     public function test_cross_employee_access_is_denied_even_when_shared_gate_grants_all_abilities(): void
