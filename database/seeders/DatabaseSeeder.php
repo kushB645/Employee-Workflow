@@ -140,6 +140,11 @@ class DatabaseSeeder extends Seeder
         ];
 
         foreach ($permissionsByRole as $roleName => $permissionNames) {
+            $permissionNames = array_merge([
+                'employees.profile.view-own',
+                'employees.profile.manage-own',
+            ], $permissionNames);
+
             foreach ($permissionNames as $permissionName) {
                 $permission = Permission::query()->firstOrCreate([
                     'name' => $permissionName,

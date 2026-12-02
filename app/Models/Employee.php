@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
 
 #[Fillable(['user_id', 'designation_id', 'office_id', 'employee_number', 'employment_started_at'])]
@@ -46,6 +47,31 @@ class Employee extends Model
     public function office(): BelongsTo
     {
         return $this->belongsTo(Office::class);
+    }
+
+    public function personalDetails(): HasOne
+    {
+        return $this->hasOne(EmployeePersonalDetail::class);
+    }
+
+    public function addresses(): HasMany
+    {
+        return $this->hasMany(EmployeeAddress::class);
+    }
+
+    public function emergencyContacts(): HasMany
+    {
+        return $this->hasMany(EmployeeEmergencyContact::class);
+    }
+
+    public function educationRecords(): HasMany
+    {
+        return $this->hasMany(EmployeeEducationRecord::class);
+    }
+
+    public function employmentHistory(): HasMany
+    {
+        return $this->hasMany(EmployeeEmploymentHistory::class);
     }
 
     public function teamMemberships(): HasMany

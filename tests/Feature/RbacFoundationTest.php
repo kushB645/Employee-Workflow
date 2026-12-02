@@ -113,6 +113,8 @@ class RbacFoundationTest extends TestCase
             'biometric.mappings.manage.team',
             'employees.chart.view',
             'employees.invite',
+            'employees.profile.manage-own',
+            'employees.profile.view-own',
             'employees.reporting.view',
             'employees.team-members.manage',
             'employees.team-members.view',
@@ -141,7 +143,7 @@ class RbacFoundationTest extends TestCase
             'wfh.requests.manage-own',
         ], $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(104, DB::table('role_has_permissions')->count());
+        $this->assertSame(114, DB::table('role_has_permissions')->count());
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('employees.invite'));
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('employees.invite'));
         $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('employees.invite'));
