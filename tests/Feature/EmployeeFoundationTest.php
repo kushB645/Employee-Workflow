@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Events\EmployeeInvitationIssued;
 use App\Http\Controllers\Api\V1\EmployeeInvitationController;
+use App\Mail\EmployeeInvitationMail;
 use App\Models\AttendanceDay;
 use App\Models\AttendanceSession;
 use App\Models\AttendanceWorkModeInterval;
@@ -16,6 +17,7 @@ use App\Models\ReportingRelationship;
 use App\Models\Team;
 use App\Models\User;
 use App\Services\Employees\EmployeeArchiveService;
+use App\Services\Employees\EmployeeInvitationDelivery;
 use App\Services\Employees\EmployeeInvitationService;
 use App\Services\Employees\EmployeeScopedAuthorization;
 use App\Services\Employees\ReportingRelationshipService;
@@ -29,13 +31,16 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\Sanctum;
 use Laravel\Sanctum\TransientToken;
 use PDO;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Symfony\Component\HttpKernel\Exception\HttpException;
+use Symfony\Component\Process\Process;
 use Tests\TestCase;
 
 class EmployeeFoundationTest extends TestCase
@@ -127,6 +132,7 @@ class EmployeeFoundationTest extends TestCase
             $employeeIds = $this->created['employees'];
 
             if ($employeeIds !== []) {
+                $this->testConnection->table('employee_onboarding_records')->whereIn('employee_id', $employeeIds)->delete();
                 $this->testConnection->table('employee_invitations')->whereIn('employee_id', $employeeIds)->delete();
                 $this->testConnection->table('audit_logs')->whereIn('actor_user_id', $this->created['users'])->delete();
                 $this->testConnection->table('sessions')->whereIn('user_id', $this->created['users'])->delete();
@@ -135,6 +141,7 @@ class EmployeeFoundationTest extends TestCase
                     ->orWhereIn('reports_to_employee_id', $employeeIds)
                     ->delete();
                 $this->testConnection->table('team_members')->whereIn('employee_id', $employeeIds)->delete();
+                $this->testConnection->table('employee_office_assignments')->whereIn('employee_id', $employeeIds)->delete();
                 $this->testConnection->table('attendance_location_records')->whereIn('employee_id', $employeeIds)->delete();
                 $sessionIds = $this->testConnection->table('attendance_sessions')->whereIn('employee_id', $employeeIds)->pluck('id');
                 if ($sessionIds->isNotEmpty()) {
@@ -147,6 +154,7 @@ class EmployeeFoundationTest extends TestCase
                 }
                 $this->testConnection->table('attendance_days')->whereIn('employee_id', $employeeIds)->delete();
                 $this->testConnection->table('system_access_sessions')->whereIn('employee_id', $employeeIds)->delete();
+                $this->testConnection->table('employee_personal_details')->whereIn('employee_id', $employeeIds)->delete();
                 $this->testConnection->table('employees')->whereIn('id', $employeeIds)->delete();
             }
 
@@ -161,6 +169,380 @@ class EmployeeFoundationTest extends TestCase
         DB::purge('organization_test');
 
         parent::tearDown();
+    }
+
+    public function test_hr_provisions_a_pending_employee_with_role_and_organization_links(): void
+    {
+        Mail::fake();
+        config([
+            'app.invitation_url' => 'https://portal.example.test/activate',
+            'mail.default' => 'array',
+            'auth.employee_invitation_expire_minutes' => 1440,
+        ]);
+        $this->seed(DatabaseSeeder::class);
+        $organization = $this->createOrganization();
+        $manager = $this->createEmployee($organization['designation'], $organization['office']);
+        $manager->user()->firstOrFail()->forceFill([
+            'account_status' => 'active',
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'must_change_password' => false,
+        ])->save();
+        $hr = $this->createEmployee($organization['designation'], $organization['office']);
+        $hrUser = $hr->user()->firstOrFail();
+        $hrUser->forceFill([
+            'account_status' => 'active',
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'must_change_password' => false,
+        ])->save();
+        $hrUser->assignRole(Role::findByName('HR', 'web'));
+        $this->selectWorkspaceForTest($hrUser->fresh(), 'HR');
+        Sanctum::actingAs($hrUser->fresh(), [], 'web');
+
+        $payload = $this->employeeProvisioningPayload($organization, $manager);
+        $response = $this->postJson('/api/v1/employees', $payload, ['Host' => 'untrusted.example.test'])
+            ->assertCreated()
+            ->assertJsonPath('data.account_status', 'pending')
+            ->assertJsonPath('data.role', 'Employee')
+            ->assertJsonMissingPath('data.password')
+            ->assertJsonMissingPath('data.token');
+
+        $employee = Employee::query()
+            ->with(['user.roles', 'personalDetails'])
+            ->where('employee_number', $response->json('data.employee_number'))
+            ->firstOrFail();
+        $this->created['employees'][] = (int) $employee->getKey();
+        $this->created['users'][] = (int) $employee->user_id;
+
+        $this->assertMatchesRegularExpression('/^EEV-[A-F0-9]{24}$/', $employee->employee_number);
+        $this->assertSame('pending', $employee->user->account_status);
+        $this->assertNull($employee->user->email_verified_at);
+        $this->assertTrue($employee->user->must_change_password);
+        $this->assertFalse($employee->user->canAuthenticate());
+        $this->assertSame(['Employee'], $employee->user->roles->pluck('name')->all());
+        $this->assertSame($payload['mobile_number'], $employee->personalDetails->mobile_number);
+        $this->assertSame($payload['employment_type'], $employee->employment_type);
+        $this->assertSame($payload['pre_onboarding_date'], $employee->pre_onboarding_date->toDateString());
+        $officeAssignment = DB::table('employee_office_assignments')->where('employee_id', $employee->getKey())->first();
+        $this->assertNotNull($officeAssignment);
+        $this->assertSame('scheduled', $officeAssignment->status);
+        $this->assertSame((int) $organization['office']->getKey(), (int) $officeAssignment->office_id);
+        $this->assertSame($payload['joining_date'], substr((string) $officeAssignment->effective_from_utc, 0, 10));
+
+        $reporting = ReportingRelationship::query()
+            ->where('employee_id', $employee->getKey())
+            ->where('relationship_type', 'primary')
+            ->firstOrFail();
+        $membership = $this->testConnection->table('team_members')
+            ->where('employee_id', $employee->getKey())
+            ->where('membership_type', 'primary')
+            ->first();
+        $this->assertSame($manager->getKey(), $reporting->reports_to_employee_id);
+        $this->assertSame($organization['team']->getKey(), $membership->team_id);
+        $this->assertSame('scheduled', $reporting->status);
+        $this->assertSame('scheduled', $membership->status);
+        $invitation = EmployeeInvitation::query()->where('employee_id', $employee->getKey())->firstOrFail();
+        $this->assertSame('pending', $invitation->status);
+        $this->assertEqualsWithDelta(
+            CarbonImmutable::now('UTC')->addDay()->getTimestamp(),
+            $invitation->expires_at->getTimestamp(),
+            5,
+        );
+        Mail::assertSent(EmployeeInvitationMail::class, function (EmployeeInvitationMail $mail) use ($payload, $employee, $invitation): bool {
+            $body = $mail->render();
+            preg_match('/token=([a-f0-9]{64})/', $body, $matches);
+            $token = $matches[1] ?? '';
+
+            return $mail->hasTo($payload['official_email'])
+                && $mail->employeeNumber === $employee->employee_number
+                && str_contains($body, $employee->employee_number)
+                && str_contains($body, 'https://portal.example.test/activate?token=')
+                && ! str_contains($body, 'untrusted.example.test')
+                && $token !== ''
+                && hash('sha256', $token) === $invitation->getRawOriginal('token_hash')
+                && str_contains($body, 'expires')
+                && ! str_contains($body, 'password=');
+        });
+
+        $this->postJson('/api/v1/employee-invitations/'.$invitation->getKey().'/reissue')
+            ->assertCreated()
+            ->assertJsonMissingPath('data.token');
+        $this->assertSame('cancelled', $invitation->fresh()->status);
+        $this->assertSame(1, EmployeeInvitation::query()
+            ->where('employee_id', $employee->getKey())
+            ->where('status', 'pending')
+            ->count());
+        Mail::assertSent(EmployeeInvitationMail::class, 2);
+
+        $audit = $this->testConnection->table('audit_logs')
+            ->where('entity_type', 'employee')
+            ->where('entity_id', $employee->getKey())
+            ->where('action', 'employee.provisioned')
+            ->first();
+        $this->assertNotNull($audit);
+        $this->assertStringNotContainsString($payload['official_email'], (string) $audit->after_state);
+        $this->assertStringNotContainsString($payload['mobile_number'], (string) $audit->after_state);
+
+        $this->postJson('/api/v1/employees', $payload)
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors(['official_email']);
+        $this->assertSame(1, User::query()->where('email', strtolower($payload['official_email']))->count());
+        preg_match('/token=([a-f0-9]{64})/', Mail::sent(EmployeeInvitationMail::class)->last()->render(), $matches);
+        app(EmployeeInvitationService::class)->accept($matches[1], 'Secure!NewPassword123');
+        $newUser = $employee->user->fresh();
+        Auth::forgetGuards();
+        $this->selectWorkspaceForTest($newUser, 'Employee');
+        Sanctum::actingAs($newUser, [], 'web');
+        $this->getJson('/api/v1/onboarding')->assertOk()->assertJsonPath('data.stage', 'profile_pending');
+        $this->postJson('/api/v1/attendance/work-sessions', [])->assertForbidden()->assertJsonPath('code', 'onboarding_required');
+        $this->getJson('/api/v1/finance/expense-categories')->assertForbidden()->assertJsonPath('code', 'onboarding_required');
+        $this->getJson('/api/v1/employees/'.$manager->id.'/profile')->assertForbidden();
+        $this->postJson('/api/v1/onboarding/submit')->assertUnprocessable();
+        $this->postJson('/api/v1/onboarding/profile-submit')->assertOk()->assertJsonPath('data.stage', 'policies_pending');
+        $this->postJson('/api/v1/onboarding/submit')->assertUnprocessable();
+        $policyId = DB::table('policy_documents')->insertGetId([
+            'policy_type' => $this->code('POL'), 'version' => '1', 'title' => 'Onboarding policy',
+            'storage_key' => 'test-policy.pdf', 'sha256' => str_repeat('a', 64),
+            'status' => 'published', 'mandatory' => true, 'effective_from_utc' => now('UTC')->subMinute(),
+        ]);
+        try {
+            DB::table('employee_policy_acceptances')->insert([
+                'employee_id' => $employee->id, 'policy_document_id' => $policyId,
+                'scrolled_to_end_at_utc' => now('UTC'), 'accepted_at_utc' => now('UTC'),
+            ]);
+            config(['onboarding.orientation_version' => 'test-v1', 'onboarding.orientation_duration_seconds' => 60]);
+            $this->getJson('/api/v1/onboarding')->assertOk()->assertJsonPath('data.stage', 'orientation_pending');
+            DB::table('employee_orientation_video_progress')->insert([
+                'employee_id' => $employee->id, 'content_version' => 'test-v1', 'duration_seconds' => 60,
+                'last_position_seconds' => 60, 'watched_seconds' => 60, 'completed_at_utc' => now('UTC'),
+            ]);
+            $this->postJson('/api/v1/onboarding/submit')->assertOk()->assertJsonPath('data.stage', 'hr_review');
+            $this->postJson('/api/v1/employees/'.$employee->id.'/onboarding/review', ['decision' => 'approved'])->assertForbidden();
+            Auth::forgetGuards();
+            $this->selectWorkspaceForTest($hrUser->fresh(), 'HR');
+            Sanctum::actingAs($hrUser->fresh(), [], 'web');
+            $this->postJson('/api/v1/employees/'.$employee->id.'/onboarding/review', ['decision' => 'approved'])->assertOk();
+            Auth::forgetGuards();
+            $this->selectWorkspaceForTest($newUser->fresh(), 'Employee');
+            Sanctum::actingAs($newUser->fresh(), [], 'web');
+            $this->getJson('/api/v1/onboarding')->assertOk();
+            $this->postJson('/api/v1/attendance/work-sessions', [])->assertForbidden()->assertJsonPath('code', 'employment_not_started');
+            $this->getJson('/api/v1/finance/expense-categories')->assertForbidden()->assertJsonPath('code', 'employment_not_started');
+            CarbonImmutable::setTestNow(CarbonImmutable::parse($payload['joining_date'].' 12:00:00', config('app.business_timezone')));
+            try {
+                $response = $this->postJson('/api/v1/attendance/work-sessions', []);
+                $this->assertNotSame('employment_not_started', $response->json('code'));
+                $this->assertLessThan(500, $response->status());
+            } finally {
+                CarbonImmutable::setTestNow();
+            }
+        } finally {
+            DB::table('employee_orientation_video_progress')->where('employee_id', $employee->id)->delete();
+            DB::table('employee_policy_acceptances')->where('employee_id', $employee->id)->delete();
+            DB::table('policy_documents')->where('id', $policyId)->delete();
+        }
+    }
+
+    public function test_employee_provisioning_requires_hr_permission_and_rejects_escalation_and_invalid_references(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        $organization = $this->createOrganization();
+        $manager = $this->createEmployee($organization['designation'], $organization['office']);
+        $employeeActor = $this->createEmployee($organization['designation'], $organization['office']);
+        $payload = $this->employeeProvisioningPayload($organization, $manager);
+
+        Auth::forgetGuards();
+        $this->postJson('/api/v1/employees', $payload)->assertUnauthorized();
+
+        $employeeUser = $employeeActor->user()->firstOrFail();
+        $employeeUser->forceFill([
+            'account_status' => 'active',
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'must_change_password' => false,
+        ])->save();
+        $employeeUser->assignRole(Role::findByName('Employee', 'web'));
+        $this->selectWorkspaceForTest($employeeUser->fresh(), 'Employee');
+        Sanctum::actingAs($employeeUser->fresh(), [], 'web');
+        $this->postJson('/api/v1/employees', $payload)->assertForbidden();
+
+        Auth::forgetGuards();
+        $managerUser = $manager->user()->firstOrFail();
+        $managerUser->forceFill([
+            'account_status' => 'active',
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'must_change_password' => false,
+        ])->save();
+        $managerUser->assignRole(Role::findByName('Manager', 'web'));
+        $this->selectWorkspaceForTest($managerUser->fresh(), 'Manager');
+        Sanctum::actingAs($managerUser->fresh(), [], 'web');
+        $this->postJson('/api/v1/employees', $payload)->assertForbidden();
+
+        Auth::forgetGuards();
+        $hr = $this->createEmployee($organization['designation'], $organization['office']);
+        $hrUser = $hr->user()->firstOrFail();
+        $hrUser->forceFill([
+            'account_status' => 'active',
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'must_change_password' => false,
+        ])->save();
+        $hrUser->assignRole(Role::findByName('HR', 'web'));
+        $this->selectWorkspaceForTest($hrUser->fresh(), 'HR');
+        Sanctum::actingAs($hrUser->fresh(), [], 'web');
+
+        $beforeProvisioningUsers = User::query()->count();
+        config(['app.invitation_url' => null]);
+        $this->postJson('/api/v1/employees', $payload)->assertStatus(503);
+        $this->assertSame($beforeProvisioningUsers, User::query()->count());
+        config(['app.invitation_url' => 'https://portal.example.test/activate']);
+
+        $otherDepartment = Department::query()->create([
+            'code' => $this->code('DEP'),
+            'name' => 'Other Department '.$this->suffix(),
+        ]);
+        $this->created['departments'][] = (int) $otherDepartment->getKey();
+        $otherDesignation = $otherDepartment->designations()->create([
+            'code' => $this->code('DSG'),
+            'name' => 'Other Designation '.$this->suffix(),
+        ]);
+        $this->created['designations'][] = (int) $otherDesignation->getKey();
+
+        $this->postJson('/api/v1/employees', [...$payload, 'designation_id' => $otherDesignation->getKey()])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors(['designation_id']);
+        $this->postJson('/api/v1/employees', [...$payload, 'role' => 'Admin'])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors(['role']);
+        $this->assertSame(0, User::query()->where('email', strtolower($payload['official_email']))->count());
+    }
+
+    public function test_concurrent_employee_provisioning_creates_only_one_account_for_an_email(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        $organization = $this->createOrganization();
+        $manager = $this->createEmployee($organization['designation'], $organization['office']);
+        $manager->user()->firstOrFail()->forceFill([
+            'account_status' => 'active',
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'must_change_password' => false,
+        ])->save();
+        $hr = $this->createEmployee($organization['designation'], $organization['office']);
+        $hrUser = $hr->user()->firstOrFail();
+        $hrUser->forceFill([
+            'account_status' => 'active',
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'must_change_password' => false,
+        ])->save();
+        $hrUser->assignRole(Role::findByName('HR', 'web'));
+        $hrRoleId = (int) Role::findByName('HR', 'web')->getKey();
+        $payload = $this->employeeProvisioningPayload($organization, $manager);
+
+        $script = <<<'PHP'
+            $root = $argv[1];
+            require $root.'/vendor/autoload.php';
+            $app = require $root.'/bootstrap/app.php';
+            $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+            if (getenv('APP_ENV') !== 'testing'
+                || getenv('DB_CONNECTION') !== 'sqlite'
+                || getenv('DB_DATABASE') !== ':memory:'
+                || getenv('DB_URL') !== ''
+                || getenv('ORG_TEST_DB_HOST') !== '127.0.0.1'
+                || getenv('ORG_TEST_DB_PORT') !== '13318'
+                || getenv('ORG_TEST_DB_DATABASE') !== 'eev_workforce_test'
+                || getenv('ORG_TEST_DB_USERNAME') !== 'eev_test_runner') {
+                fwrite(STDERR, 'isolated test database guard rejected configuration');
+                exit(10);
+            }
+            $sslCa = getenv('ORG_TEST_DB_SSL_CA');
+            config(['database.connections.employee_provisioning_concurrency_test' => [
+                'driver' => 'mysql',
+                'host' => getenv('ORG_TEST_DB_HOST'),
+                'port' => getenv('ORG_TEST_DB_PORT'),
+                'database' => getenv('ORG_TEST_DB_DATABASE'),
+                'username' => getenv('ORG_TEST_DB_USERNAME'),
+                'password' => getenv('ORG_TEST_DB_PASSWORD'),
+                'charset' => 'utf8mb4',
+                'collation' => 'utf8mb4_unicode_ci',
+                'prefix' => '',
+                'strict' => true,
+                'engine' => 'InnoDB',
+                'timezone' => '+00:00',
+                'options' => [
+                    PDO::MYSQL_ATTR_SSL_CA => $sslCa,
+                    PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true,
+                ],
+            ]]);
+            Illuminate\Support\Facades\DB::purge('employee_provisioning_concurrency_test');
+            Illuminate\Support\Facades\DB::setDefaultConnection('employee_provisioning_concurrency_test');
+            $request = app('request');
+            $request->attributes->set('workspace.user_id', (int) $argv[2]);
+            $request->attributes->set('workspace.role_id', (int) $argv[3]);
+            $request->attributes->set('workspace.role_name', 'HR');
+            $request->attributes->set('workspace.invalidated', false);
+            $actor = App\Models\User::query()->findOrFail((int) $argv[2]);
+            $data = json_decode(base64_decode($argv[4]), true, 512, JSON_THROW_ON_ERROR);
+            try {
+                $result = app(App\Services\Employees\EmployeeProvisioningService::class)->provision($actor, $data);
+                echo 'CREATED|'.$result['employee']->id.'|'.$result['user']->id;
+            } catch (Illuminate\Validation\ValidationException $exception) {
+                if (array_key_exists('official_email', $exception->errors())) {
+                    echo 'DUPLICATE';
+                } else {
+                    fwrite(STDERR, get_class($exception));
+                    exit(1);
+                }
+            } catch (Throwable $exception) {
+                fwrite(STDERR, get_class($exception).': '.$exception->getMessage());
+                exit(1);
+            }
+            PHP;
+
+        $environment = [
+            'APP_ENV' => 'testing',
+            'APP_KEY' => (string) getenv('APP_KEY'),
+            'DB_CONNECTION' => 'sqlite',
+            'DB_DATABASE' => ':memory:',
+            'DB_URL' => '',
+            'CACHE_STORE' => 'array',
+            'SESSION_DRIVER' => 'array',
+            'QUEUE_CONNECTION' => 'sync',
+            'MAIL_MAILER' => 'array',
+            'ORG_TEST_DB_HOST' => (string) getenv('ORG_TEST_DB_HOST'),
+            'ORG_TEST_DB_PORT' => (string) getenv('ORG_TEST_DB_PORT'),
+            'ORG_TEST_DB_DATABASE' => (string) getenv('ORG_TEST_DB_DATABASE'),
+            'ORG_TEST_DB_USERNAME' => (string) getenv('ORG_TEST_DB_USERNAME'),
+            'ORG_TEST_DB_PASSWORD' => (string) getenv('ORG_TEST_DB_PASSWORD'),
+            'ORG_TEST_DB_SSL_CA' => (string) getenv('ORG_TEST_DB_SSL_CA'),
+            'INVITATION_URL' => 'https://portal.example.test/activate',
+        ];
+        $arguments = [PHP_BINARY, '-r', $script, base_path(), (string) $hrUser->getKey(), (string) $hrRoleId, base64_encode(json_encode($payload, JSON_THROW_ON_ERROR))];
+        $first = new Process($arguments, base_path(), $environment, timeout: 30);
+        $second = new Process($arguments, base_path(), $environment, timeout: 30);
+        $lockName = 'eev_workforce_employee_structure_v1';
+        $lock = $this->testConnection->selectOne('SELECT GET_LOCK(?, 0) AS acquired', [$lockName]);
+        $this->assertSame(1, (int) $lock->acquired);
+
+        try {
+            $first->start();
+            $second->start();
+            usleep(700_000);
+            $this->assertTrue($first->isRunning() && $second->isRunning(), 'Both independent provisioning requests must wait for the shared structure lock.');
+        } finally {
+            $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$lockName]);
+        }
+
+        $first->wait();
+        $second->wait();
+        $this->assertSame(0, $first->getExitCode(), $first->getErrorOutput());
+        $this->assertSame(0, $second->getExitCode(), $second->getErrorOutput());
+        $outputs = [$first->getOutput(), $second->getOutput()];
+        $created = array_values(array_filter($outputs, static fn (string $output): bool => str_starts_with($output, 'CREATED|')));
+        $this->assertCount(1, $created, implode(' | ', $outputs));
+        $this->assertContains('DUPLICATE', $outputs);
+
+        [, $employeeId, $userId] = explode('|', $created[0]);
+        $this->created['employees'][] = (int) $employeeId;
+        $this->created['users'][] = (int) $userId;
+        $this->assertSame(1, User::query()->where('email', strtolower($payload['official_email']))->count());
+        $this->assertSame(1, Employee::query()->where('user_id', $userId)->count());
     }
 
     public function test_employee_relations_and_archive_preserve_reporting_and_team_history(): void
@@ -312,7 +694,7 @@ class EmployeeFoundationTest extends TestCase
 
             $reissueEmployee = $this->createEmployee($organization['designation'], $organization['office']);
             $toReissue = $service->issue($issuer->fresh(), $reissueEmployee->id, CarbonImmutable::now('UTC')->addDay());
-            $reissued = $service->reissue($issuer->fresh(), $toReissue['invitation']->id, CarbonImmutable::now('UTC')->addDays(2));
+            $reissued = $service->reissue($issuer->fresh(), $toReissue['invitation']->id, CarbonImmutable::now('UTC')->addHours(23));
             $this->assertSame('cancelled', $toReissue['invitation']->fresh()->status);
             $this->assertSame('pending', $reissued['invitation']->fresh()->status);
             $this->assertNotSame($toReissue['token'], $reissued['token']);
@@ -474,6 +856,7 @@ class EmployeeFoundationTest extends TestCase
                 'app.invitation_url' => 'https://portal.example.test/activate',
                 'mail.default' => 'smtp',
             ]);
+            Mail::fake();
             $authenticatedManager = $manager->user->fresh();
             $authenticatedManager->withAccessToken(new TransientToken($authenticatedManager));
             Auth::guard('sanctum')->setUser($authenticatedManager);
@@ -636,7 +1019,11 @@ class EmployeeFoundationTest extends TestCase
         config(['app.invitation_url' => null, 'mail.default' => 'array']);
 
         try {
-            app(EmployeeInvitationController::class)->store($request, app(EmployeeInvitationService::class));
+            app(EmployeeInvitationController::class)->store(
+                $request,
+                app(EmployeeInvitationService::class),
+                app(EmployeeInvitationDelivery::class),
+            );
             $this->fail('Invitation issuance must fail when its trusted email integration is missing.');
         } catch (HttpException $exception) {
             $this->assertSame(503, $exception->getStatusCode());
@@ -1122,6 +1509,26 @@ class EmployeeFoundationTest extends TestCase
         $this->created['employees'][] = $employee->id;
 
         return $employee;
+    }
+
+    /** @return array<string, mixed> */
+    private function employeeProvisioningPayload(array $organization, Employee $manager): array
+    {
+        $joiningDate = CarbonImmutable::now('UTC')->addDays(10)->toDateString();
+
+        return [
+            'full_name' => 'New Hire '.$this->suffix(),
+            'official_email' => 'new-hire-'.$this->suffix().'@example.test',
+            'mobile_number' => '+91 98765 43210',
+            'department_id' => (int) $organization['department']->getKey(),
+            'designation_id' => (int) $organization['designation']->getKey(),
+            'office_id' => (int) $organization['office']->getKey(),
+            'reporting_manager_employee_id' => (int) $manager->getKey(),
+            'team_id' => (int) $organization['team']->getKey(),
+            'joining_date' => $joiningDate,
+            'pre_onboarding_date' => CarbonImmutable::parse($joiningDate, 'UTC')->subDays(3)->toDateString(),
+            'employment_type' => 'Full-time',
+        ];
     }
 
     private function assertQueryRejected(callable $operation): void

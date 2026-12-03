@@ -1,0 +1,71 @@
+<?php
+
+namespace App\Services\Employees;
+
+use App\Events\EmployeeInvitationIssued;
+use App\Mail\EmployeeInvitationMail;
+use Illuminate\Http\Exceptions\HttpResponseException;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Mail;
+use Symfony\Component\HttpKernel\Exception\HttpException;
+use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
+
+class EmployeeInvitationDelivery
+{
+    public function assertAvailable(): void
+    {
+        $url = config('app.invitation_url');
+        $parts = is_string($url) ? parse_url($url) : false;
+        $isTrustedUrl = is_array($parts)
+            && strtolower((string) ($parts['scheme'] ?? '')) === 'https'
+            && is_string($parts['host'] ?? null)
+            && ! isset($parts['user'])
+            && ! isset($parts['pass'])
+            && ! isset($parts['fragment']);
+        $mailer = (string) config('mail.default');
+        $transport = config('mail.mailers.'.$mailer.'.transport');
+        $mailerReady = in_array($transport, ['smtp', 'sendmail', 'ses', 'ses-v2', 'postmark', 'resend', 'mailgun'], true)
+            || (app()->environment('testing') && $mailer === 'array');
+
+        if (! $isTrustedUrl || ! $mailerReady || ! Event::hasListeners(EmployeeInvitationIssued::class)) {
+            throw new HttpException(503, 'Invitation delivery is temporarily unavailable.');
+        }
+    }
+
+    public function send(EmployeeInvitationIssued $event): void
+    {
+        $this->assertAvailable();
+        $baseUrl = (string) config('app.invitation_url');
+        $separator = str_ends_with($baseUrl, '?') || str_ends_with($baseUrl, '&')
+            ? ''
+            : (str_contains($baseUrl, '?') ? '&' : '?');
+        $invitationUrl = $baseUrl.$separator.http_build_query(
+            ['token' => $event->token],
+            '',
+            '&',
+            PHP_QUERY_RFC3986,
+        );
+        $employeeNumber = $event->invitation->employee()->value('employee_number');
+
+        if (! is_string($employeeNumber) || $employeeNumber === '') {
+            throw new HttpException(503, 'Invitation delivery is temporarily unavailable.');
+        }
+
+        try {
+            Mail::to($event->invitation->recipient_email)->send(new EmployeeInvitationMail(
+                $employeeNumber,
+                $invitationUrl,
+                $event->invitation->expires_at,
+            ));
+        } catch (TransportExceptionInterface) {
+            throw new HttpResponseException(response()->json([
+                'code' => 'invitation_delivery_failed',
+                'message' => 'The account remains pending. Reissue the invitation to retry delivery.',
+                'data' => [
+                    'employee_id' => (int) $event->invitation->employee_id,
+                    'invitation_id' => (int) $event->invitation->id,
+                ],
+            ], 503));
+        }
+    }
+}

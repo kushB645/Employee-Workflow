@@ -124,6 +124,7 @@ class RbacFoundationTest extends TestCase
             'employees.invite',
             'employees.profile.manage-own',
             'employees.profile.view-own',
+            'employees.provision',
             'employees.reporting.view',
             'employees.team-members.manage',
             'employees.team-members.view',
@@ -169,7 +170,7 @@ class RbacFoundationTest extends TestCase
             'wfh.requests.manage-own',
         ], $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(163, DB::table('role_has_permissions')->count());
+        $this->assertSame(165, DB::table('role_has_permissions')->count());
         $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('finance.project.view'));
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('finance.expenses.submit'));
         $this->assertFalse(Role::findByName('Manager', 'web')->hasPermissionTo('finance.revenue.manage'));
@@ -194,6 +195,10 @@ class RbacFoundationTest extends TestCase
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('employees.invite'));
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('employees.invite'));
         $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('employees.invite'));
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('employees.provision'));
+        $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('employees.provision'));
+        $this->assertFalse(Role::findByName('Manager', 'web')->hasPermissionTo('employees.provision'));
+        $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('employees.provision'));
         $this->assertTrue(Role::findByName('Employee', 'web')->hasPermissionTo('wfh.requests.manage-own'));
         $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('wfh.requests.manage-own'));
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('wfh.requests.manage-own'));

@@ -25,7 +25,7 @@ class EmployeeInvitationService
         $now = CarbonImmutable::now('UTC');
         $expiry = CarbonImmutable::instance($expiresAt)->utc();
 
-        $expiryLimitMinutes = max(1, (int) config('auth.employee_invitation_expire_minutes', 10080));
+        $expiryLimitMinutes = min(1440, max(1, (int) config('auth.employee_invitation_expire_minutes', 1440)));
 
         if ($expiry->lessThanOrEqualTo($now) || $expiry->greaterThan($now->addMinutes($expiryLimitMinutes))) {
             throw ValidationException::withMessages(['expires_at' => 'Invitation expiry exceeds the configured limit.']);
@@ -197,10 +197,15 @@ class EmployeeInvitationService
 
     private function authorizeIssuer(User $issuer, ?Employee $employee = null): void
     {
+        $role = app(WorkspaceContext::class)->activeRoleName($issuer);
+        $mayInvite = in_array($role, ['Admin', 'Manager'], true)
+            && app(EmployeeScopedAuthorization::class)->hasPermission($issuer, 'employees.invite');
+        $mayProvision = in_array($role, ['Admin', 'HR'], true)
+            && app(EmployeeScopedAuthorization::class)->hasPermission($issuer, 'employees.provision');
+
         if (
             (! $issuer->canAuthenticate() && ! app(MfaSessionVerifier::class)->currentSessionMatches($issuer))
-            || ! app(EmployeeScopedAuthorization::class)->hasPermission($issuer, 'employees.invite')
-            || ! in_array(app(WorkspaceContext::class)->activeRoleName($issuer), ['Admin', 'Manager'], true)
+            || (! $mayInvite && ! $mayProvision)
         ) {
             throw ValidationException::withMessages(['issuer' => 'Invitation issuer is not authorized.']);
         }

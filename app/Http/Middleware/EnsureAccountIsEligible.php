@@ -5,6 +5,7 @@ namespace App\Http\Middleware;
 use App\Models\User;
 use App\Services\Attendance\WorkModeService;
 use App\Services\Employees\AuthenticationSecurityAudit;
+use App\Services\Employees\EmployeeOnboardingService;
 use App\Services\Employees\MfaSessionVerifier;
 use App\Services\Employees\WfhEligibilityResolver;
 use Carbon\CarbonImmutable;
@@ -83,6 +84,23 @@ class EnsureAccountIsEligible
 
                 return response()->json(['message' => 'Unauthenticated.'], 401);
             }
+        }
+
+        $stage = app(EmployeeOnboardingService::class)->stage($user);
+        $route = (string) $request->route()?->getName();
+        $profileRoute = str_starts_with($route, 'api.v1.employees.')
+            && preg_match('/^api\\.v1\\.employees\\.(profile|addresses|education-records|emergency-contacts|employment-history)\\./', $route) === 1;
+        $onboardingAccess = in_array($route, [
+            'api.v1.me', 'api.v1.onboarding.show', 'api.v1.onboarding.profile', 'api.v1.onboarding.submit',
+            'api.v1.me.workspaces', 'api.v1.me.workspace.active', 'api.v1.me.workspace.switch',
+        ], true) || str_starts_with($route, 'api.v1.me.mfa.') || $profileRoute;
+        if (! in_array($stage, ['not_required', 'approved'], true) && ! $onboardingAccess) {
+            return response()->json(['code' => 'onboarding_required', 'stage' => $stage], 403);
+        }
+        $joiningDate = $user->employee?->employment_started_at?->toDateString();
+        if (! $onboardingAccess && $joiningDate !== null
+            && $joiningDate > CarbonImmutable::now(config('app.business_timezone'))->toDateString()) {
+            return response()->json(['code' => 'employment_not_started'], 403);
         }
 
         $request->setUserResolver(static fn (?string $guard = null): User => $user);

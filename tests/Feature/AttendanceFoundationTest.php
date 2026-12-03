@@ -221,7 +221,7 @@ class AttendanceFoundationTest extends TestCase
             $app = require 'bootstrap/app.php';
             $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
             if (getenv('APP_ENV') !== 'testing' || getenv('DB_CONNECTION') !== 'sqlite'
-                || getenv('DB_DATABASE') !== ':memory:' || getenv('DB_URL') !== ''
+                || getenv('DB_DATABASE') !== ':memory:' || (getenv('DB_URL') !== false && getenv('DB_URL') !== '')
                 || getenv('ORG_TEST_DB_HOST') !== '127.0.0.1' || getenv('ORG_TEST_DB_PORT') !== '13318'
                 || getenv('ORG_TEST_DB_DATABASE') !== 'eev_workforce_test' || getenv('ORG_TEST_DB_USERNAME') !== 'eev_test_runner') {
                 exit(2);
@@ -613,7 +613,7 @@ class AttendanceFoundationTest extends TestCase
             ->count();
         $this->assertSame(129, $tableCount);
         $migrationCount = $this->testConnection->table('migrations')->count();
-        $this->assertSame(51, $migrationCount);
+        $this->assertSame(52, $migrationCount);
 
         $grants = $this->testConnection->select('SHOW GRANTS');
         $grantText = implode("\n", array_map(static fn (object $grant): string => (string) array_values((array) $grant)[0], $grants));
@@ -2844,7 +2844,7 @@ class AttendanceFoundationTest extends TestCase
             $app = require 'bootstrap/app.php';
             $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
             if (getenv('APP_ENV') !== 'testing' || getenv('DB_CONNECTION') !== 'sqlite' || getenv('DB_DATABASE') !== ':memory:'
-                || getenv('DB_URL') !== '' || getenv('ORG_TEST_DB_HOST') !== '127.0.0.1'
+                || (getenv('DB_URL') !== false && getenv('DB_URL') !== '') || getenv('ORG_TEST_DB_HOST') !== '127.0.0.1'
                 || getenv('ORG_TEST_DB_PORT') !== '13318' || getenv('ORG_TEST_DB_DATABASE') !== 'eev_workforce_test'
                 || getenv('ORG_TEST_DB_USERNAME') !== 'eev_test_runner') {
                 exit(2);

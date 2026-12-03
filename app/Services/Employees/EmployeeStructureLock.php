@@ -17,7 +17,16 @@ class EmployeeStructureLock
         $connection = DB::connection();
 
         if ($connection->transactionLevel() !== 0) {
-            throw new LogicException('Employee structure mutations must own their transaction.');
+            $lockState = $connection->selectOne(
+                'SELECT IS_USED_LOCK(?) AS lock_owner, CONNECTION_ID() AS connection_id',
+                [self::NAME],
+            );
+
+            if ((string) ($lockState->lock_owner ?? '') !== (string) ($lockState->connection_id ?? '')) {
+                throw new LogicException('Employee structure mutations must use the active structure lock.');
+            }
+
+            return $operation();
         }
 
         $lock = $connection->selectOne('SELECT GET_LOCK(?, 10) AS acquired', [self::NAME]);
