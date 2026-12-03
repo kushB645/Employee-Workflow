@@ -22,9 +22,22 @@ class EmployeeEducationRecord extends Model
     protected function casts(): array
     {
         return [
+            'marksheet_document_id' => 'integer',
+            'score_max' => 'decimal:3',
+            'certificate_document_id' => 'integer',
             'passing_year' => 'integer',
             'score_value' => 'decimal:3',
         ];
+    }
+
+    public function certificateDocument(): BelongsTo
+    {
+        return $this->belongsTo(EmployeeDocument::class, 'certificate_document_id');
+    }
+
+    public function marksheetDocument(): BelongsTo
+    {
+        return $this->belongsTo(EmployeeDocument::class, 'marksheet_document_id');
     }
 
     public function employee(): BelongsTo

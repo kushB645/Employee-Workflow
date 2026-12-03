@@ -14,6 +14,7 @@ class EmployeeAddressResource extends JsonResource
     {
         return [
             'id' => $this->id,
+            'proof_document_id' => $this->proof_document_id,
             'address_type' => $this->address_type,
             'line_1' => $this->line_1,
             'line_2' => $this->line_2,

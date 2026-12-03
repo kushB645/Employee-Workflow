@@ -88,6 +88,11 @@ class DatabaseSeeder extends Seeder
             ],
             'HR' => [
                 'employees.provision',
+                'employees.documents.upload.all',
+                'employees.documents.download.all',
+                'employees.documents.salary.manage',
+                'employees.documents.requirements.manage',
+                'employees.documents.review.all',
                 'wfh.requests.manage-own',
                 'employees.reporting.view',
                 'schedules.manage.all',
@@ -130,6 +135,11 @@ class DatabaseSeeder extends Seeder
             'Admin' => [
                 'employees.invite',
                 'employees.provision',
+                'employees.documents.upload.all',
+                'employees.documents.download.all',
+                'employees.documents.salary.manage',
+                'employees.documents.requirements.manage',
+                'employees.documents.review.all',
                 'wfh.requests.manage-own',
                 'employees.reporting.view',
                 'schedules.manage.all',
@@ -174,6 +184,8 @@ class DatabaseSeeder extends Seeder
 
         foreach ($permissionsByRole as $roleName => $permissionNames) {
             $permissionNames = array_merge([
+                'employees.documents.upload-own',
+                'employees.documents.download-own',
                 'employees.profile.view-own',
                 'employees.profile.manage-own',
             ], $permissionNames);

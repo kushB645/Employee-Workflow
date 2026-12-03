@@ -44,6 +44,16 @@ class EmployeeEducationRecordService
             }
 
             $lockedRecord->fill($attributes);
+            if ($lockedRecord->isDirty()) {
+                foreach (['certificate_document_id', 'marksheet_document_id'] as $field) {
+                    if ($lockedRecord->getAttribute($field) !== null) {
+                        $lockedRecord->setAttribute($field, null);
+                    }
+                }
+            }
+            if ($lockedRecord->isDirty(['score_type', 'score_value']) && $lockedRecord->getAttribute('score_max') !== null) {
+                $lockedRecord->setAttribute('score_max', null);
+            }
 
             if ($lockedRecord->verification_status === 'rejected') {
                 $lockedRecord->verification_status = 'pending';
@@ -67,8 +77,8 @@ class EmployeeEducationRecordService
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if ($lockedRecord->verification_status !== 'pending' || $lockedRecord->certificate_document_id !== null) {
-                throw new ConflictHttpException('Only pending education records without a certificate link can be deleted.');
+            if ($lockedRecord->verification_status !== 'pending' || $lockedRecord->certificate_document_id !== null || $lockedRecord->getAttribute('marksheet_document_id') !== null) {
+                throw new ConflictHttpException('Only pending education records without document links can be deleted.');
             }
 
             $lockedRecord->delete();

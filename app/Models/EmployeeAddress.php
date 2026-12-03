@@ -24,9 +24,15 @@ class EmployeeAddress extends Model
     protected function casts(): array
     {
         return [
+            'proof_document_id' => 'integer',
             'effective_from' => 'immutable_date',
             'effective_to' => 'immutable_date',
         ];
+    }
+
+    public function proofDocument(): BelongsTo
+    {
+        return $this->belongsTo(EmployeeDocument::class, 'proof_document_id');
     }
 
     public function employee(): BelongsTo

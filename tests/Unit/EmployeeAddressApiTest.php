@@ -151,6 +151,7 @@ class EmployeeAddressApiTest extends TestCase
 
         $this->assertSame([
             'id' => 17,
+            'proof_document_id' => null,
             'address_type' => 'current',
             'line_1' => '12 Example Road',
             'line_2' => null,

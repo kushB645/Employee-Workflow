@@ -59,6 +59,9 @@ class EmployeeAddressController extends Controller
         try {
             $attributes = $request->validated();
             $address->fill($attributes);
+            if ($address->isDirty() && $address->getAttribute('proof_document_id') !== null) {
+                $address->setAttribute('proof_document_id', null);
+            }
             $updatedAt = now();
             $changes = $address->getDirty() + ['updated_at' => $updatedAt];
             $updated = $addresses->whereKey($address->getKey())
