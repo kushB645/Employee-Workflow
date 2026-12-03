@@ -2825,6 +2825,7 @@ class AttendanceFoundationTest extends TestCase
             'DB_CONNECTION' => 'sqlite',
             'DB_DATABASE' => ':memory:',
             'DB_URL' => '',
+            'APP_KEY' => (string) getenv('APP_KEY'),
             'ORG_TEST_DB_HOST' => (string) getenv('ORG_TEST_DB_HOST'),
             'ORG_TEST_DB_PORT' => (string) getenv('ORG_TEST_DB_PORT'),
             'ORG_TEST_DB_DATABASE' => (string) getenv('ORG_TEST_DB_DATABASE'),

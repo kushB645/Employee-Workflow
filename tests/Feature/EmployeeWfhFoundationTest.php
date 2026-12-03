@@ -477,6 +477,9 @@ class EmployeeWfhFoundationTest extends TestCase
         }
 
         $multiStart = $this->nextWorkDate(15)->startOfDay();
+        while ($multiStart->dayOfWeek !== CarbonImmutable::MONDAY) {
+            $multiStart = $multiStart->addDay();
+        }
         $multiEnd = $multiStart->addDays(3)->startOfDay();
         try {
             $service->submit($employeeUser, $this->timeWindow($multiStart, $multiEnd, '00:00', '00:00') + [

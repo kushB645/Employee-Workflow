@@ -272,4 +272,6 @@ Route::prefix('v1')
             ->whereNumber('employee')->name('api.v1.organization.employees.reporting-history');
         Route::get('/organization/chart', [OrganizationStructureController::class, 'organizationChart'])
             ->name('api.v1.organization.chart');
+
+        require __DIR__.'/employee-profile.php';
     });
