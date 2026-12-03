@@ -1,0 +1,88 @@
+<?php
+
+namespace Tests\Feature;
+
+use Illuminate\Support\Facades\DB;
+use Tests\TestCase;
+
+class DesktopDatabaseIntegrationTest extends TestCase
+{
+    private const CONNECTION = 'desktop_isolated_mysql';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $caPath = getenv('ORG_TEST_DB_SSL_CA');
+        config([
+            'database.connections.'.self::CONNECTION => [
+                'driver' => 'mysql',
+                'url' => null,
+                'host' => getenv('ORG_TEST_DB_HOST'),
+                'port' => getenv('ORG_TEST_DB_PORT'),
+                'database' => getenv('ORG_TEST_DB_DATABASE'),
+                'username' => getenv('ORG_TEST_DB_USERNAME'),
+                'password' => getenv('ORG_TEST_DB_PASSWORD'),
+                'unix_socket' => '',
+                'charset' => 'utf8mb4',
+                'collation' => 'utf8mb4_unicode_ci',
+                'prefix' => '',
+                'prefix_indexes' => true,
+                'strict' => true,
+                'engine' => 'InnoDB',
+                'options' => [
+                    \PDO::MYSQL_ATTR_SSL_CA => $caPath,
+                    \PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true,
+                ],
+            ],
+        ]);
+        DB::purge(self::CONNECTION);
+
+        $identity = DB::connection(self::CONNECTION)->selectOne(
+            'SELECT CURRENT_USER() AS account, DATABASE() AS schema_name, @@port AS port, VERSION() AS version, @@global.default_storage_engine AS storage_engine',
+        );
+        self::assertSame('eev_test_runner@127.0.0.1', $identity->account);
+        self::assertSame('eev_workforce_test', $identity->schema_name);
+        self::assertSame(13318, (int) $identity->port);
+        self::assertStringStartsWith('8.4.', $identity->version);
+    }
+
+    public function test_migration_and_desktop_schema_constraints_are_present_on_verified_tls_connection(): void
+    {
+        $db = DB::connection(self::CONNECTION);
+        $cipher = collect($db->select("SHOW SESSION STATUS LIKE 'Ssl_cipher'"))->first();
+        self::assertNotNull($cipher);
+        self::assertNotSame('', $cipher->Value);
+
+        $tableCount = (int) $db->scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'");
+        self::assertSame(128, $tableCount);
+        self::assertSame(1, (int) $db->table('migrations')
+            ->where('migration', '2026_12_02_081915_create_desktop_devices_and_activity_intervals_tables')
+            ->count());
+
+        $tables = $db->select(
+            "SELECT table_name AS table_name, engine AS engine_name, table_collation AS table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('desktop_devices', 'desktop_activity_intervals') ORDER BY table_name",
+        );
+        self::assertCount(2, $tables);
+        foreach ($tables as $table) {
+            self::assertSame('InnoDB', $table->engine_name);
+            self::assertSame('utf8mb4_unicode_ci', $table->table_collation);
+        }
+
+        self::assertSame(3, (int) $db->scalar(
+            "SELECT COUNT(*) FROM information_schema.table_constraints WHERE table_schema = DATABASE() AND table_name IN ('desktop_devices', 'desktop_activity_intervals') AND constraint_type = 'CHECK' AND enforced = 'YES'",
+        ));
+        self::assertSame(9, (int) $db->scalar(
+            "SELECT COUNT(DISTINCT CONCAT(table_name, ':', constraint_name)) FROM information_schema.key_column_usage WHERE constraint_schema = DATABASE() AND table_name IN ('desktop_devices', 'desktop_activity_intervals') AND referenced_table_name IS NOT NULL",
+        ));
+        self::assertSame(13, (int) $db->scalar(
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name IN ('desktop_devices', 'desktop_activity_intervals') AND data_type IN ('datetime', 'timestamp') AND datetime_precision = 6",
+        ));
+        self::assertSame('InnoDB', (string) $db->scalar('SELECT @@global.default_storage_engine'));
+
+        $grants = $db->select('SHOW GRANTS');
+        self::assertCount(2, $grants);
+        self::assertStringContainsString('USAGE ON *.*', $grants[0]->{'Grants for eev_test_runner@127.0.0.1'});
+        self::assertStringContainsString('eev_workforce_test`.*', $grants[1]->{'Grants for eev_test_runner@127.0.0.1'});
+    }
+}

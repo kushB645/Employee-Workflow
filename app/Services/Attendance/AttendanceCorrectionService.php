@@ -8,6 +8,7 @@ use App\Models\AttendanceSession;
 use App\Models\Employee;
 use App\Models\User;
 use App\Services\Employees\EmployeeScopedAuthorization;
+use App\Services\Employees\NotificationPublisher;
 use App\Services\Employees\OrganizationAudit;
 use App\Support\Attendance\AttendanceSessionWindow;
 use Carbon\CarbonImmutable;
@@ -118,6 +119,12 @@ class AttendanceCorrectionService
                 'original_at_utc' => $originalAt,
                 'proposed_at_utc' => $proposedAt?->format('Y-m-d H:i:s.u'),
             ]);
+            $publisher = app(NotificationPublisher::class);
+            $reviewerId = $publisher->assignedReviewer((int) $employee->getKey(), 'attendance.corrections.review.team');
+            if ($reviewerId !== null && $reviewerId !== (int) $actor->getKey()) {
+                $publisher->publish($reviewerId, 'correction.requested', 'attendance_correction', 'attendance_correction_request', (int) $correction->getKey(),
+                    'Attendance correction pending', 'A request in your reporting scope needs review.', requiredPermission: 'attendance.corrections.review.team');
+            }
 
             return $correction;
         }, 3);
@@ -189,6 +196,9 @@ class AttendanceCorrectionService
                 'source' => $session?->{$sourceColumn},
                 'attendance_session_id' => $session?->getKey(),
             ]);
+            app(NotificationPublisher::class)->publish((int) $correction->requested_by_user_id, 'correction.'.$decision,
+                'attendance_correction', 'attendance_correction_request', (int) $correction->getKey(),
+                'Attendance correction updated', 'Your attendance correction has a decision.');
 
             return $correction->fresh();
         }, 3);

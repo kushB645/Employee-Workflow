@@ -5,6 +5,7 @@ namespace App\Services\Attendance;
 use App\Models\AttendanceDay;
 use App\Models\User;
 use App\Services\Employees\EmployeeScopedAuthorization;
+use App\Services\Employees\NotificationPublisher;
 use App\Services\Employees\OrganizationAudit;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
@@ -214,7 +215,7 @@ class AttendanceReconciliationService
         }
 
         foreach ($exceptions as $exception) {
-            DB::table('attendance_exceptions')->insertOrIgnore([
+            $inserted = DB::table('attendance_exceptions')->insertOrIgnore([
                 'attendance_reconciliation_id' => $reconciliationId,
                 'attendance_day_id' => $day->getKey(),
                 'employee_id' => $day->employee_id,
@@ -227,6 +228,16 @@ class AttendanceReconciliationService
                 'created_at' => $now,
                 'updated_at' => $now,
             ]);
+            if ($inserted === 1) {
+                $exceptionId = DB::table('attendance_exceptions')->where('attendance_day_id', $day->getKey())
+                    ->where('exception_code', $exception['code'])->value('id');
+                $recipientId = DB::table('employees')->where('id', $day->employee_id)->value('user_id');
+                if ($exceptionId !== null && $recipientId !== null) {
+                    app(NotificationPublisher::class)->publish((int) $recipientId,
+                        'attendance.exception.open', 'attendance_exception', 'attendance_exception', (int) $exceptionId,
+                        'Attendance record needs review', 'A work record has a discrepancy to review.');
+                }
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ use App\Models\BiometricDevice;
 use App\Models\BiometricDeviceEmployeeMapping;
 use App\Models\Employee;
 use App\Models\User;
+use App\Services\Employees\EmployeeOfficeAssignmentResolver;
 use App\Services\Employees\OrganizationAudit;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
@@ -19,6 +20,7 @@ class BiometricMappingService
     public function __construct(
         private readonly BiometricAuthorizationService $authorization,
         private readonly OrganizationAudit $audit,
+        private readonly EmployeeOfficeAssignmentResolver $officeAssignments,
     ) {}
 
     public function history(User $actor, int $deviceId, int $perPage = 20): LengthAwarePaginator
@@ -53,12 +55,12 @@ class BiometricMappingService
             $this->refreshMappingStatusesForDevice($device->id, $now);
             $employee = Employee::query()->with('designation')->whereKey($employeeId)->lockForUpdate()->firstOrFail();
             $currentActor = $this->authorization->activeActor($actor);
-            $this->authorization->assertEmployeeScope($currentActor, 'biometric.mappings.manage', $device, $employee);
+            $this->authorization->assertEmployeeScope($currentActor, 'biometric.mappings.manage', $device, $employee, $from);
 
             if ($device->status !== 'active' || $device->archived_at !== null) {
                 throw ValidationException::withMessages(['device' => 'Mappings require an active device.']);
             }
-            if ((int) ($employee->office_id ?? 0) !== (int) $device->office_id) {
+            if ($this->officeAssignments->officeIdAt($employee, $from) !== (int) $device->office_id) {
                 throw ValidationException::withMessages(['employee' => 'The employee must belong to the device office.']);
             }
             if ($from->lessThan(CarbonImmutable::parse($employee->employment_started_at, 'UTC')->startOfDay())) {

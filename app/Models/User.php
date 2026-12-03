@@ -136,4 +136,14 @@ class User extends Authenticatable
     {
         return $this->hasMany(EmployeeWfhRequest::class, 'requested_by_user_id');
     }
+
+    public function registeredDesktopDevices(): HasMany
+    {
+        return $this->hasMany(DesktopDevice::class, 'registered_by_user_id');
+    }
+
+    public function revokedDesktopDevices(): HasMany
+    {
+        return $this->hasMany(DesktopDevice::class, 'revoked_by_user_id');
+    }
 }

@@ -140,7 +140,7 @@ class OrganizationCatalogController extends Controller
                 'country_code' => ['sometimes', 'nullable', 'string', 'size:2', 'alpha:upper'],
                 'latitude' => ['sometimes', 'nullable', 'numeric', 'between:-90,90'],
                 'longitude' => ['sometimes', 'nullable', 'numeric', 'between:-180,180'],
-                'geofence_radius_meters' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:100000'],
+                'geofence_radius_meters' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:'.config('auth.location.max_office_radius_meters', 5000)],
             ];
         } elseif ($resource === 'teams') {
             $rules['department_id'] = [$presence, 'integer', 'min:1', Rule::exists('departments', 'id')->where(fn ($query) => $query->where('status', 'active')->whereNull('deleted_at'))];

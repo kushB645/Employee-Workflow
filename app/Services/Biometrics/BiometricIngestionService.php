@@ -9,6 +9,7 @@ use App\Models\BiometricIngestionBatch;
 use App\Models\BiometricIngestionRecord;
 use App\Models\Office;
 use App\Models\User;
+use App\Services\Employees\EmployeeOfficeAssignmentResolver;
 use Carbon\CarbonImmutable;
 use DateTimeZone;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -37,6 +38,7 @@ class BiometricIngestionService
     public function __construct(
         private readonly BiometricAuthorizationService $authorization,
         private readonly BiometricTimestampNormalizer $timestamps,
+        private readonly EmployeeOfficeAssignmentResolver $officeAssignments,
     ) {}
 
     public function ingestManualBatch(User $actor, int $deviceId, string $idempotencyKey, array $records): BiometricIngestionBatch
@@ -390,7 +392,7 @@ class BiometricIngestionService
                 $result = 'unmapped';
             } elseif ($actor !== null) {
                 try {
-                    $this->authorization->assertEmployeeScope($actor, 'attendance.import', $device, $employee);
+                    $this->authorization->assertEmployeeScope($actor, 'attendance.import', $device, $employee, $occurredAt);
                     $result = 'accepted';
                 } catch (AuthorizationException) {
                     $employee = null;
@@ -552,7 +554,7 @@ class BiometricIngestionService
 
         $mapping = $mappings->first();
         $employee = $mapping->employee;
-        if ($employee === null || (int) ($employee->office_id ?? 0) !== (int) $device->office_id) {
+        if ($employee === null || $this->officeAssignments->officeIdAt($employee, $occurredAt) !== (int) $device->office_id) {
             return [null, null, 'mapping_employee_scope_conflict'];
         }
 

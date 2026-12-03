@@ -1,0 +1,118 @@
+<?php
+
+namespace Tests\Unit;
+
+use App\Services\Attendance\WorkModeSummaryCalculator;
+use InvalidArgumentException;
+use PHPUnit\Framework\TestCase;
+
+class WorkModeSummaryCalculatorTest extends TestCase
+{
+    public function test_activity_summary_keeps_overnight_work_breaks_and_overtime_evidence_separate(): void
+    {
+        $result = (new WorkModeSummaryCalculator)->calculateActivity(
+            [
+                ['started_at_utc' => '2026-12-01T22:00:00Z', 'ended_at_utc' => '2026-12-02T02:00:00Z'],
+                ['started_at_utc' => '2026-12-02T03:00:00Z', 'ended_at_utc' => '2026-12-02T04:00:00Z'],
+            ],
+            [['started_at_utc' => '2026-12-02T00:00:00Z', 'ended_at_utc' => '2026-12-02T00:30:00Z']],
+            [
+                ['mode' => 'SYSTEM_WORK', 'started_at_utc' => '2026-12-01T22:00:00Z', 'ended_at_utc' => '2026-12-02T02:00:00Z'],
+                ['mode' => 'NON_SYSTEM_WORK', 'started_at_utc' => '2026-12-02T03:00:00Z', 'ended_at_utc' => '2026-12-02T04:00:00Z'],
+            ],
+            [
+                ['activity_state' => 'system_active', 'started_at_utc' => '2026-12-01T22:00:00Z', 'ended_at_utc' => '2026-12-01T23:00:00Z'],
+                ['activity_state' => 'system_idle', 'started_at_utc' => '2026-12-01T23:00:00Z', 'ended_at_utc' => '2026-12-01T23:30:00Z'],
+            ],
+            '2026-12-01T22:00:00Z',
+            '2026-12-02T02:00:00Z',
+            20,
+        );
+
+        self::assertSame(18000, $result['gross_recorded_seconds']);
+        self::assertSame(16200, $result['net_recorded_seconds']);
+        self::assertSame(1800, $result['break_seconds']);
+        self::assertSame(3600, $result['system_active_seconds']);
+        self::assertSame(1800, $result['system_idle_seconds']);
+        self::assertSame(3600, $result['declared_non_system_seconds']);
+        self::assertSame(7200, $result['unknown_or_unverified_seconds']);
+        self::assertSame(12600, $result['regular_work_seconds']);
+        self::assertSame(3600, $result['recorded_outside_schedule_seconds']);
+        self::assertSame(1200, $result['approved_overtime_seconds']);
+    }
+
+    public function test_duplicate_and_conflicting_telemetry_is_counted_once_or_left_unverified(): void
+    {
+        $result = (new WorkModeSummaryCalculator)->calculateActivity(
+            [['started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T10:00:00Z']],
+            [],
+            [['mode' => 'SYSTEM_WORK', 'started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T10:00:00Z']],
+            [
+                ['activity_state' => 'system_active', 'started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T09:30:00Z'],
+                ['activity_state' => 'system_active', 'started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T09:30:00Z'],
+                ['activity_state' => 'system_idle', 'started_at_utc' => '2026-12-01T09:15:00Z', 'ended_at_utc' => '2026-12-01T09:45:00Z'],
+            ],
+            null,
+            null,
+            0,
+        );
+
+        self::assertSame(900, $result['system_active_seconds']);
+        self::assertSame(900, $result['system_idle_seconds']);
+        self::assertSame(1800, $result['unknown_or_unverified_seconds']);
+        self::assertNull($result['regular_work_seconds']);
+        self::assertNull($result['recorded_outside_schedule_seconds']);
+    }
+
+    public function test_breaks_and_declared_non_system_work_remain_separate_from_idle_and_productivity(): void
+    {
+        $result = (new WorkModeSummaryCalculator)->calculate(
+            [['started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T18:00:00Z']],
+            [['started_at_utc' => '2026-12-01T12:00:00Z', 'ended_at_utc' => '2026-12-01T13:00:00Z']],
+            [
+                ['mode' => 'SYSTEM_WORK', 'started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T12:00:00Z'],
+                ['mode' => 'NON_SYSTEM_WORK', 'started_at_utc' => '2026-12-01T13:00:00Z', 'ended_at_utc' => '2026-12-01T14:00:00Z'],
+            ],
+        );
+
+        self::assertSame(28800, $result['recorded_work_seconds']);
+        self::assertSame(3600, $result['break_seconds']);
+        self::assertSame(10800, $result['system_work_seconds']);
+        self::assertSame(3600, $result['declared_non_system_seconds']);
+        self::assertSame(14400, $result['unclassified_seconds']);
+        self::assertSame(3600, $result['computer_idle_excluded_seconds']);
+        self::assertNull($result['verified_productivity_seconds']);
+    }
+
+    public function test_legacy_attendance_without_mode_history_remains_unclassified(): void
+    {
+        $result = (new WorkModeSummaryCalculator)->calculate(
+            [['started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T10:00:00Z']], [], [],
+        );
+
+        self::assertSame(3600, $result['unclassified_seconds']);
+        self::assertSame(0, $result['declared_non_system_seconds']);
+    }
+
+    public function test_overlapping_modes_are_rejected(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        (new WorkModeSummaryCalculator)->calculate(
+            [['started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T18:00:00Z']], [],
+            [
+                ['mode' => 'SYSTEM_WORK', 'started_at_utc' => '2026-12-01T10:00:00Z', 'ended_at_utc' => '2026-12-01T12:00:00Z'],
+                ['mode' => 'NON_SYSTEM_WORK', 'started_at_utc' => '2026-12-01T11:00:00Z', 'ended_at_utc' => '2026-12-01T13:00:00Z'],
+            ],
+        );
+    }
+
+    public function test_work_mode_cannot_overlap_a_break(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        (new WorkModeSummaryCalculator)->calculate(
+            [['started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T18:00:00Z']],
+            [['started_at_utc' => '2026-12-01T12:00:00Z', 'ended_at_utc' => '2026-12-01T13:00:00Z']],
+            [['mode' => 'NON_SYSTEM_WORK', 'started_at_utc' => '2026-12-01T11:00:00Z', 'ended_at_utc' => '2026-12-01T12:30:00Z']],
+        );
+    }
+}

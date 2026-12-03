@@ -9,6 +9,7 @@ use App\Http\Responses\SecureTwoFactorChallenge;
 use App\Models\User;
 use App\Services\Employees\AuthenticationSecurityAudit;
 use App\Services\Employees\LoginLocationPolicy;
+use App\Services\Employees\OfficeGeofenceService;
 use App\Services\Employees\SystemAccessSessionService;
 use App\Services\Employees\WfhEligibilityResolver;
 use Carbon\CarbonImmutable;
@@ -22,6 +23,7 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Laravel\Fortify\Contracts\LoginResponse as LoginResponseContract;
 use Laravel\Fortify\Contracts\LogoutResponse as LogoutResponseContract;
 use Laravel\Fortify\Contracts\TwoFactorAuthenticationProvider as TwoFactorAuthenticationProviderContract;
@@ -51,7 +53,11 @@ class AuthenticationServiceProvider extends ServiceProvider
     {
         Event::listen(Logout::class, function (Logout $event): void {
             if ($event->user instanceof User) {
-                app(SystemAccessSessionService::class)->recordLogout($event->user, request());
+                try {
+                    app(SystemAccessSessionService::class)->recordLogout($event->user, request());
+                } catch (\Throwable) {
+                    // Authentication logout must still invalidate the browser session.
+                }
             }
         });
 
@@ -128,6 +134,15 @@ class AuthenticationServiceProvider extends ServiceProvider
 
             if ($location !== null) {
                 $error = app(LoginLocationPolicy::class)->error($location, $now);
+                if ($error === null) {
+                    try {
+                        $geofence = app(OfficeGeofenceService::class);
+                        $geofence->assertNotReplayed($user->employee, $location);
+                        $geofence->verify($user->employee, $location, $now);
+                    } catch (ValidationException) {
+                        $error = 'office_geofence';
+                    }
+                }
                 if ($error !== null) {
                     app(LoginRateLimiter::class)->increment($request);
                     app(AuthenticationSecurityAudit::class)->record($user, 'auth.location_rejected', $error);

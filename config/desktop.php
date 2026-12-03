@@ -1,0 +1,16 @@
+<?php
+
+return [
+    'api_base_url' => env('EEV_API_BASE_URL'),
+    'enrollment_ttl_minutes' => 5,
+    'credential_ttl_days' => 30,
+    'offline_authorization_minutes' => 5,
+    'maximum_sync_age_hours' => 24,
+    'maximum_future_skew_seconds' => 30,
+    'maximum_client_clock_skew_seconds' => 120,
+    'maximum_interval_seconds' => 300,
+    'maximum_batch_intervals' => 50,
+    'maximum_batch_bytes' => 65536,
+    'heartbeat_seconds' => 60,
+    'presence_online_seconds' => 180,
+];

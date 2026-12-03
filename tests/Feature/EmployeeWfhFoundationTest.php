@@ -3,11 +3,15 @@
 namespace Tests\Feature;
 
 use App\Models\ApprovalRecord;
+use App\Models\AttendanceDay;
+use App\Models\AttendanceSession;
+use App\Models\AttendanceWorkModeInterval;
 use App\Models\Department;
 use App\Models\Designation;
 use App\Models\Employee;
 use App\Models\EmployeeShiftAssignment;
 use App\Models\EmployeeWfhRequest;
+use App\Models\Office;
 use App\Models\ReportingRelationship;
 use App\Models\Shift;
 use App\Models\User;
@@ -42,7 +46,7 @@ class EmployeeWfhFoundationTest extends TestCase
 
     private array $created = [
         'employees' => [], 'users' => [], 'departments' => [], 'designations' => [], 'shifts' => [],
-        'schedules' => [], 'assignments' => [], 'relationships' => [],
+        'offices' => [], 'schedules' => [], 'assignments' => [], 'relationships' => [],
     ];
 
     protected function setUp(): void
@@ -127,11 +131,22 @@ class EmployeeWfhFoundationTest extends TestCase
                     $this->connection->table('employee_shift_assignments')->whereIn('id', $this->created['assignments'])->delete();
                 }
                 $this->connection->table('attendance_location_records')->whereIn('employee_id', $this->created['employees'])->delete();
+                $sessionIds = $this->connection->table('attendance_sessions')->whereIn('employee_id', $this->created['employees'])->pluck('id');
+                if ($sessionIds->isNotEmpty()) {
+                    $intervalIds = $this->connection->table('attendance_work_mode_intervals')->whereIn('attendance_session_id', $sessionIds)->pluck('id');
+                    if ($intervalIds->isNotEmpty()) {
+                        $this->connection->table('audit_logs')->where('entity_type', 'attendance_work_mode_interval')->whereIn('entity_id', $intervalIds)->delete();
+                        $this->connection->table('attendance_work_mode_intervals')->whereIn('id', $intervalIds)->delete();
+                    }
+                    $this->connection->table('attendance_break_sessions')->whereIn('attendance_session_id', $sessionIds)->delete();
+                    $this->connection->table('attendance_sessions')->whereIn('id', $sessionIds)->delete();
+                }
+                $this->connection->table('attendance_days')->whereIn('employee_id', $this->created['employees'])->delete();
                 $this->connection->table('system_access_sessions')->whereIn('employee_id', $this->created['employees'])->delete();
                 $this->connection->table('employees')->whereIn('id', $this->created['employees'])->delete();
             }
 
-            foreach (['schedules', 'shifts', 'designations', 'departments', 'users'] as $group) {
+            foreach (['schedules', 'shifts', 'offices', 'designations', 'departments', 'users'] as $group) {
                 if ($this->created[$group] === []) {
                     continue;
                 }
@@ -141,6 +156,7 @@ class EmployeeWfhFoundationTest extends TestCase
                 } else {
                     $table = match ($group) {
                         'shifts' => 'shifts',
+                        'offices' => 'offices',
                         'designations' => 'designations',
                         'departments' => 'departments',
                         'users' => 'users',
@@ -208,13 +224,73 @@ class EmployeeWfhFoundationTest extends TestCase
 
         $this->assertTrue($resolver->isEligible($employee->fresh(), $request->starts_at_utc));
         $this->assertFalse($resolver->isEligible($employee->fresh(), $request->ends_at_utc));
+        $sessionStart = $request->starts_at_utc->addMinute();
+        [$session, $interval] = DB::transaction(function () use ($employee, $employeeUser, $sessionStart): array {
+            $day = AttendanceDay::query()->create([
+                'employee_id' => $employee->id,
+                'work_date' => $sessionStart->setTimezone('Asia/Kolkata')->toDateString(),
+                'work_timezone' => 'Asia/Kolkata',
+            ]);
+            $session = AttendanceSession::query()->create([
+                'attendance_day_id' => $day->id,
+                'employee_id' => $employee->id,
+                'session_number' => 1,
+                'check_in_at_utc' => $sessionStart,
+                'check_in_source' => 'manual_entry',
+                'work_mode' => 'remote',
+            ]);
+            $interval = new AttendanceWorkModeInterval;
+            $interval->forceFill([
+                'attendance_day_id' => $day->id,
+                'attendance_session_id' => $session->id,
+                'employee_id' => $employee->id,
+                'started_by_user_id' => $employeeUser->id,
+                'mode' => 'SYSTEM_WORK',
+                'started_at_utc' => $sessionStart->addMinute(),
+            ])->save();
+
+            return [$session, $interval];
+        });
+        $revokedAt = $sessionStart->addMinutes(3);
+        CarbonImmutable::setTestNow($revokedAt);
         $this->actingAsWithSanctum($managerUser)
             ->postJson('/api/v1/wfh-requests/'.$request->id.'/revoke', ['reason' => 'Office attendance required'])
             ->assertOk()
             ->assertJsonPath('data.status', 'revoked');
+        CarbonImmutable::setTestNow();
         $this->assertFalse($resolver->isEligible($employee->fresh(), $request->starts_at_utc));
+        $this->assertSame('access_revoked', $interval->fresh()->ended_reason);
+        $this->assertSame($revokedAt->format('Y-m-d H:i:s.u'), $interval->fresh()->ended_at_utc->format('Y-m-d H:i:s.u'));
+        $this->assertSame($managerUser->id, $interval->fresh()->ended_by_user_id);
+        $this->assertNull($session->fresh()->check_out_at_utc);
         $this->assertSame(['created', 'approved'], $request->approvalRecord()->firstOrFail()->history()->pluck('event_type')->all());
         $this->assertSame(3, $this->connection->table('audit_logs')->where('entity_id', $request->id)->count());
+    }
+
+    public function test_central_wfh_queue_and_decision_keep_domain_approval_history_authoritative(): void
+    {
+        [$employeeUser, $employee] = $this->createEmployee('Employee');
+        [$managerUser, $manager] = $this->createEmployee('Manager');
+        $this->assignDaySchedule($employee, $employeeUser);
+        $this->reportTo($employee, $manager);
+        $this->selectWorkspaceForTest($employeeUser, 'Employee');
+        $request = app(EmployeeWfhRequestService::class)->submit($employeeUser, $this->scheduledWindow() + [
+            'period_type' => 'full_day', 'reason' => 'Central approval route test',
+        ]);
+
+        $this->actingAsWithSanctum($managerUser)
+            ->getJson('/api/v1/approvals?category=wfh&status=pending')
+            ->assertOk()->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.request_id', $request->id);
+        $this->actingAsWithSanctum($managerUser)
+            ->postJson('/api/v1/approvals/wfh/'.$request->id.'/decision', [
+                'decision' => 'approved', 'reason' => 'Approved by current reporting manager',
+            ])->assertOk()->assertJsonPath('data.status', 'approved');
+        $this->assertSame('approved', $request->fresh()->status);
+        $this->assertSame(['created', 'approved'], $request->approvalRecord()->firstOrFail()->history()->pluck('event_type')->all());
+        $this->actingAsWithSanctum($managerUser)
+            ->postJson('/api/v1/approvals/wfh/'.$request->id.'/decision', [
+                'decision' => 'rejected', 'reason' => 'A second decision is forbidden',
+            ])->assertNotFound();
     }
 
     public function test_reporting_wfh_list_is_scoped_before_pagination_and_self_approval_is_denied_in_manager_workspace(): void
@@ -1002,9 +1078,18 @@ class EmployeeWfhFoundationTest extends TestCase
     private function createEmployee(string $role): array
     {
         $identity = $this->createIdentity($role);
+        $office = Office::query()->create([
+            'code' => 'WFH-OFF-'.strtoupper(bin2hex(random_bytes(5))),
+            'name' => 'WFH geofence office '.strtoupper(bin2hex(random_bytes(5))),
+            'latitude' => 19.076,
+            'longitude' => 72.8777,
+            'geofence_radius_meters' => 250,
+        ]);
+        $this->created['offices'][] = $office->id;
         $employee = Employee::query()->create([
             'user_id' => $identity['user']->id,
             'designation_id' => $identity['designation']->id,
+            'office_id' => $office->id,
             'employee_number' => 'WFH-'.strtoupper(bin2hex(random_bytes(5))),
             'employment_started_at' => CarbonImmutable::now('UTC')->subYear()->toDateString(),
         ]);

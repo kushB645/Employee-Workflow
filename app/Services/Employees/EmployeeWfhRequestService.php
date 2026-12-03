@@ -8,6 +8,7 @@ use App\Models\Employee;
 use App\Models\EmployeeShiftAssignment;
 use App\Models\EmployeeWfhRequest;
 use App\Models\User;
+use App\Services\Attendance\WorkModeLifecycleService;
 use App\Services\Shifts\ShiftTiming;
 use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -81,6 +82,12 @@ class EmployeeWfhRequestService
 
                 $this->recordApprovalHistory($approval, $currentActor->id, 'created', null, 'pending');
                 $this->recordAudit($currentActor->id, $request, 'wfh.requested', null, $this->state($request));
+                $publisher = app(NotificationPublisher::class);
+                $reviewerId = $publisher->assignedReviewer((int) $employee->id, 'wfh.requests.decide');
+                if ($reviewerId !== null && $reviewerId !== (int) $currentActor->id) {
+                    $publisher->publish($reviewerId, 'wfh.requested', 'wfh', 'employee_wfh', (int) $request->id,
+                        'WFH request pending', 'A request in your reporting scope needs review.', requiredPermission: 'wfh.requests.decide');
+                }
 
                 return $request->refresh();
             } catch (QueryException $exception) {
@@ -194,13 +201,17 @@ class EmployeeWfhRequestService
             }
 
             $before = $this->state($request);
+            $revokedAt = CarbonImmutable::now('UTC');
             $request->forceFill([
                 'status' => 'revoked',
                 'revoked_by_user_id' => $currentActor->id,
-                'revoked_at_utc' => CarbonImmutable::now('UTC'),
+                'revoked_at_utc' => $revokedAt,
                 'revocation_reason' => trim($reason),
             ])->save();
+            app(WorkModeLifecycleService::class)->closeRevokedWfhWithinTransaction($employee, $request, $currentActor, $revokedAt);
             $this->recordAudit($currentActor->id, $request, 'wfh.revoked', $before, $this->state($request));
+            app(NotificationPublisher::class)->publish((int) $request->requested_by_user_id, 'wfh.revoked', 'wfh', 'employee_wfh', (int) $request->id,
+                'WFH approval revoked', 'Your WFH request status changed.');
 
             return $request->refresh();
         }, 3);
@@ -241,6 +252,7 @@ class EmployeeWfhRequestService
             ])->save();
 
             $approval = $this->lockApprovalRecord($request);
+            abort_unless($approval->assigned_to_user_id === null || (int) $approval->assigned_to_user_id === (int) $currentActor->id, 403);
             $approval->forceFill([
                 'decision' => $decision,
                 'decided_by_user_id' => $currentActor->id,
@@ -249,6 +261,8 @@ class EmployeeWfhRequestService
             ])->save();
             $this->recordApprovalHistory($approval, $currentActor->id, $decision, 'pending', $decision, $reason);
             $this->recordAudit($currentActor->id, $request, 'wfh.'.$decision, $before, $this->state($request));
+            app(NotificationPublisher::class)->publish((int) $request->requested_by_user_id, 'wfh.'.$decision, 'wfh', 'employee_wfh', (int) $request->id,
+                'WFH request updated', 'Your WFH request has a decision.');
 
             return $request->refresh();
         }, 3);

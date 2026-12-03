@@ -4,6 +4,7 @@ namespace App\Services\Employees;
 
 use App\Models\Employee;
 use App\Models\User;
+use App\Services\Attendance\WorkModeLifecycleService;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Facades\DB;
@@ -35,6 +36,7 @@ class EmployeeArchiveService
             }
 
             $this->closeTeamMemberships($employeeId, $at);
+            $this->closeOfficeAssignments($employeeId, $at, $actor);
             app(TeamLeadershipService::class)->reconcileMembershipChangeWithinTransaction(
                 $employeeId,
                 $at,
@@ -44,6 +46,12 @@ class EmployeeArchiveService
             $this->closeReportingRelationships($employeeId, $at);
 
             $user = User::withTrashed()->whereKey($employee->user_id)->lockForUpdate()->firstOrFail();
+            app(WorkModeLifecycleService::class)->closeEmployeeWithinTransaction(
+                $employeeId,
+                $at,
+                $actor,
+                'account_inactive',
+            );
             $user->account_status = 'disabled';
             $user->save();
 
@@ -94,5 +102,31 @@ class EmployeeArchiveService
             ->where('status', '!=', 'cancelled')
             ->where('effective_from', '>=', $at)
             ->update(['status' => 'cancelled', 'updated_at' => $at]);
+    }
+
+    private function closeOfficeAssignments(int $employeeId, CarbonImmutable $at, ?User $actor): void
+    {
+        $assignments = DB::table('employee_office_assignments')->where('employee_id', $employeeId)
+            ->whereIn('status', ['active', 'scheduled'])->orderBy('id')->lockForUpdate()->get();
+        foreach ($assignments as $assignment) {
+            $start = CarbonImmutable::parse($assignment->effective_from_utc, 'UTC');
+            if ($start->greaterThanOrEqualTo($at)) {
+                DB::table('employee_office_assignments')->where('id', $assignment->id)->update([
+                    'status' => 'cancelled', 'updated_at' => $at,
+                ]);
+
+                continue;
+            }
+            if ($assignment->effective_to_utc === null
+                || CarbonImmutable::parse($assignment->effective_to_utc, 'UTC')->greaterThan($at)) {
+                DB::table('employee_office_assignments')->where('id', $assignment->id)->update([
+                    'effective_to_utc' => $at, 'updated_at' => $at,
+                ]);
+            }
+        }
+        if ($actor !== null) {
+            app(OrganizationAudit::class)->record($actor, 'organization.employee_office.assignments_closed',
+                'employee', $employeeId, null, ['closed_at_utc' => $at->toIso8601String()]);
+        }
     }
 }

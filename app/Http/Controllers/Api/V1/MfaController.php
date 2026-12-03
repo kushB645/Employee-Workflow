@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Services\Employees\AuthenticationSecurityAudit;
 use App\Services\Employees\LoginLocationPolicy;
+use App\Services\Employees\OfficeGeofenceService;
 use App\Services\Employees\WfhEligibilityResolver;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -229,6 +230,18 @@ class MfaController extends Controller
                 if ($pending['mode'] === 'location'
                     && app(LoginLocationPolicy::class)->timestampError($pending['location_captured_at'] ?? null, $verifiedAt) !== null) {
                     return ['status' => 'location_expired'];
+                }
+
+                if ($pending['mode'] === 'location') {
+                    $location = $request->session()->get('auth.login_location_payload');
+                    if (! is_array($location) || $user->employee === null) {
+                        return ['status' => 'location_expired'];
+                    }
+                    try {
+                        app(OfficeGeofenceService::class)->verify($user->employee, $location, $verifiedAt);
+                    } catch (ValidationException) {
+                        return ['status' => 'location_expired'];
+                    }
                 }
 
                 if ($pending['mode'] === 'wfh_exempt'

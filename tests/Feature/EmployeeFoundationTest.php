@@ -4,6 +4,9 @@ namespace Tests\Feature;
 
 use App\Events\EmployeeInvitationIssued;
 use App\Http\Controllers\Api\V1\EmployeeInvitationController;
+use App\Models\AttendanceDay;
+use App\Models\AttendanceSession;
+use App\Models\AttendanceWorkModeInterval;
 use App\Models\Department;
 use App\Models\Designation;
 use App\Models\Employee;
@@ -133,6 +136,16 @@ class EmployeeFoundationTest extends TestCase
                     ->delete();
                 $this->testConnection->table('team_members')->whereIn('employee_id', $employeeIds)->delete();
                 $this->testConnection->table('attendance_location_records')->whereIn('employee_id', $employeeIds)->delete();
+                $sessionIds = $this->testConnection->table('attendance_sessions')->whereIn('employee_id', $employeeIds)->pluck('id');
+                if ($sessionIds->isNotEmpty()) {
+                    $intervalIds = $this->testConnection->table('attendance_work_mode_intervals')->whereIn('attendance_session_id', $sessionIds)->pluck('id');
+                    if ($intervalIds->isNotEmpty()) {
+                        $this->testConnection->table('audit_logs')->where('entity_type', 'attendance_work_mode_interval')->whereIn('entity_id', $intervalIds)->delete();
+                        $this->testConnection->table('attendance_work_mode_intervals')->whereIn('id', $intervalIds)->delete();
+                    }
+                    $this->testConnection->table('attendance_sessions')->whereIn('id', $sessionIds)->delete();
+                }
+                $this->testConnection->table('attendance_days')->whereIn('employee_id', $employeeIds)->delete();
                 $this->testConnection->table('system_access_sessions')->whereIn('employee_id', $employeeIds)->delete();
                 $this->testConnection->table('employees')->whereIn('id', $employeeIds)->delete();
             }
@@ -169,6 +182,34 @@ class EmployeeFoundationTest extends TestCase
             $startedAt,
         );
 
+        $archivedAt = CarbonImmutable::now('UTC')->subMinute();
+        [$session, $interval] = DB::transaction(function () use ($employee, $archivedAt): array {
+            $day = AttendanceDay::query()->create([
+                'employee_id' => $employee->id,
+                'work_date' => $archivedAt->setTimezone('Asia/Kolkata')->toDateString(),
+                'work_timezone' => 'Asia/Kolkata',
+            ]);
+            $session = AttendanceSession::query()->create([
+                'attendance_day_id' => $day->id,
+                'employee_id' => $employee->id,
+                'session_number' => 1,
+                'check_in_at_utc' => $archivedAt->subHour(),
+                'check_in_source' => 'manual_entry',
+                'work_mode' => 'remote',
+            ]);
+            $interval = new AttendanceWorkModeInterval;
+            $interval->forceFill([
+                'attendance_day_id' => $day->id,
+                'attendance_session_id' => $session->id,
+                'employee_id' => $employee->id,
+                'started_by_user_id' => $employee->user_id,
+                'mode' => 'SYSTEM_WORK',
+                'started_at_utc' => $archivedAt->subSeconds(30),
+            ])->save();
+
+            return [$session, $interval];
+        });
+
         $this->assertTrue($employee->user->is($employee->user()->first()));
         $this->assertTrue($employee->designation->is($organization['designation']));
         $this->assertTrue($employee->department->is($organization['department']));
@@ -182,7 +223,6 @@ class EmployeeFoundationTest extends TestCase
         $this->assertTrue($employee->reportsToEmployees->contains('id', $manager->id));
         $this->assertTrue($manager->directReports->contains('id', $employee->id));
 
-        $archivedAt = CarbonImmutable::now('UTC')->subMinute();
         $archived = app(EmployeeArchiveService::class)->archive($employee->id, $archivedAt);
 
         $this->assertSame('archived', $archived->status);
@@ -191,6 +231,10 @@ class EmployeeFoundationTest extends TestCase
         $this->assertSame('ended', $teamMembership->fresh()->status);
         $this->assertSame('ended', $reporting->fresh()->status);
         $this->assertSame('disabled', $employee->user()->withTrashed()->firstOrFail()->account_status);
+        $this->assertSame('account_inactive', $interval->fresh()->ended_reason);
+        $this->assertSame($archivedAt->format('Y-m-d H:i:s.u'), $interval->fresh()->ended_at_utc->format('Y-m-d H:i:s.u'));
+        $this->assertNull($interval->fresh()->ended_by_user_id);
+        $this->assertNull($session->fresh()->check_out_at_utc);
         $this->assertTrue(Employee::query()->whereKey($employee->id)->exists());
         $this->assertFalse($employee->fresh()->teams()->exists());
         $this->assertFalse($employee->fresh()->reportsToEmployees()->exists());
@@ -411,6 +455,9 @@ class EmployeeFoundationTest extends TestCase
             $service = app(EmployeeInvitationService::class);
             $issued = $service->issue($manager->user->fresh(), $directReport->id, CarbonImmutable::now('UTC')->addDay());
             $this->assertSame('pending', $issued['invitation']->status);
+            $this->assertSame(1, DB::table('notifications')->where('notifiable_id', $manager->user->id)
+                ->where('category', 'onboarding')->where('reference_type', 'employee_invitation')
+                ->where('reference_id', $issued['invitation']->id)->where('channel', 'in_app')->count());
 
             try {
                 $service->issue($manager->user->fresh(), $outOfScope->id, CarbonImmutable::now('UTC')->addDay());
@@ -493,7 +540,7 @@ class EmployeeFoundationTest extends TestCase
         $tableCount = $this->testConnection->selectOne(
             "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
         );
-        $this->assertSame(123, (int) $tableCount->table_count);
+        $this->assertSame(128, (int) $tableCount->table_count);
         $organization = $this->createOrganization();
         $manager = $this->createEmployee($organization['designation'], $organization['office']);
         $directReport = $this->createEmployee($organization['designation'], $organization['office']);
@@ -1033,6 +1080,9 @@ class EmployeeFoundationTest extends TestCase
         $office = Office::query()->create([
             'code' => $this->code('OFF'),
             'name' => 'Test Office '.$this->suffix(),
+            'latitude' => 19.076,
+            'longitude' => 72.8777,
+            'geofence_radius_meters' => 250,
         ]);
         $this->created['offices'][] = $office->id;
 

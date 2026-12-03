@@ -1,0 +1,218 @@
+const assert = require('node:assert/strict');
+const os = require('node:os');
+const path = require('node:path');
+const fs = require('node:fs');
+const test = require('node:test');
+const { ActivityEngine } = require('../src/activity-engine.cjs');
+const { ActivityStore } = require('../src/activity-store.cjs');
+const { classifyInactivity } = require('../src/activity-classifier.cjs');
+
+function fixture() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'eev-work-mode-'));
+  const store = new ActivityStore(path.join(directory, 'activity.sqlite'));
+  let clock = time(0);
+  let monotonic = 0;
+  const engine = new ActivityEngine({ store, now: () => clock, monotonicNow: () => monotonic });
+  const cleanup = () => {
+    store.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  };
+  return { directory, store, engine, cleanup, setNow: (second) => { clock = time(second); monotonic = second * 1000; } };
+}
+
+function time(second) { return new Date(Date.UTC(2026, 0, 1, 9, 0, second)); }
+
+function authorize(engine, sessionId, workMode = 'SYSTEM_WORK', connected = true) {
+  if (workMode !== 'SYSTEM_WORK' || !connected) {
+    engine.setEligibility({ authorized: false, connected, sessionId, workMode });
+    return;
+  }
+  const issued = new Date(engine.now()).toISOString();
+  const expiry = new Date(Date.parse(issued) + 5 * 60 * 1000).toISOString();
+  engine.setEligibility({
+    authorized: true,
+    connected: true,
+    sessionId,
+    workMode,
+    authorization: {
+      serverSessionId: sessionId,
+      workModeIntervalId: 'mode-1',
+      offlineLease: {
+        lease_id: `lease-${sessionId}`,
+        expires_at_utc: expiry,
+      },
+    },
+  });
+}
+
+test('idle threshold separates active, idle, locked, suspended and unknown telemetry', () => {
+  assert.equal(classifyInactivity(299, 300), 'active');
+  assert.equal(classifyInactivity(300, 300), 'idle');
+  assert.equal(classifyInactivity(0, 300, { screenLocked: true }), 'unknown');
+  assert.equal(classifyInactivity(900, 300, { suspended: true }), 'unknown');
+  assert.equal(classifyInactivity(Number.NaN, 300), 'unknown');
+});
+
+test('only authorized System Work intervals persist active and idle classifications', () => {
+  const { engine, store, cleanup, setNow } = fixture();
+  try {
+    engine.sample('active', time(0), 0);
+    assert.equal(store.recent().length, 0);
+    authorize(engine, 'session-a');
+    engine.sample('active', time(1), 1000);
+    engine.sample('idle', time(6), 6000);
+    setNow(7);
+    authorize(engine, 'session-a', 'NON_SYSTEM_WORK');
+    const [idle, active] = store.recent();
+    assert.equal(active.state, 'active');
+    assert.equal(active.end_reason, 'classification_changed');
+    assert.equal(idle.state, 'idle');
+    assert.equal(idle.end_reason, 'eligibility_ended');
+    assert.equal(store.recent().some((row) => 'productivity_score' in row || 'keystrokes' in row), false);
+  } finally { cleanup(); }
+});
+
+test('breaks and disconnected eligibility close intervals without counting the gap', () => {
+  const { engine, store, cleanup, setNow } = fixture();
+  try {
+    authorize(engine, 'session-b');
+    engine.sample('active', time(2), 2000);
+    setNow(3);
+    engine.setBreak(true);
+    engine.sample('idle', time(30), 30000);
+    engine.setBreak(false);
+    authorize(engine, 'session-b');
+    engine.sample('active', time(40), 40000);
+    setNow(41);
+    authorize(engine, 'session-b', 'SYSTEM_WORK', false);
+    const rows = store.recent();
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].end_reason, 'eligibility_ended');
+    assert.equal(rows[1].end_reason, 'break_started');
+    assert.equal(rows[1].duration_seconds, 1);
+  } finally { cleanup(); }
+});
+
+test('screen lock, suspend and resume leave telemetry gaps unclassified', () => {
+  const { engine, store, cleanup } = fixture();
+  try {
+    authorize(engine, 'session-c');
+    engine.sample('active', time(0), 0);
+    engine.setScreenLocked(true);
+    engine.sample('idle', time(40), 40000);
+    engine.setScreenLocked(false);
+    engine.resume();
+    engine.sample('active', time(50), 50000);
+    engine.suspend();
+    engine.resume();
+    engine.sample('idle', time(120), 120000);
+    const rows = store.recent();
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0].state, 'idle');
+    assert.equal(rows[0].ended_at_utc, null);
+    assert.equal(rows[1].end_reason, 'system_suspend');
+    assert.equal(rows[2].end_reason, 'screen_locked');
+  } finally { cleanup(); }
+});
+
+test('clock changes close at the last trusted sample and do not include the gap', () => {
+  const { engine, store, cleanup } = fixture();
+  try {
+    authorize(engine, 'session-d');
+    engine.sample('active', time(0), 0);
+    engine.sample('active', time(10), 10_000);
+    engine.sample('active', new Date(time(10).getTime() + 180_000), 20_000);
+    const [beforeChange] = store.recent();
+    assert.equal(beforeChange.end_reason, 'clock_changed');
+    assert.equal(beforeChange.duration_seconds, 10);
+    assert.equal(store.recent().length, 1);
+    assert.equal(engine.status().eligible, false);
+  } finally { cleanup(); }
+});
+
+test('SQLite restart recovery closes at the last sample and rejects duplicate open intervals', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'eev-work-mode-restart-'));
+  const databasePath = path.join(directory, 'activity.sqlite');
+  let store = new ActivityStore(databasePath);
+  store.start({ sessionRef: 'session-e', state: 'active', startedAt: time(0).toISOString() });
+  store.touch('session-e', time(7).toISOString());
+  assert.throws(() => store.start({ sessionRef: 'session-e', state: 'idle', startedAt: time(8).toISOString() }));
+  store.close();
+  store = new ActivityStore(databasePath);
+  try {
+    const [row] = store.recent();
+    assert.equal(row.end_reason, 'app_restart');
+    assert.equal(row.ended_at_utc, time(7).toISOString());
+    assert.equal(row.duration_seconds, 7);
+  } finally {
+    store.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('switching authorized sessions ends the prior interval exactly once', () => {
+  const { engine, store, cleanup, setNow } = fixture();
+  try {
+    authorize(engine, 'session-f');
+    engine.sample('active', time(1), 1000);
+    setNow(2);
+    authorize(engine, 'session-g');
+    engine.sample('active', time(2), 2000);
+    assert.equal(store.recent().filter((row) => row.ended_at_utc === null).length, 1);
+    assert.equal(store.recent()[1].end_reason, 'eligibility_ended');
+  } finally { cleanup(); }
+});
+
+test('signed offline authorization expires on wall or monotonic clock and collection stops at last sample', () => {
+  const { engine, store, cleanup } = fixture();
+  try {
+    authorize(engine, 'session-expiry');
+    engine.sample('active', time(0), 0);
+    engine.sample('active', time(4), 4000);
+    engine.sample('active', time(301), 301000);
+    const [row] = store.recent();
+    assert.equal(row.end_reason, 'authorization_expired');
+    assert.equal(row.ended_at_utc, time(4).toISOString());
+    assert.equal(engine.status().eligible, false);
+  } finally { cleanup(); }
+});
+
+test('server sessions split activity into bounded four-minute evidence segments', () => {
+  const { engine, store, cleanup } = fixture();
+  try {
+    authorize(engine, 'session-segment');
+    engine.sample('active', time(0), 0);
+    engine.sample('active', time(240), 240000);
+    const rows = store.recent();
+    assert.equal(rows.length, 2);
+    assert.equal(rows[1].end_reason, 'segment_limit');
+    assert.equal(rows[1].duration_seconds, 240);
+  } finally { cleanup(); }
+});
+
+test('only acknowledged server event identifiers become synchronized and records remain stored', () => {
+  const { engine, store, cleanup } = fixture();
+  try {
+    authorize(engine, 'session-sync');
+    engine.sample('active', time(0), 0);
+    engine.sample('active', time(5), 5000);
+    engine.checkpoint('sync');
+    const pending = store.pendingBatches();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0][0].server_session_id, 'session-sync');
+    assert.equal(store.markSynced(['unknown-id']), 0);
+    assert.equal(store.markSynced([pending[0][0].sync_id]), 1);
+    assert.equal(store.recent()[0].sync_state, 'synced');
+    assert.equal(store.recent().length, 1);
+  } finally { cleanup(); }
+});
+
+test('older local demo evidence is preserved and excluded from synchronization batches', () => {
+  const { store, cleanup } = fixture();
+  try {
+    store.start({ sessionRef: 'old-demo', state: 'active', startedAt: time(0).toISOString() });
+    store.end('old-demo', time(3).toISOString(), 'demo_stopped');
+    assert.equal(store.recent()[0].sync_state, 'pending');
+    assert.equal(store.pendingBatches().length, 0);
+  } finally { cleanup(); }
+});

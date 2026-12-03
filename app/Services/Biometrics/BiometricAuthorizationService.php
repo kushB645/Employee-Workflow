@@ -6,6 +6,7 @@ use App\Models\BiometricDevice;
 use App\Models\Employee;
 use App\Models\Office;
 use App\Models\User;
+use App\Services\Employees\EmployeeOfficeAssignmentResolver;
 use App\Services\Employees\EmployeeScopedAuthorization;
 use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -14,6 +15,8 @@ use Illuminate\Support\Facades\DB;
 
 class BiometricAuthorizationService
 {
+    public function __construct(private readonly EmployeeOfficeAssignmentResolver $officeAssignments) {}
+
     public function deviceQuery(User $actor, string $permissionPrefix): Builder
     {
         $actor = $this->activeActor($actor);
@@ -27,16 +30,17 @@ class BiometricAuthorizationService
         $hasDepartmentScope = $this->hasActivePermission($actor, $permissionPrefix.'.department');
         $hasTeamScope = $permissionPrefix !== 'biometric.devices.manage'
             && $this->hasActivePermission($actor, $permissionPrefix.'.team');
+        $employeeOfficeId = $this->officeAssignments->officeIdAt($employee, CarbonImmutable::now('UTC'));
         if (! $hasOfficeScope && ! $hasDepartmentScope && ! $hasTeamScope) {
             throw new AuthorizationException('Biometric device access is outside the acting account scope.');
         }
 
-        return $query->where(function (Builder $scope) use ($employee, $hasOfficeScope, $hasDepartmentScope, $hasTeamScope): void {
+        return $query->where(function (Builder $scope) use ($employee, $employeeOfficeId, $hasOfficeScope, $hasDepartmentScope, $hasTeamScope): void {
             $hasCondition = false;
             if ($hasOfficeScope) {
                 $teamOffices = $this->activeTeamOfficeIds((int) $employee->id);
-                if ($employee->office_id !== null) {
-                    $scope->where('office_id', $employee->office_id);
+                if ($employeeOfficeId !== null) {
+                    $scope->where('office_id', $employeeOfficeId);
                     $hasCondition = true;
                 }
                 if ($teamOffices !== null) {
@@ -89,7 +93,9 @@ class BiometricAuthorizationService
         }
 
         if ($this->hasActivePermission($actor, $permissionPrefix.'.department')
-            && $this->departmentOfficeIds((int) $employee->designation->department_id)->where('employees.office_id', $office->id)->exists()) {
+            && $this->departmentOfficeIds((int) $employee->designation->department_id)
+                ->whereRaw('('.$this->officeAssignments->officeIdSql('employees', 'UTC_TIMESTAMP(6)').') = ?', [$office->id])
+                ->exists()) {
             return;
         }
 
@@ -112,7 +118,7 @@ class BiometricAuthorizationService
         $this->assertOfficeScope($actor, $permissionPrefix, $office);
     }
 
-    public function assertEmployeeScope(User $actor, string $permissionPrefix, BiometricDevice $device, Employee $target): void
+    public function assertEmployeeScope(User $actor, string $permissionPrefix, BiometricDevice $device, Employee $target, ?CarbonImmutable $at = null): void
     {
         $actor = $this->activeActor($actor);
         if ($this->hasActivePermission($actor, $permissionPrefix.'.all')) {
@@ -122,7 +128,7 @@ class BiometricAuthorizationService
         $actorEmployee = $this->activeEmployeeFor($actor);
         $targetDepartmentId = (int) $target->designation->department_id;
         $actorDepartmentId = (int) $actorEmployee->designation->department_id;
-        $targetIsAtDeviceOffice = (int) ($target->office_id ?? 0) === (int) $device->office_id;
+        $targetIsAtDeviceOffice = $this->officeAssignments->officeIdAt($target, ($at ?? CarbonImmutable::now('UTC'))->utc()) === (int) $device->office_id;
 
         if ($this->hasActivePermission($actor, $permissionPrefix.'.office')
             && $targetIsAtDeviceOffice
@@ -159,7 +165,8 @@ class BiometricAuthorizationService
 
     private function employeeBelongsToOffice(Employee $employee, int $officeId): bool
     {
-        return (int) ($employee->office_id ?? 0) === $officeId || $this->hasActiveTeamAtOffice($employee->id, $officeId);
+        return $this->officeAssignments->officeIdAt($employee, CarbonImmutable::now('UTC')) === $officeId
+            || $this->hasActiveTeamAtOffice($employee->id, $officeId);
     }
 
     private function hasActiveTeamAtOffice(int $employeeId, int $officeId): bool
@@ -188,12 +195,14 @@ class BiometricAuthorizationService
 
     private function departmentOfficeIds(int $departmentId): \Illuminate\Database\Query\Builder
     {
+        $officeSql = $this->officeAssignments->officeIdSql('employees', 'UTC_TIMESTAMP(6)');
+
         return DB::table('employees')
             ->join('designations', 'designations.id', '=', 'employees.designation_id')
             ->where('designations.department_id', $departmentId)
             ->where('employees.status', 'active')->whereNull('employees.archived_at')->whereNull('employees.employment_ended_at')
-            ->whereNotNull('employees.office_id')
-            ->select('employees.office_id');
+            ->whereRaw("({$officeSql}) IS NOT NULL")
+            ->selectRaw("{$officeSql} AS office_id");
     }
 
     private function shareActiveTeamAtOffice(int $actorEmployeeId, int $targetEmployeeId, int $officeId): bool

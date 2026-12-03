@@ -122,6 +122,16 @@ class Employee extends Model
         return $this->hasMany(AttendanceBreakSession::class);
     }
 
+    public function desktopDevices(): HasMany
+    {
+        return $this->hasMany(DesktopDevice::class);
+    }
+
+    public function desktopActivityIntervals(): HasMany
+    {
+        return $this->hasMany(DesktopActivityInterval::class);
+    }
+
     public function wfhRequests(): HasMany
     {
         return $this->hasMany(EmployeeWfhRequest::class);

@@ -1,0 +1,16 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('workModeDesktop', Object.freeze({
+  getStatus: () => ipcRenderer.invoke('desktop:get-status'),
+  pair: (code) => ipcRenderer.invoke('desktop:pair', code),
+  revoke: () => ipcRenderer.invoke('desktop:revoke'),
+  setPaused: (paused) => ipcRenderer.invoke('desktop:set-paused', paused),
+  setSettings: (settings) => ipcRenderer.invoke('desktop:set-settings', settings),
+  subscribe: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, status) => callback(status);
+    ipcRenderer.on('desktop:status', listener);
+    ipcRenderer.send('desktop:subscribe');
+    return () => ipcRenderer.removeListener('desktop:status', listener);
+  },
+}));

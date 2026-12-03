@@ -1,0 +1,124 @@
+class ActivityEngine {
+  constructor({ store, now = () => new Date(), monotonicNow = () => Number(process.hrtime.bigint() / 1_000_000n), uuid = () => crypto.randomUUID(), maxClockDriftMs = 120_000, maxSegmentMs = 240_000 }) {
+    this.store = store;
+    this.now = now;
+    this.uuid = uuid;
+    this.maxClockDriftMs = maxClockDriftMs;
+    this.monotonicNow = monotonicNow;
+    this.maxSegmentMs = maxSegmentMs;
+    this.eligibility = null;
+    this.activeInterval = false;
+    this.suspended = false;
+    this.screenLocked = false;
+    this.breakActive = false;
+    this.lastSample = null;
+  }
+
+  setEligibility({ authorized, sessionId, workMode, onBreak = false, connected = true, authorization = null }) {
+    const leaseExpiry = Date.parse(authorization?.offlineLease?.expires_at_utc ?? '');
+    const next = authorized === true && connected === true && onBreak === false && workMode === 'SYSTEM_WORK'
+      && typeof sessionId === 'string' && Number.isFinite(leaseExpiry) && leaseExpiry > this.now().getTime()
+      ? { sessionId, workMode, authorization, leaseExpiry, monotonicExpiry: this.monotonicNow() + (leaseExpiry - this.now().getTime()) }
+      : null;
+    if (this.eligibility && (!next || next.sessionId !== this.eligibility.sessionId
+      || next.authorization?.offlineLease?.lease_id !== this.eligibility.authorization?.offlineLease?.lease_id)) {
+      const sameSession = next?.sessionId === this.eligibility.sessionId;
+      this.stop(this.lastSample?.wall ?? this.now(), sameSession ? 'authorization_renewed' : 'eligibility_ended');
+    }
+    this.eligibility = next;
+  }
+
+  setBreak(onBreak) {
+    this.breakActive = onBreak === true;
+    if (this.breakActive) this.stop(this.now(), 'break_started');
+  }
+
+  setScreenLocked(locked) {
+    this.screenLocked = locked === true;
+    if (this.screenLocked) this.stop(this.lastSample?.wall ?? this.now(), 'screen_locked');
+  }
+
+  suspend() {
+    this.stop(this.lastSample?.wall ?? this.now(), 'system_suspend');
+    this.suspended = true;
+    this.lastSample = null;
+  }
+
+  resume() {
+    this.suspended = false;
+    this.lastSample = null;
+  }
+
+  sample(idleState, wall = this.now(), monotonicMs = Number(process.hrtime.bigint() / 1_000_000n)) {
+    if (this.eligibility && (wall.getTime() >= this.eligibility.leaseExpiry || monotonicMs >= this.eligibility.monotonicExpiry)) {
+      this.stop(this.lastSample?.wall ?? wall, 'authorization_expired');
+      this.eligibility = null;
+      this.lastSample = null;
+    }
+    if (idleState === 'locked') this.setScreenLocked(true);
+    if (!this.eligibility || this.breakActive || this.suspended || this.screenLocked || !['active', 'idle'].includes(idleState)) {
+      this.stop(this.lastSample?.wall ?? wall, this.suspended ? 'system_suspend' : this.screenLocked ? 'screen_locked' : 'telemetry_unavailable');
+      this.lastSample = null;
+      return this.status();
+    }
+
+    if (this.lastSample && this.hasClockJump(wall, monotonicMs)) {
+      this.stop(this.lastSample.wall, 'clock_changed');
+      this.eligibility = null;
+      this.lastSample = null;
+      return this.status();
+    }
+
+    const sessionRef = this.eligibility.sessionId;
+    const state = idleState === 'idle' ? 'idle' : 'active';
+    if (this.activeInterval && this.activeInterval.state !== state) {
+      this.store.end(this.activeInterval.sessionRef, wall.toISOString(), 'classification_changed');
+      this.activeInterval = false;
+    }
+    if (this.activeInterval && wall.getTime() - this.activeInterval.startedAtMs >= this.maxSegmentMs) {
+      this.store.end(this.activeInterval.sessionRef, wall.toISOString(), 'segment_limit');
+      this.activeInterval = false;
+    }
+    if (!this.activeInterval) {
+      this.store.start({ sessionRef, state, startedAt: wall.toISOString(), authorization: this.eligibility.authorization });
+      this.activeInterval = { sessionRef, state, startedAtMs: wall.getTime() };
+    }
+    this.store.touch(sessionRef, wall.toISOString());
+    this.lastSample = { wall, monotonicMs };
+
+    return this.status();
+  }
+
+  stop(at = this.lastSample?.wall ?? this.now(), reason = 'tracking_stopped') {
+    if (!this.activeInterval) return;
+    this.store.end(this.activeInterval.sessionRef, at.toISOString(), reason);
+    this.activeInterval = false;
+  }
+
+  checkpoint(reason = 'synchronization_checkpoint') {
+    if (!this.activeInterval) return;
+    this.store.end(this.activeInterval.sessionRef, this.lastSample?.wall?.toISOString() ?? this.now().toISOString(), reason);
+    this.activeInterval = false;
+  }
+
+  hasClockJump(wall, monotonicMs) {
+    const wallDelta = wall.getTime() - this.lastSample.wall.getTime();
+    const monotonicDelta = monotonicMs - this.lastSample.monotonicMs;
+    return Math.abs(wallDelta - monotonicDelta) > this.maxClockDriftMs;
+  }
+
+  status() {
+    return {
+      tracking: Boolean(this.activeInterval),
+      eligible: Boolean(this.eligibility),
+      suspended: this.suspended,
+      screenLocked: this.screenLocked,
+      state: this.activeInterval?.state ?? null,
+      sessionRef: this.eligibility?.sessionId ?? null,
+      authorizedUntilUtc: this.eligibility ? new Date(this.eligibility.leaseExpiry).toISOString() : null,
+    };
+  }
+}
+
+const crypto = require('node:crypto');
+module.exports = { ActivityEngine };

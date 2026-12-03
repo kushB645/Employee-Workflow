@@ -106,11 +106,20 @@ class RbacFoundationTest extends TestCase
             'attendance.import.team',
             'attendance.reconciliation.run',
             'attendance.sessions.manage-own',
+            'attendance.work-summary.submit-own',
             'biometric.devices.manage.all',
             'biometric.devices.manage.department',
             'biometric.mappings.manage.all',
             'biometric.mappings.manage.department',
             'biometric.mappings.manage.team',
+            'desktop.devices.manage-own',
+            'desktop.devices.manage.all',
+            'desktop.devices.manage.department',
+            'desktop.devices.manage.team',
+            'desktop.presence.view-own',
+            'desktop.presence.view.all',
+            'desktop.presence.view.department',
+            'desktop.presence.view.team',
             'employees.chart.view',
             'employees.invite',
             'employees.reporting.view',
@@ -123,7 +132,9 @@ class RbacFoundationTest extends TestCase
             'organization.designations.archive',
             'organization.designations.manage',
             'organization.designations.view',
+            'organization.employee-offices.manage',
             'organization.offices.archive',
+            'organization.offices.geofence.manage',
             'organization.offices.manage',
             'organization.offices.view',
             'organization.reporting.manage',
@@ -144,7 +155,17 @@ class RbacFoundationTest extends TestCase
             'wfh.requests.manage-own',
         ], $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(109, DB::table('role_has_permissions')->count());
+        $this->assertSame(135, DB::table('role_has_permissions')->count());
+        $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('organization.employee-offices.manage'));
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('organization.employee-offices.manage'));
+        $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('organization.offices.geofence.manage'));
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('organization.offices.geofence.manage'));
+        $this->assertFalse(Role::findByName('Manager', 'web')->hasPermissionTo('organization.employee-offices.manage'));
+        $this->assertFalse(Role::findByName('Manager', 'web')->hasPermissionTo('organization.offices.geofence.manage'));
+        $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('organization.employee-offices.manage'));
+        foreach (['Employee', 'Team Leader', 'Manager', 'HR', 'Admin'] as $roleName) {
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('attendance.work-summary.submit-own'));
+        }
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('overtime.requests.review.direct'));
         $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('overtime.requests.review.team'));
         $this->assertFalse(Role::findByName('Admin', 'web')->hasPermissionTo('overtime.requests.review.direct'));

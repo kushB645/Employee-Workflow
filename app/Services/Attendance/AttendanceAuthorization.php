@@ -55,6 +55,16 @@ class AttendanceAuthorization
         abort_unless($this->viewableEmployees($actor)->whereKey($employee->getKey())->exists(), 404);
     }
 
+    public function assertCanViewActivityEmployee(User $actor, Employee $employee): void
+    {
+        $this->assertCanViewEmployee($actor, $employee);
+        if ($this->employees->hasPermission($actor, 'attendance.history.view.department')
+            && ! $this->employees->hasPermission($actor, 'attendance.history.view.all')) {
+            abort_unless($this->employees->employees($actor, 'attendance.history.view.department',
+                ['self', 'direct_reports', 'indirect_reports'])->whereKey($employee->getKey())->exists(), 404);
+        }
+    }
+
     public function reviewableEmployees(User $actor): Builder
     {
         if ($this->employees->hasPermission($actor, 'attendance.corrections.review.all')) {

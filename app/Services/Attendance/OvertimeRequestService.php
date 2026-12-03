@@ -11,6 +11,7 @@ use App\Models\OvertimeRequest;
 use App\Models\OvertimeWorkReport;
 use App\Models\User;
 use App\Services\Employees\EmployeeScopedAuthorization;
+use App\Services\Employees\NotificationPublisher;
 use App\Services\Employees\OrganizationAudit;
 use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
@@ -176,6 +177,12 @@ class OvertimeRequestService
             $this->history($approval, $actor, 'created', 'pending', null);
             $this->audit->record($actor, 'overtime.request.submitted', 'overtime_request', (int) $request->getKey(), null,
                 ['requested_minutes' => $request->requested_minutes, 'eligible_minutes' => $eligible]);
+            $publisher = app(NotificationPublisher::class);
+            $reviewerId = $publisher->assignedReviewer((int) $employee->getKey(), 'overtime.requests.review.direct');
+            if ($reviewerId !== null && $reviewerId !== (int) $actor->getKey()) {
+                $publisher->publish($reviewerId, 'overtime.submitted', 'overtime', 'overtime_request', (int) $request->getKey(),
+                    'Overtime request pending', 'A request in your reporting scope needs review.', requiredPermission: 'overtime.requests.review.direct');
+            }
 
             return $request;
         }, 3);
@@ -202,6 +209,7 @@ class OvertimeRequestService
             }
             $approval = ApprovalRecord::query()->where('request_type', 'overtime_request')->where('request_id', $id)
                 ->where('step_number', 1)->lockForUpdate()->firstOrFail();
+            abort_unless($approval->assigned_to_user_id === null || (int) $approval->assigned_to_user_id === (int) $actor->getKey(), 403);
             if ($approval->decision !== 'pending') {
                 throw new ConflictHttpException('This approval has already been resolved.');
             }
@@ -215,6 +223,8 @@ class OvertimeRequestService
             $this->history($approval, $actor, $decision, $decision, $remarks);
             $this->audit->record($actor, 'overtime.request.'.$decision, 'overtime_request', $id,
                 ['status' => 'submitted'], ['status' => $decision, 'approved_minutes' => $request->approved_minutes]);
+            app(NotificationPublisher::class)->publish((int) $request->requested_by_user_id, 'overtime.'.$decision,
+                'overtime', 'overtime_request', $id, 'Overtime request updated', 'Your overtime request has a decision.');
 
             return $request;
         }, 3);

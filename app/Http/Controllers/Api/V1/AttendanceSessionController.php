@@ -77,6 +77,7 @@ class AttendanceSessionController extends Controller
             'check_out_source' => $session->check_out_source,
             'work_mode' => $session->work_mode,
             'office_id' => $session->office_id === null ? null : (int) $session->office_id,
+            'location_outcome' => $session->getAttribute('location_outcome'),
             'status' => $session->status,
         ];
     }

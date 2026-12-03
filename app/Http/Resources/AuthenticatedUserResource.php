@@ -2,7 +2,9 @@
 
 namespace App\Http\Resources;
 
+use App\Services\Employees\EmployeeOfficeAssignmentResolver;
 use App\Services\Employees\WorkspaceContext;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -27,7 +29,8 @@ class AuthenticatedUserResource extends JsonResource
                 'employee_number' => $employee->employee_number,
                 'designation' => $designation?->name,
                 'department' => $designation?->department?->name,
-                'office' => $employee->office?->name,
+                'office' => $employee === null ? null : app(EmployeeOfficeAssignmentResolver::class)
+                    ->officeAt($employee, CarbonImmutable::now('UTC'))?->name,
             ],
         ];
     }

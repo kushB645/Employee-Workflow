@@ -14,4 +14,12 @@ class OvertimeApiSecurityTest extends TestCase
         $this->postJson('/api/v1/overtime/requests/1/decision', [])->assertUnauthorized();
         $this->postJson('/api/v1/overtime/requests/1/cancel')->assertUnauthorized();
     }
+
+    public function test_central_approval_routes_require_authentication(): void
+    {
+        $this->getJson('/api/v1/approvals')->assertUnauthorized();
+        $this->getJson('/api/v1/approvals/counts')->assertUnauthorized();
+        $this->getJson('/api/v1/approvals/wfh/1')->assertUnauthorized();
+        $this->postJson('/api/v1/approvals/wfh/1/decision', [])->assertUnauthorized();
+    }
 }

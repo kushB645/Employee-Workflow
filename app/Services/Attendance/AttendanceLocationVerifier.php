@@ -5,6 +5,7 @@ namespace App\Services\Attendance;
 use App\Models\AttendanceSession;
 use App\Models\Employee;
 use App\Services\Employees\LoginLocationPolicy;
+use App\Services\Employees\OfficeGeofenceService;
 use App\Services\Employees\SystemAccessSessionService;
 use App\Services\Employees\WfhEligibilityResolver;
 use Carbon\CarbonImmutable;
@@ -16,11 +17,12 @@ class AttendanceLocationVerifier
 {
     public function __construct(
         private readonly LoginLocationPolicy $locationPolicy,
+        private readonly OfficeGeofenceService $officeGeofences,
         private readonly WfhEligibilityResolver $wfhEligibility,
         private readonly SystemAccessSessionService $systemAccessSessions,
     ) {}
 
-    /** @return array{latitude: float|null, longitude: float|null, accuracy_meters: float|null, captured_at_utc: CarbonImmutable, verification_status: string, approved_work_location_id: int|null} */
+    /** @return array<string, mixed> */
     public function validate(
         Employee $employee,
         string $workMode,
@@ -51,9 +53,22 @@ class AttendanceLocationVerifier
         if ($error !== null) {
             throw ValidationException::withMessages(['location' => 'The submitted location is invalid or stale.']);
         }
+        $this->officeGeofences->assertNotReplayed($employee, $location);
 
-        if ($workMode === 'office' && ($officeId === null || $officeId !== (int) $employee->office_id)) {
-            throw ValidationException::withMessages(['office_id' => 'The selected office is not assigned to this employee.']);
+        if ($workMode === 'office') {
+            $outcome = $this->officeGeofences->verify($employee, $location, $nowUtc, $officeId);
+
+            return [
+                'latitude' => (float) $location['latitude'],
+                'longitude' => (float) $location['longitude'],
+                'accuracy_meters' => (float) $location['accuracy_meters'],
+                'captured_at_utc' => CarbonImmutable::parse($location['captured_at'])->utc(),
+                'verification_status' => 'verified',
+                'approved_work_location_id' => null,
+                'office_id' => $outcome['office_id'],
+                'distance_meters' => round($outcome['distance_meters'], 2),
+                'radius_meters' => $outcome['radius_meters'],
+            ];
         }
 
         $eventDate = $nowUtc->setTimezone($workTimezone)->toDateString();
@@ -92,10 +107,10 @@ class AttendanceLocationVerifier
             }
         }
 
-        if ($status !== 'verified' && $uncertainMatch) {
-            $status = 'pending';
-        } elseif ($status !== 'verified' && $locations->isNotEmpty()) {
-            throw ValidationException::withMessages(['location' => 'The submitted location is outside an approved work area.']);
+        if ($status !== 'verified') {
+            throw ValidationException::withMessages(['location' => $uncertainMatch
+                ? 'The reported accuracy cannot verify this work area.'
+                : 'No approved work area contains the submitted location.']);
         }
 
         return [
@@ -108,7 +123,7 @@ class AttendanceLocationVerifier
         ];
     }
 
-    /** @param array{latitude: float|null, longitude: float|null, accuracy_meters: float|null, captured_at_utc: CarbonImmutable, verification_status: string, approved_work_location_id: int|null} $location */
+    /** @param array<string, mixed> $location */
     public function record(AttendanceSession $session, Request $request, string $eventType, array $location, CarbonImmutable $nowUtc): void
     {
         $nowUtc = $nowUtc->utc();

@@ -91,4 +91,9 @@ class AttendanceSession extends Model
     {
         return $this->hasMany(AttendanceBreakSession::class);
     }
+
+    public function workModeIntervals(): HasMany
+    {
+        return $this->hasMany(AttendanceWorkModeInterval::class);
+    }
 }
