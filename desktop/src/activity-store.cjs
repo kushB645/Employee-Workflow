@@ -6,7 +6,9 @@ class ActivityStore {
     this.database = new DatabaseSync(filePath);
     this.database.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
       PRAGMA busy_timeout = 3000;
+      PRAGMA wal_autocheckpoint = 1000;
       CREATE TABLE IF NOT EXISTS activity_intervals (
         id INTEGER PRIMARY KEY,
         sync_id TEXT NOT NULL UNIQUE,
@@ -75,19 +77,32 @@ class ActivityStore {
   }
 
   end(sessionRef, endedAt, reason) {
-    const row = this.database.prepare(`
-      SELECT sync_id, started_at_utc, last_sampled_at_utc
-      FROM activity_intervals WHERE session_ref = ? AND ended_at_utc IS NULL
-    `).get(sessionRef);
-    if (!row) return 0;
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.database.prepare(`
+        SELECT sync_id, started_at_utc, last_sampled_at_utc
+        FROM activity_intervals WHERE session_ref = ? AND ended_at_utc IS NULL
+      `).get(sessionRef);
+      if (!row) {
+        this.database.exec('COMMIT');
+        return 0;
+      }
 
-    const effectiveEnd = new Date(Math.max(Date.parse(row.started_at_utc), Date.parse(endedAt))).toISOString();
-    const seconds = Math.max(0, Math.floor((Date.parse(effectiveEnd) - Date.parse(row.started_at_utc)) / 1000));
-    return this.database.prepare(`
-      UPDATE activity_intervals
-      SET ended_at_utc = ?, duration_seconds = ?, end_reason = ?
-      WHERE sync_id = ? AND ended_at_utc IS NULL
-    `).run(effectiveEnd, seconds, reason, row.sync_id).changes;
+      const requestedEnd = Date.parse(endedAt);
+      const start = Date.parse(row.started_at_utc);
+      const effectiveEnd = new Date(Math.max(start, requestedEnd)).toISOString();
+      const seconds = Math.max(0, Math.floor((Date.parse(effectiveEnd) - start) / 1000));
+      const changed = this.database.prepare(`
+        UPDATE activity_intervals
+        SET ended_at_utc = ?, duration_seconds = ?, end_reason = ?
+        WHERE sync_id = ? AND ended_at_utc IS NULL
+      `).run(effectiveEnd, seconds, reason, row.sync_id).changes;
+      this.database.exec('COMMIT');
+      return changed;
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   recoverOpenIntervals() {

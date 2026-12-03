@@ -11,6 +11,7 @@ use App\Http\Controllers\Api\V1\CentralApprovalController;
 use App\Http\Controllers\Api\V1\DesktopActivityController;
 use App\Http\Controllers\Api\V1\DesktopDeviceController;
 use App\Http\Controllers\Api\V1\DesktopPresenceController;
+use App\Http\Controllers\Api\V1\DesktopSessionLifecycleController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationActivationController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationController;
 use App\Http\Controllers\Api\V1\EmployeeOfficeAssignmentController;
@@ -48,10 +49,18 @@ Route::prefix('v1/desktop')
     ->middleware([RequireDesktopTls::class, 'auth:sanctum', AuthenticateDesktopDevice::class])
     ->group(function (): void {
         Route::get('/me', [DesktopDeviceController::class, 'status'])->name('api.v1.desktop.me');
+        Route::post('/session-handoffs/consume', [DesktopSessionLifecycleController::class, 'consume'])->middleware('throttle:30,1')->name('api.v1.desktop.session-handoffs.consume');
         Route::post('/heartbeat', [DesktopDeviceController::class, 'heartbeat'])->middleware('throttle:90,1')->name('api.v1.desktop.heartbeat');
         Route::post('/activity-batches', [DesktopActivityController::class, 'sync'])->middleware('throttle:30,1')->name('api.v1.desktop.activity-batches.sync');
         Route::post('/device/credentials/rotate', [DesktopDeviceController::class, 'rotate'])->middleware('throttle:5,1')->name('api.v1.desktop.device.credentials.rotate');
         Route::post('/device/revoke', [DesktopDeviceController::class, 'revokeCurrent'])->middleware('throttle:5,1')->name('api.v1.desktop.device.revoke');
+    });
+
+Route::prefix('v1/desktop')
+    ->middleware(['auth:sanctum', 'account.eligible'])
+    ->group(function (): void {
+        Route::post('/session-handoffs', [DesktopSessionLifecycleController::class, 'issue'])->middleware('throttle:10,1')->name('api.v1.desktop.session-handoffs.issue');
+        Route::post('/session-pulse', [DesktopSessionLifecycleController::class, 'pulse'])->middleware('throttle:120,1')->name('api.v1.desktop.session-pulse');
     });
 
 Route::prefix('v1')

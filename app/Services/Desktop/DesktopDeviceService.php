@@ -25,6 +25,7 @@ class DesktopDeviceService
         private readonly OrganizationAudit $audit,
         private readonly WfhEligibilityResolver $wfhEligibility,
         private readonly OfflineAuthorizationLease $leaseSigner,
+        private readonly DesktopSessionHandoffService $sessionHandoffs,
     ) {}
 
     /** @param array{client_device_uuid: string, device_name: string, platform: string, app_version?: string|null} $data
@@ -212,7 +213,7 @@ class DesktopDeviceService
         $this->revoke($actor, $device, $accessTokenId);
     }
 
-    /** @param array{activity_state: string, client_time_utc: string} $data
+    /** @param array{activity_state: string, client_time_utc: string, system_access_session_id: int} $data
      * @return array<string, mixed>
      */
     public function heartbeat(User $actor, DesktopDevice $device, array $data, ?int $accessTokenId): array
@@ -230,6 +231,33 @@ class DesktopDeviceService
             );
 
             $now = CarbonImmutable::now('UTC');
+            $systemAccessSessionId = (int) ($data['system_access_session_id'] ?? 0);
+            if ($systemAccessSessionId < 1 || ! $this->sessionHandoffs->isBoundSessionActive(
+                (int) $locked->getKey(),
+                (int) $employee->getKey(),
+                $systemAccessSessionId,
+                $now,
+            )) {
+                $this->clearLease($locked);
+                $locked->forceFill([
+                    'last_heartbeat_at_utc' => $now->format('Y-m-d H:i:s.u'),
+                    'last_activity_state' => 'unknown',
+                    'last_work_state' => 'unknown',
+                ])->save();
+
+                return [
+                    'device_id' => (int) $locked->getKey(),
+                    'server_now_utc' => $now->format('Y-m-d\\TH:i:s.u\\Z'),
+                    'connection_state' => 'online',
+                    'browser_session_active' => false,
+                    'work_state' => 'unknown',
+                    'activity_state' => 'unknown',
+                    'authorized_for_collection' => false,
+                    'attendance_session_id' => null,
+                    'offline_authorization' => null,
+                ];
+            }
+
             $context = $this->currentWorkContext($employee, $now);
             $clientTime = $this->tryUtc($data['client_time_utc']);
             $clockValid = $clientTime !== null
@@ -270,6 +298,7 @@ class DesktopDeviceService
                             'device_id' => (int) $locked->getKey(),
                             'server_now_utc' => $now->format('Y-m-d\\TH:i:s.u\\Z'),
                             'connection_state' => 'online',
+                            'browser_session_active' => true,
                             'work_state' => 'unknown',
                             'activity_state' => 'unknown',
                             'authorized_for_collection' => false,
@@ -284,6 +313,7 @@ class DesktopDeviceService
                     $lease = $this->leaseSigner->issue([
                         'device_id' => (int) $locked->getKey(),
                         'employee_id' => (int) $employee->getKey(),
+                        'system_access_session_id' => $systemAccessSessionId,
                         'attendance_session_id' => (int) $context['session']->getKey(),
                         'attendance_day_id' => (int) $context['day']->getKey(),
                         'work_mode_interval_id' => (int) $context['mode']->getKey(),
@@ -311,6 +341,7 @@ class DesktopDeviceService
                 'device_id' => (int) $locked->getKey(),
                 'server_now_utc' => $now->format('Y-m-d\TH:i:s.u\Z'),
                 'connection_state' => 'online',
+                'browser_session_active' => true,
                 'work_state' => $context['work_state'],
                 'activity_state' => $activityState,
                 'authorized_for_collection' => $lease !== null,

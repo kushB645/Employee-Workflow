@@ -20,20 +20,21 @@ class SystemAccessSessionService
             return;
         }
 
-        $employee = Employee::query()
-            ->where('user_id', $user->getKey())
-            ->where('status', 'active')
-            ->whereNull('archived_at')
-            ->whereNull('employment_ended_at')
-            ->first();
-
-        if ($employee === null) {
-            return;
-        }
-
         $fingerprint = hash('sha256', $request->session()->getId());
         $now = CarbonImmutable::now('UTC');
-        $accessSessionId = DB::transaction(function () use ($employee, $fingerprint, $now): int {
+        $accessSessionId = DB::transaction(function () use ($user, $fingerprint, $now): ?int {
+            $employee = Employee::query()
+                ->where('user_id', $user->getKey())
+                ->where('status', 'active')
+                ->whereNull('archived_at')
+                ->whereNull('employment_ended_at')
+                ->lockForUpdate()
+                ->first();
+
+            if ($employee === null) {
+                return null;
+            }
+
             $existing = DB::table('system_access_sessions')
                 ->where('session_fingerprint', $fingerprint)
                 ->lockForUpdate()
@@ -57,6 +58,12 @@ class SystemAccessSessionService
             ]);
         }, 3);
 
+        if ($accessSessionId === null) {
+            return;
+        }
+
+        $employee = Employee::query()->findOrFail(DB::table('system_access_sessions')->where('id', $accessSessionId)->value('employee_id'));
+
         if ($location !== null) {
             $fieldDutyId = $request->session()->get('auth.field_duty_id');
             if (! is_int($fieldDutyId)) {
@@ -69,26 +76,20 @@ class SystemAccessSessionService
             $location === null ? 'not_provided' : (is_int($request->session()->get('auth.field_duty_id')) ? 'pending' : 'verified'));
     }
 
-    public function recordLogout(User $user, Request $request): void
+    public function recordLogout(User $user, Request $request): ?string
     {
         if (! $request->hasSession()) {
-            return;
-        }
-
-        $employee = Employee::query()->where('user_id', $user->getKey())->first();
-        if ($employee === null) {
-            return;
-        }
-
-        try {
-            app(WorkModeService::class)->closeForUser($user, 'logout');
-        } catch (\Throwable) {
-            // Access-session closure and logout evidence remain independent of work-mode storage.
+            return null;
         }
 
         $fingerprint = hash('sha256', $request->session()->getId());
         $now = CarbonImmutable::now('UTC');
-        $accessSessionId = DB::transaction(function () use ($employee, $fingerprint, $now): ?int {
+        $accessSessionId = DB::transaction(function () use ($user, $fingerprint, $now): ?int {
+            $employee = Employee::query()->where('user_id', $user->getKey())->lockForUpdate()->first();
+            if ($employee === null) {
+                return null;
+            }
+
             $accessSession = DB::table('system_access_sessions')
                 ->where('employee_id', $employee->getKey())
                 ->where('session_fingerprint', $fingerprint)
@@ -108,10 +109,33 @@ class SystemAccessSessionService
                     'updated_at' => $now,
                 ]);
 
+            $hasAnotherActiveSession = DB::table('system_access_sessions')
+                ->where('employee_id', $employee->getKey())
+                ->where('status', 'active')
+                ->whereNull('logged_out_at_utc')
+                ->where('id', '!=', $accessSession->id)
+                ->exists();
+
+            if (! $hasAnotherActiveSession) {
+                try {
+                    app(WorkModeService::class)->closeForUser($user, 'logout');
+                } catch (\Throwable) {
+                    // Logout evidence stays independent of work-mode storage.
+                }
+            }
+
             return (int) $accessSession->id;
         }, 3);
 
         if ($accessSessionId !== null) {
+            $employeeId = DB::table('system_access_sessions')->where('id', $accessSessionId)->value('employee_id');
+            $employee = Employee::query()->findOrFail($employeeId);
+            try {
+                app(AuthenticationSecurityAudit::class)->record($user, 'auth.session_logout');
+            } catch (\Throwable) {
+                // Security audit storage must not block logout.
+            }
+
             $location = $request->input('location');
             $status = 'not_provided';
             if ($location !== null) {
@@ -130,7 +154,11 @@ class SystemAccessSessionService
                 }
             }
             $this->recordLocation($employee, $accessSessionId, 'logout', $location, $now, $status);
+
+            return $this->sessionReference((int) $employee->getKey(), $accessSessionId);
         }
+
+        return null;
     }
 
     public function activeSessionIdForEmployee(int $employeeId, Request $request): ?int
@@ -149,6 +177,70 @@ class SystemAccessSessionService
             ->value('id');
 
         return $id === null ? null : (int) $id;
+    }
+
+    /** @return array{system_access_session_id: int, session_ref: string, server_now_utc: string}|null */
+    public function touchActiveSession(User $user, Request $request): ?array
+    {
+        if (! $request->hasSession()) {
+            return null;
+        }
+
+        $employee = Employee::query()
+            ->where('user_id', $user->getKey())
+            ->where('status', 'active')
+            ->whereNull('archived_at')
+            ->whereNull('employment_ended_at')
+            ->first(['id']);
+        if ($employee === null) {
+            return null;
+        }
+
+        $sessionId = $this->activeSessionIdForEmployee((int) $employee->getKey(), $request);
+        if ($sessionId === null) {
+            return null;
+        }
+
+        $now = CarbonImmutable::now('UTC');
+        DB::table('system_access_sessions')
+            ->where('id', $sessionId)
+            ->where('employee_id', $employee->getKey())
+            ->where('status', 'active')
+            ->whereNull('logged_out_at_utc')
+            ->update(['updated_at' => $now->format('Y-m-d H:i:s.u')]);
+
+        $stillActive = DB::table('system_access_sessions')
+            ->where('id', $sessionId)
+            ->where('employee_id', $employee->getKey())
+            ->where('status', 'active')
+            ->whereNull('logged_out_at_utc')
+            ->exists();
+        if (! $stillActive) {
+            return null;
+        }
+
+        return [
+            'system_access_session_id' => $sessionId,
+            'session_ref' => $this->sessionReference((int) $employee->getKey(), $sessionId),
+            'server_now_utc' => $now->format('Y-m-d\\TH:i:s.u\\Z'),
+        ];
+    }
+
+    public function sessionReference(int $employeeId, int $accessSessionId): string
+    {
+        $key = (string) config('app.key');
+        if (str_starts_with($key, 'base64:')) {
+            $decoded = base64_decode(substr($key, 7), true);
+            if ($decoded === false || $decoded === '') {
+                throw new RuntimeException('The application signing key is invalid.');
+            }
+            $key = $decoded;
+        }
+        if ($key === '') {
+            throw new RuntimeException('The application signing key is unavailable.');
+        }
+
+        return hash_hmac('sha256', "eev-desktop-session-ref-v1\\n{$employeeId}\\n{$accessSessionId}", $key);
     }
 
     /** @param array{latitude: float, longitude: float, accuracy_meters: float, captured_at: string}|null $location */

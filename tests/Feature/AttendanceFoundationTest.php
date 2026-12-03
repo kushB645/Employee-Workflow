@@ -27,6 +27,7 @@ use App\Services\Attendance\WorkModeLifecycleService;
 use App\Services\Attendance\WorkModeService;
 use App\Services\Desktop\DesktopActivitySyncService;
 use App\Services\Desktop\DesktopDeviceService;
+use App\Services\Desktop\DesktopSessionHandoffService;
 use App\Services\Desktop\OfflineAuthorizationLease;
 use App\Services\Employees\ApprovalReminderService;
 use App\Services\Employees\CentralApprovalService;
@@ -35,6 +36,7 @@ use App\Services\Employees\EmployeeOfficeAssignmentResolver;
 use App\Services\Employees\EmployeeOfficeAssignmentService;
 use App\Services\Employees\NotificationPublisher;
 use App\Services\Employees\OfficeGeofenceService;
+use App\Services\Employees\SystemAccessSessionService;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
@@ -46,8 +48,11 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use Laravel\Fortify\Contracts\TwoFactorAuthenticationProvider;
+use Laravel\Fortify\Fortify;
 use Laravel\Sanctum\Sanctum;
 use PDO;
+use PragmaRX\Google2FA\Google2FA;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
@@ -705,6 +710,17 @@ class AttendanceFoundationTest extends TestCase
             }
             if (($eventKey = $this->committedContext['notification_rule_event_key'] ?? null) !== null) {
                 $this->testConnection->table('notification_rules')->where('event_key', $eventKey)->delete();
+            }
+            $accessSessionIds = $this->committedContext['access_session_ids'] ?? [];
+            if ($accessSessionIds !== []) {
+                $this->testConnection->table('attendance_location_records')->whereIn('system_access_session_id', $accessSessionIds)->delete();
+                $this->testConnection->table('system_access_sessions')->whereIn('id', $accessSessionIds)->delete();
+                foreach ($desktopDeviceIds as $desktopDeviceId) {
+                    app(DesktopSessionHandoffService::class)->clearDeviceBinding(
+                        (int) $desktopDeviceId,
+                        (int) $accessSessionIds[0],
+                    );
+                }
             }
             $this->testConnection->delete('DELETE FROM biometric_attendance_punches WHERE device_id = ?', [$deviceId]);
             $this->testConnection->delete('DELETE FROM biometric_ingestion_records WHERE device_id = ?', [$deviceId]);
@@ -1444,6 +1460,48 @@ class AttendanceFoundationTest extends TestCase
             $this->assertNull($interval->fresh()->ended_by_user_id);
             $this->assertNull($session->fresh()->check_out_at_utc);
             $this->assertSame(0, app(WorkModeLifecycleService::class)->reconcileExpiredWfh());
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_employee_archival_closes_work_mode_at_the_effective_time_without_checkout(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.sessions.manage-own']);
+        $now = CarbonImmutable::parse('2026-12-03 08:00:00', 'UTC');
+        CarbonImmutable::setTestNow($now);
+        try {
+            $day = AttendanceDay::query()->create([
+                'employee_id' => $context['employee']->getKey(),
+                'work_date' => $now->setTimezone('Asia/Kolkata')->toDateString(),
+                'work_timezone' => 'Asia/Kolkata',
+            ]);
+            $session = AttendanceSession::query()->create([
+                'attendance_day_id' => $day->getKey(),
+                'employee_id' => $context['employee']->getKey(),
+                'session_number' => 1,
+                'check_in_at_utc' => $now->subHour()->format('Y-m-d H:i:s.u'),
+                'check_in_source' => 'manual_entry',
+                'work_mode' => 'office',
+                'office_id' => $context['office']->getKey(),
+            ]);
+            $interval = app(WorkModeService::class)->switch($context['user'], (int) $session->getKey(), ['mode' => 'SYSTEM_WORK']);
+            $effectiveAt = $now->addSeconds(5);
+            $structureLock = 'eev_workforce_employee_structure_v1';
+            $this->assertSame(1, (int) $this->testConnection
+                ->selectOne('SELECT GET_LOCK(?, 5) AS acquired', [$structureLock])->acquired);
+            try {
+                app(EmployeeArchiveService::class)->archive((int) $context['employee']->getKey(), $effectiveAt, $context['user']);
+            } finally {
+                $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$structureLock]);
+            }
+
+            $this->assertSame('2026-12-03 08:00:05.000000', $interval->fresh()->ended_at_utc->format('Y-m-d H:i:s.u'));
+            $this->assertSame('account_inactive', $interval->fresh()->ended_reason);
+            $this->assertNull($session->fresh()->check_out_at_utc);
+            $this->assertSame('archived', $context['employee']->fresh()->status);
+            $this->assertSame('disabled', $context['user']->fresh()->account_status);
         } finally {
             CarbonImmutable::setTestNow();
         }
@@ -2519,6 +2577,7 @@ class AttendanceFoundationTest extends TestCase
             $this->assertSame(['desktop:companion'], json_decode($tokenRecord->abilities, true, flags: JSON_THROW_ON_ERROR));
             $this->assertNull($this->testConnection->table('desktop_devices')->where('id', $deviceId)->value('enrollment_token_hash'));
             $this->assertSame('active', $this->testConnection->table('desktop_devices')->where('id', $deviceId)->value('status'));
+            $systemAccessSessionId = $this->bindDesktopSession($context['user'], $deviceId, (int) ($tokenParts[0] ?? 0));
 
             $this->postJson('https://localhost/api/v1/desktop/enrollments/consume', [
                 'pairing_code' => $pairingCode,
@@ -2529,6 +2588,7 @@ class AttendanceFoundationTest extends TestCase
             $heartbeat = $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/heartbeat', [
                 'activity_state' => 'system_active',
                 'client_time_utc' => CarbonImmutable::now('UTC')->format('Y-m-d\\TH:i:s.u\\Z'),
+                'system_access_session_id' => $systemAccessSessionId,
             ])->assertOk();
             $lease = $heartbeat->json('data.offline_authorization');
             $this->assertTrue($heartbeat->json('data.authorized_for_collection'));
@@ -2555,6 +2615,20 @@ class AttendanceFoundationTest extends TestCase
                 'intervals' => array_reverse($intervals),
             ];
             CarbonImmutable::setTestNow($leaseStart->addSeconds(252));
+            $leaseExpiresAt = CarbonImmutable::parse($lease['expires_at_utc'])->utc();
+            $this->assertSame($deviceId, (int) $lease['device_id']);
+            $this->assertSame((int) $context['employee']->id, (int) $lease['employee_id']);
+            $this->assertGreaterThan(0, (int) $lease['system_access_session_id']);
+            $this->assertSame((int) $session->id, (int) $lease['attendance_session_id']);
+            $this->assertFalse((int) $lease['device_id'] !== $deviceId);
+            $this->assertFalse((int) $lease['employee_id'] !== (int) $context['employee']->id);
+            $this->assertFalse((int) $lease['system_access_session_id'] < 1);
+            $this->assertFalse((int) $lease['attendance_session_id'] !== (int) $batch['attendance_session_id']);
+            $this->assertTrue($leaseExpiresAt->greaterThan($leaseStart));
+            $maximumLeaseMicros = (int) config('desktop.offline_authorization_minutes', 5) * 60 * 1_000_000;
+            $this->assertFalse(($leaseExpiresAt->getPreciseTimestamp(6) - $leaseStart->getPreciseTimestamp(6)) > $maximumLeaseMicros);
+            $maximumSkew = (int) config('desktop.maximum_future_skew_seconds', 30);
+            $this->assertFalse($leaseStart->greaterThan(CarbonImmutable::now('UTC')->addSeconds($maximumSkew)));
             $firstSync = $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/activity-batches', $batch)->assertOk();
             $this->assertSame($expectedEventIds, $firstSync->json('data.accepted_event_uuids'));
             $this->assertSame([], $firstSync->json('data.duplicate_event_uuids'));
@@ -2575,6 +2649,7 @@ class AttendanceFoundationTest extends TestCase
             $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/activity-batches', $foreignSessionBatch)->assertUnprocessable();
 
             CarbonImmutable::setTestNow($leaseStart->addSeconds(260));
+            app(SystemAccessSessionService::class)->touchActiveSession($context['user'], request());
             $this->selectWorkspaceForTest($context['user'], $workspaceRoleName);
             $modes->switch($context['user'], $session->id, [
                 'mode' => 'NON_SYSTEM_WORK',
@@ -2584,6 +2659,7 @@ class AttendanceFoundationTest extends TestCase
             $nonSystemHeartbeat = $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/heartbeat', [
                 'activity_state' => 'system_active',
                 'client_time_utc' => CarbonImmutable::now('UTC')->format('Y-m-d\\TH:i:s.u\\Z'),
+                'system_access_session_id' => $systemAccessSessionId,
             ])->assertOk();
             $this->assertSame('non_system_work', $nonSystemHeartbeat->json('data.work_state'));
             $this->assertFalse($nonSystemHeartbeat->json('data.authorized_for_collection'));
@@ -2601,6 +2677,7 @@ class AttendanceFoundationTest extends TestCase
             $this->selectWorkspaceForTest($context['user'], $workspaceRoleName);
             $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
             CarbonImmutable::setTestNow($leaseStart->addSeconds(270));
+            app(SystemAccessSessionService::class)->touchActiveSession($context['user'], request());
             $session->forceFill([
                 'check_out_at_utc' => $leaseStart->addSeconds(270)->format('Y-m-d H:i:s.u'),
                 'check_out_source' => 'manual_entry',
@@ -2608,6 +2685,7 @@ class AttendanceFoundationTest extends TestCase
             $closedSessionHeartbeat = $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/heartbeat', [
                 'activity_state' => 'system_active',
                 'client_time_utc' => CarbonImmutable::now('UTC')->format('Y-m-d\\TH:i:s.u\\Z'),
+                'system_access_session_id' => $systemAccessSessionId,
             ])->assertOk();
             $this->assertSame('unknown', $closedSessionHeartbeat->json('data.work_state'));
             $this->assertFalse($closedSessionHeartbeat->json('data.authorized_for_collection'));
@@ -2694,10 +2772,12 @@ class AttendanceFoundationTest extends TestCase
             $this->assertSame(2, count($tokenParts));
             $device = DesktopDevice::query()->findOrFail($credential['device_id']);
             $tokenId = (int) ($tokenParts[0] ?? 0);
+            $systemAccessSessionId = $this->bindDesktopSession($context['user'], (int) $credential['device_id'], $tokenId);
 
             $heartbeat = $devices->heartbeat($context['user'], $device, [
                 'activity_state' => 'system_active',
                 'client_time_utc' => $start->format('Y-m-d\\TH:i:s.u\\Z'),
+                'system_access_session_id' => $systemAccessSessionId,
             ], $tokenId);
             $lease = $heartbeat['offline_authorization'];
             $this->assertTrue($heartbeat['authorized_for_collection']);
@@ -2707,6 +2787,7 @@ class AttendanceFoundationTest extends TestCase
             $expiredHeartbeat = $devices->heartbeat($context['user'], $device->fresh(), [
                 'activity_state' => 'system_active',
                 'client_time_utc' => $expiresAt->format('Y-m-d\\TH:i:s.u\\Z'),
+                'system_access_session_id' => $systemAccessSessionId,
             ], $tokenId);
             $this->assertSame('unknown', $expiredHeartbeat['work_state']);
             $this->assertFalse($expiredHeartbeat['authorized_for_collection']);
@@ -2735,6 +2816,322 @@ class AttendanceFoundationTest extends TestCase
             $outsideApprovalBatch['intervals'][0]['ended_at_utc'] = $expiresAt->addSeconds(3)->format('Y-m-d\\TH:i:s.u\\Z');
             $this->assertThrowsValidation(fn () => app(DesktopActivitySyncService::class)->sync(
                 $context['user'], $device->fresh(), $outsideApprovalBatch, $tokenId,
+            ));
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_desktop_handoff_survives_browser_tab_close_and_expires_with_authentication_session(): void
+    {
+        $context = $this->createContext();
+        $context['user']->forceFill([
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+        $this->grantWorkspace($context['user'], ['desktop.devices.manage-own']);
+        $browserRequest = $this->newBrowserSessionRequest();
+        app(SystemAccessSessionService::class)->recordLogin($context['user'], $browserRequest, null);
+
+        $devices = app(DesktopDeviceService::class);
+        $deviceUuid = (string) Str::uuid();
+        $enrollment = $devices->createEnrollment($context['user'], [
+            'client_device_uuid' => $deviceUuid,
+            'device_name' => 'Session handoff integration test',
+            'platform' => 'windows',
+            'app_version' => 'test',
+        ]);
+        $credential = $devices->consumeEnrollment($enrollment['pairing_code'], $deviceUuid);
+        $tokenParts = explode('|', $credential['access_token'], 2);
+        $this->assertCount(2, $tokenParts);
+        $deviceId = (int) $credential['device_id'];
+
+        $this->withCredentials()->withCookie(config('session.cookie'), $browserRequest->session()->getId());
+        $this->withHeader('Origin', 'https://localhost')->withHeader('Referer', 'https://localhost/');
+        $this->authenticateForApi($context['user']);
+        $issued = $this->postJson('https://localhost/api/v1/desktop/session-handoffs', [])->assertOk();
+        $this->assertSame('launch_ready', $issued->json('data.status'));
+        $launchUrl = (string) $issued->json('data.launch_url');
+        $this->assertMatchesRegularExpression('/\\Aeevworkforce:\/\/session\/start\\?handoff=[a-f0-9]{64}\\z/', $launchUrl);
+        parse_str((string) parse_url($launchUrl, PHP_URL_QUERY), $query);
+        $sessionId = app(SystemAccessSessionService::class)->activeSessionIdForEmployee((int) $context['employee']->id, request());
+        $this->assertNotNull($sessionId);
+        $browserSessionId = request()->session()->getId();
+        $this->persistSessionRecordForTest((int) $context['user']->getKey(), $browserSessionId);
+        $tokenId = (int) $tokenParts[0];
+        $deviceRow = $this->testConnection->table('desktop_devices')->where('id', $deviceId)->first();
+        $tokenRow = $this->testConnection->table('personal_access_tokens')->where('id', $tokenId)->first();
+        $this->assertSame('active', $deviceRow->status);
+        $this->assertSame($tokenId, (int) $deviceRow->access_token_id);
+        $this->assertSame((int) $context['user']->getKey(), (int) $tokenRow->tokenable_id);
+        $this->assertSame(['desktop:companion'], json_decode($tokenRow->abilities, true, 512, JSON_THROW_ON_ERROR));
+        $this->assertTrue($context['user']->fresh()->canCompleteAuthentication());
+
+        Auth::forgetGuards();
+        unset($this->defaultCookies[config('session.cookie')]);
+        unset($this->defaultHeaders['Origin'], $this->defaultHeaders['Referer']);
+        $this->withCredentials = false;
+        $status = $this->withToken($credential['access_token'])->getJson('https://localhost/api/v1/desktop/me');
+        $this->assertSame(200, $status->status(), $status->getContent());
+        $consume = $this->withToken($credential['access_token'])->postJson('https://localhost/api/v1/desktop/session-handoffs/consume', [
+            'handoff_code' => $query['handoff'] ?? '',
+        ]);
+        $this->assertSame(200, $consume->status(), $consume->getContent());
+        $this->assertSame($sessionId, $consume->json('data.system_access_session_id'));
+        $this->assertSame($deviceId, $consume->json('data.device_id'));
+        $this->assertSame($issued->json('data.session_ref'), $consume->json('data.session_ref'));
+        $this->assertArrayNotHasKey('access_token', $consume->json('data'));
+        $this->withToken($credential['access_token'])->postJson('https://localhost/api/v1/desktop/session-handoffs/consume', [
+            'handoff_code' => $query['handoff'] ?? '',
+        ])->assertUnprocessable();
+
+        $this->withToken($credential['access_token'])->postJson('https://localhost/api/v1/desktop/heartbeat', [
+            'activity_state' => 'system_active',
+            'client_time_utc' => CarbonImmutable::now('UTC')->format('Y-m-d\\TH:i:s.u\\Z'),
+            'system_access_session_id' => $sessionId,
+        ])->assertOk()->assertJsonPath('data.browser_session_active', true);
+
+        $this->authenticateForApi($context['user']);
+        $this->withCredentials()
+            ->withCookie(config('session.cookie'), $browserSessionId)
+            ->withHeader('Origin', 'https://localhost')
+            ->withHeader('Referer', 'https://localhost/');
+        $pulse = $this->postJson('https://localhost/api/v1/desktop/session-pulse', [])->assertOk();
+        $this->assertSame($issued->json('data.session_ref'), $pulse->json('data.session_ref'));
+
+        unset($this->defaultCookies[config('session.cookie')]);
+        unset($this->defaultHeaders['Origin'], $this->defaultHeaders['Referer']);
+        $this->withCredentials = false;
+        $this->testConnection->table('system_access_sessions')->where('id', $sessionId)->update([
+            'updated_at' => CarbonImmutable::now('UTC')->subMinutes(5)->format('Y-m-d H:i:s.u'),
+        ]);
+        Auth::forgetGuards();
+        $this->withToken($credential['access_token'])->postJson('https://localhost/api/v1/desktop/heartbeat', [
+            'activity_state' => 'system_active',
+            'client_time_utc' => CarbonImmutable::now('UTC')->format('Y-m-d\\TH:i:s.u\\Z'),
+            'system_access_session_id' => $sessionId,
+        ])->assertOk()->assertJsonPath('data.browser_session_active', true);
+
+        $this->testConnection->table('sessions')->where('id', $browserSessionId)->update([
+            'last_activity' => CarbonImmutable::now('UTC')->subMinutes((int) config('session.lifetime') + 1)->getTimestamp(),
+        ]);
+        $this->withToken($credential['access_token'])->postJson('https://localhost/api/v1/desktop/heartbeat', [
+            'activity_state' => 'system_active',
+            'client_time_utc' => CarbonImmutable::now('UTC')->format('Y-m-d\\TH:i:s.u\\Z'),
+            'system_access_session_id' => $sessionId,
+        ])->assertOk()->assertJsonPath('data.browser_session_active', false)
+            ->assertJsonPath('data.authorized_for_collection', false);
+    }
+
+    public function test_desktop_handoff_rejects_a_browser_session_with_pending_mfa(): void
+    {
+        $context = $this->createContext();
+        $context['user']->forceFill([
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC'),
+            'two_factor_secret' => 'desktop handoff MFA test secret',
+            'two_factor_confirmed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+
+        $request = $this->newBrowserSessionRequest();
+        $this->assertThrowsHttpStatus(
+            fn () => app(DesktopSessionHandoffService::class)->issue($context['user'], $request, 1),
+            401,
+        );
+    }
+
+    public function test_eligible_browser_login_issues_a_one_time_handoff_for_a_paired_desktop(): void
+    {
+        $context = $this->createContext();
+        $password = 'DesktopLoginPassword!123';
+        $context['user']->forceFill([
+            'password' => $password,
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+        $this->grantWorkspace($context['user'], ['desktop.devices.manage-own']);
+
+        $deviceUuid = (string) Str::uuid();
+        $devices = app(DesktopDeviceService::class);
+        $enrollment = $devices->createEnrollment($context['user'], [
+            'client_device_uuid' => $deviceUuid,
+            'device_name' => 'Browser login handoff integration test',
+            'platform' => 'windows',
+            'app_version' => 'test',
+        ]);
+        $credential = $devices->consumeEnrollment($enrollment['pairing_code'], $deviceUuid);
+        $tokenId = (int) explode('|', $credential['access_token'], 2)[0];
+
+        $login = $this->postJson('/login', [
+            'email' => $context['user']->email,
+            'password' => $password,
+            'location' => [
+                'latitude' => 12.9716,
+                'longitude' => 77.5946,
+                'accuracy_meters' => 10,
+                'captured_at' => CarbonImmutable::now('UTC')->toIso8601String(),
+            ],
+        ])->assertOk()->assertJsonPath('desktop_companion.status', 'launch_ready');
+
+        $launchUrl = (string) $login->json('desktop_companion.launch_url');
+        $this->assertMatchesRegularExpression('/\\Aeevworkforce:\/\/session\/start\\?handoff=[a-f0-9]{64}\\z/', $launchUrl);
+        $this->assertStringNotContainsString($credential['access_token'], $launchUrl);
+        parse_str((string) parse_url($launchUrl, PHP_URL_QUERY), $query);
+        $browserSessionId = request()->session()->getId();
+        $this->persistSessionRecordForTest((int) $context['user']->getKey(), $browserSessionId);
+        $accessSessionId = app(SystemAccessSessionService::class)
+            ->activeSessionIdForEmployee((int) $context['employee']->getKey(), request());
+        $this->assertNotNull($accessSessionId);
+
+        $device = DesktopDevice::query()->with('employee')->findOrFail($credential['device_id']);
+        $handoffs = app(DesktopSessionHandoffService::class);
+        $consumed = $handoffs->consume($context['user'], $device, [
+            'handoff_code' => (string) ($query['handoff'] ?? ''),
+        ], $tokenId);
+        $this->assertSame((int) $context['employee']->getKey(), $consumed['employee_id']);
+        $this->assertSame((int) $accessSessionId, $consumed['system_access_session_id']);
+        $this->assertArrayNotHasKey('access_token', $consumed);
+        $this->assertThrowsValidation(fn () => $handoffs->consume($context['user'], $device, [
+            'handoff_code' => (string) ($query['handoff'] ?? ''),
+        ], $tokenId));
+
+        $this->withCredentials()->withCookie(config('session.cookie'), $browserSessionId);
+        $logout = $this->postJson('/logout')->assertOk()
+            ->assertJsonPath('desktop_companion.status', 'shutdown_requested');
+        $this->assertSame('closed', $this->testConnection->table('system_access_sessions')
+            ->where('id', $accessSessionId)->value('status'));
+        $this->assertStringContainsString('eevworkforce://session/end?session_ref=', $logout->json('desktop_companion.shutdown_url'));
+    }
+
+    public function test_successful_mfa_completion_issues_a_desktop_handoff_after_session_rotation(): void
+    {
+        $context = $this->createContext();
+        $password = 'MfaDesktopPassword!123';
+        $secret = app(TwoFactorAuthenticationProvider::class)->generateSecretKey();
+        $context['user']->forceFill([
+            'password' => $password,
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC'),
+            'two_factor_secret' => Fortify::currentEncrypter()->encrypt($secret),
+            'two_factor_confirmed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+        $this->grantWorkspace($context['user'], ['desktop.devices.manage-own']);
+
+        $devices = app(DesktopDeviceService::class);
+        $deviceUuid = (string) Str::uuid();
+        $enrollment = $devices->createEnrollment($context['user'], [
+            'client_device_uuid' => $deviceUuid,
+            'device_name' => 'MFA session handoff integration test',
+            'platform' => 'windows',
+            'app_version' => 'test',
+        ]);
+        $credential = $devices->consumeEnrollment($enrollment['pairing_code'], $deviceUuid);
+        $oldSessionId = $this->app['session']->driver()->getId();
+
+        $challenge = $this->postJson('/login', [
+            'email' => $context['user']->email,
+            'password' => $password,
+            'location' => [
+                'latitude' => 12.9716,
+                'longitude' => 77.5946,
+                'accuracy_meters' => 10,
+                'captured_at' => CarbonImmutable::now('UTC')->toIso8601String(),
+            ],
+        ])->assertAccepted()->assertJsonPath('code', 'mfa_required');
+        $this->assertGuest('web');
+
+        $completion = $this->postJson('/two-factor-challenge', [
+            'challenge_id' => $challenge->json('challenge_id'),
+            'code' => app(Google2FA::class)->getCurrentOtp($secret),
+        ])->assertOk()->assertJsonPath('desktop_companion.status', 'launch_ready');
+        $this->assertAuthenticatedAs($context['user']->fresh(), 'web');
+        $this->assertNotSame($oldSessionId, $this->app['session']->driver()->getId());
+
+        $browserSessionId = $this->app['session']->driver()->getId();
+        $this->persistSessionRecordForTest((int) $context['user']->getKey(), $browserSessionId);
+        $launchUrl = (string) $completion->json('desktop_companion.launch_url');
+        parse_str((string) parse_url($launchUrl, PHP_URL_QUERY), $query);
+        $device = DesktopDevice::query()->with('employee')->findOrFail($credential['device_id']);
+        $consumed = app(DesktopSessionHandoffService::class)->consume(
+            $context['user']->fresh(),
+            $device,
+            ['handoff_code' => (string) ($query['handoff'] ?? '')],
+            (int) explode('|', $credential['access_token'], 2)[0],
+        );
+
+        $this->assertSame((int) $context['employee']->getKey(), $consumed['employee_id']);
+        $this->assertSame(
+            (int) $this->testConnection->table('system_access_sessions')
+                ->where('employee_id', $context['employee']->getKey())->value('id'),
+            $consumed['system_access_session_id'],
+        );
+        $this->assertArrayNotHasKey('access_token', $consumed);
+    }
+
+    public function test_desktop_binding_enforces_absolute_authentication_session_duration(): void
+    {
+        $start = CarbonImmutable::parse('2026-12-03 08:00:00', 'UTC');
+        CarbonImmutable::setTestNow($start);
+        try {
+            $context = $this->createContext();
+            $context['user']->forceFill([
+                'email_verified_at' => $start,
+                'password_changed_at' => $start,
+            ])->save();
+            $this->grantWorkspace($context['user'], ['desktop.devices.manage-own']);
+            $browserRequest = $this->newBrowserSessionRequest();
+            app(SystemAccessSessionService::class)->recordLogin($context['user'], $browserRequest, null);
+            $this->persistSessionRecordForTest((int) $context['user']->getKey(), $browserRequest->session()->getId());
+
+            $devices = app(DesktopDeviceService::class);
+            $deviceUuid = (string) Str::uuid();
+            $enrollment = $devices->createEnrollment($context['user'], [
+                'client_device_uuid' => $deviceUuid,
+                'device_name' => 'Absolute session duration integration test',
+                'platform' => 'windows',
+                'app_version' => 'test',
+            ]);
+            $credential = $devices->consumeEnrollment($enrollment['pairing_code'], $deviceUuid);
+            $deviceId = (int) $credential['device_id'];
+            $sessionId = app(SystemAccessSessionService::class)
+                ->activeSessionIdForEmployee((int) $context['employee']->getKey(), $browserRequest);
+            $this->assertNotNull($sessionId);
+            $eligibleUser = $context['user']->fresh();
+            $this->assertTrue($eligibleUser->canCompleteAuthentication());
+            $this->assertNull($eligibleUser->two_factor_confirmed_at);
+            $this->assertSame('active', $context['employee']->fresh()->status);
+            $enrolledDevice = DesktopDevice::query()->findOrFail($deviceId);
+            $this->assertSame('active', $enrolledDevice->status);
+            $this->assertGreaterThan(
+                $start,
+                CarbonImmutable::parse($enrolledDevice->credential_expires_at_utc, 'UTC'),
+            );
+            try {
+                app(DesktopSessionHandoffService::class)->issue($eligibleUser, $browserRequest, $deviceId);
+            } catch (HttpExceptionInterface $exception) {
+                $this->fail('Expected eligible session handoff issuance; received HTTP '.$exception->getStatusCode().'.');
+            }
+
+            CarbonImmutable::setTestNow($start->addHours(11));
+            $this->testConnection->table('sessions')->where('id', $browserRequest->session()->getId())->update([
+                'last_activity' => CarbonImmutable::now('UTC')->getTimestamp(),
+            ]);
+            $this->assertTrue(app(DesktopSessionHandoffService::class)->isBoundSessionActive(
+                $deviceId,
+                (int) $context['employee']->getKey(),
+                (int) $sessionId,
+                CarbonImmutable::now('UTC'),
+            ));
+
+            CarbonImmutable::setTestNow($start->addHours(13));
+            $this->testConnection->table('sessions')->where('id', $browserRequest->session()->getId())->update([
+                'last_activity' => CarbonImmutable::now('UTC')->getTimestamp(),
+            ]);
+            $this->assertFalse(app(DesktopSessionHandoffService::class)->isBoundSessionActive(
+                $deviceId,
+                (int) $context['employee']->getKey(),
+                (int) $sessionId,
+                CarbonImmutable::now('UTC'),
             ));
         } finally {
             CarbonImmutable::setTestNow();
@@ -2782,9 +3179,11 @@ class AttendanceFoundationTest extends TestCase
         $this->assertSame(2, count($tokenParts));
         $device = DesktopDevice::query()->findOrFail($credential['device_id']);
         $tokenId = (int) ($tokenParts[0] ?? 0);
+        $systemAccessSessionId = $this->bindDesktopSession($context['user'], (int) $credential['device_id'], $tokenId);
         $heartbeat = $devices->heartbeat($context['user'], $device, [
             'activity_state' => 'system_active',
             'client_time_utc' => $now->format('Y-m-d\\TH:i:s.u\\Z'),
+            'system_access_session_id' => $systemAccessSessionId,
         ], $tokenId);
         $lease = $heartbeat['offline_authorization'];
         $this->assertTrue($heartbeat['authorized_for_collection']);
@@ -2806,6 +3205,7 @@ class AttendanceFoundationTest extends TestCase
         $this->committedFixture = true;
         $this->committedContext = [
             'day_id' => $day->id,
+            'access_session_ids' => [$systemAccessSessionId],
             'device_id' => $context['device']->id,
             'desktop_device_ids' => [$device->id],
             'employees' => [$context['employee']->id, $context['otherEmployee']->id],
@@ -3034,6 +3434,45 @@ class AttendanceFoundationTest extends TestCase
         $role = $user->roles()->where('roles.guard_name', 'web')->firstOrFail();
         $this->selectWorkspaceForTest($user, (string) $role->name);
         Sanctum::actingAs($user, [], 'web');
+    }
+
+    private function bindDesktopSession(User $user, int $deviceId, int $accessTokenId): int
+    {
+        $accessSessions = app(SystemAccessSessionService::class);
+        $browserRequest = $this->newBrowserSessionRequest();
+        $accessSessions->recordLogin($user, $browserRequest, null);
+        $this->persistSessionRecordForTest((int) $user->getKey(), $browserRequest->session()->getId());
+        $handoffs = app(DesktopSessionHandoffService::class);
+        $issued = $handoffs->issue($user, $browserRequest, $deviceId);
+        $this->assertSame('launch_ready', $issued['status']);
+        parse_str((string) parse_url($issued['launch_url'], PHP_URL_QUERY), $query);
+        $device = DesktopDevice::query()->with('employee')->findOrFail($deviceId);
+        $consumed = $handoffs->consume($user, $device, ['handoff_code' => (string) ($query['handoff'] ?? '')], $accessTokenId);
+        $this->assertSame($deviceId, $consumed['device_id']);
+
+        return $consumed['system_access_session_id'];
+    }
+
+    private function persistSessionRecordForTest(int $userId, string $sessionId): void
+    {
+        $this->testConnection->table('sessions')->updateOrInsert(['id' => $sessionId], [
+            'user_id' => $userId,
+            'ip_address' => '127.0.0.1',
+            'user_agent' => 'isolated-test',
+            'payload' => '{}',
+            'last_activity' => CarbonImmutable::now('UTC')->getTimestamp(),
+        ]);
+    }
+
+    private function newBrowserSessionRequest(): Request
+    {
+        $session = $this->app['session']->driver();
+        $session->start();
+
+        $request = Request::create('https://localhost/api/v1/desktop/session-handoffs', 'POST');
+        $request->setLaravelSession($session);
+
+        return $request;
     }
 
     private function createContext(): array

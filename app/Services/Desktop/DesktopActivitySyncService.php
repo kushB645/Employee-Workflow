@@ -39,6 +39,7 @@ class DesktopActivitySyncService
         if (
             (int) ($lease['device_id'] ?? 0) !== (int) $device->getKey()
             || (int) ($lease['employee_id'] ?? 0) !== (int) $device->employee_id
+            || (int) ($lease['system_access_session_id'] ?? 0) < 1
             || (int) ($lease['attendance_session_id'] ?? 0) !== (int) $data['attendance_session_id']
             || $leaseExpiresAt->lessThanOrEqualTo($leaseIssuedAt)
             || ($leaseExpiresAt->getPreciseTimestamp(6) - $leaseIssuedAt->getPreciseTimestamp(6)) > $maximumLeaseSeconds * 1_000_000
@@ -66,6 +67,23 @@ class DesktopActivitySyncService
                     && (int) $lockedDevice->access_token_id === $accessTokenId,
                 401,
             );
+
+            $systemAccessSession = DB::table('system_access_sessions')
+                ->where('id', (int) $lease['system_access_session_id'])
+                ->where('employee_id', $employee->getKey())
+                ->first(['logged_in_at_utc', 'logged_out_at_utc']);
+            if ($systemAccessSession === null
+                || $leaseIssuedAt->lessThan(CarbonImmutable::parse($systemAccessSession->logged_in_at_utc)->utc())) {
+                throw ValidationException::withMessages(['offline_lease' => 'The offline authorization is not linked to this employee browser session.']);
+            }
+            if ($systemAccessSession->logged_out_at_utc !== null) {
+                $loggedOutAt = CarbonImmutable::parse($systemAccessSession->logged_out_at_utc)->utc();
+                foreach ($intervals as $interval) {
+                    if ($interval['ended_at_utc']->greaterThan($loggedOutAt)) {
+                        throw ValidationException::withMessages(['intervals' => 'Activity cannot be recorded after the linked browser session ended.']);
+                    }
+                }
+            }
 
             $day = AttendanceDay::query()->whereKey((int) $lease['attendance_day_id'])->lockForUpdate()->firstOrFail();
             $session = AttendanceSession::query()

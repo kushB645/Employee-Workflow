@@ -27,6 +27,7 @@ class SyncDesktopActivityRequest extends FormRequest
             'offline_lease.lease_id' => ['required', 'uuid'],
             'offline_lease.device_id' => ['required', 'integer', 'min:1'],
             'offline_lease.employee_id' => ['required', 'integer', 'min:1'],
+            'offline_lease.system_access_session_id' => ['required', 'integer', 'min:1'],
             'offline_lease.attendance_session_id' => ['required', 'integer', 'min:1'],
             'offline_lease.attendance_day_id' => ['required', 'integer', 'min:1'],
             'offline_lease.work_mode_interval_id' => ['required', 'integer', 'min:1'],

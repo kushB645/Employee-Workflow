@@ -8,12 +8,12 @@ function render(status) {
   currentStatus = status;
   document.querySelector('#status-heading').textContent = status.tracking
     ? (status.state === 'idle' ? 'Authorized: no recent input' : 'Authorized: recent input observed')
-    : status.paired ? 'Paired; collection paused' : 'Not paired';
+    : status.paired ? status.sessionBound ? 'Browser session linked; collection paused' : 'Paired; awaiting browser sign-in' : 'Not paired';
   document.querySelector('#status-detail').textContent = status.tracking
     ? `Connection ${status.networkState}; server authorization expires ${status.authorizedUntilUtc ?? 'soon'}.`
     : status.suspended ? 'System is suspended; activity is not classified.'
       : status.screenLocked ? 'Screen is locked; activity is not classified.'
-        : status.paired ? 'No active server-authorized System Work collection is running.'
+      : status.paired ? status.sessionBound ? 'No active server-authorized System Work collection is running.' : 'Sign in through the HRMS to link this desktop session.'
           : 'Pair this device with your existing HRMS account.';
   document.querySelector('#status-message').textContent = status.lastMessage ?? '';
   document.querySelector('#device-uuid').textContent = status.deviceUuid ?? 'Unavailable';

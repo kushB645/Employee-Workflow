@@ -150,6 +150,23 @@ test('SQLite restart recovery closes at the last sample and rejects duplicate op
   }
 });
 
+test('SQLite uses durable WAL commits and atomically closes each interval once', () => {
+  const { store, cleanup } = fixture();
+  try {
+    assert.equal(store.database.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+    assert.equal(store.database.prepare('PRAGMA synchronous').get().synchronous, 2);
+    const syncId = store.start({ sessionRef: 'atomic-close', state: 'active', startedAt: time(0).toISOString() });
+    store.touch('atomic-close', time(5).toISOString());
+    assert.equal(store.end('atomic-close', time(6).toISOString(), 'checkpoint'), 1);
+    assert.equal(store.end('atomic-close', time(7).toISOString(), 'duplicate_checkpoint'), 0);
+    const [row] = store.recent();
+    assert.equal(Number(store.database.prepare('SELECT id FROM activity_intervals WHERE sync_id = ?').get(row.sync_id).id), Number(syncId));
+    assert.equal(row.ended_at_utc, time(6).toISOString());
+    assert.equal(row.duration_seconds, 6);
+    assert.equal(row.end_reason, 'checkpoint');
+  } finally { cleanup(); }
+});
+
 test('switching authorized sessions ends the prior interval exactly once', () => {
   const { engine, store, cleanup, setNow } = fixture();
   try {

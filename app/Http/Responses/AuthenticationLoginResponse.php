@@ -3,6 +3,7 @@
 namespace App\Http\Responses;
 
 use App\Models\User;
+use App\Services\Desktop\DesktopSessionHandoffService;
 use App\Services\Employees\AuthenticationSecurityAudit;
 use App\Services\Employees\OfficialDutyEligibilityResolver;
 use App\Services\Employees\SystemAccessSessionService;
@@ -18,6 +19,7 @@ class AuthenticationLoginResponse implements LoginResponse
     {
         $user = $request->user('web');
 
+        $desktopCompanion = null;
         if ($user instanceof User) {
             if ($user->two_factor_confirmed_at !== null) {
                 Auth::guard('web')->logout();
@@ -80,8 +82,19 @@ class AuthenticationLoginResponse implements LoginResponse
                 ->whereKey($user->getKey())
                 ->where('account_status', 'active')
                 ->update(['last_login_at' => CarbonImmutable::now('UTC')]);
+
+            try {
+                $desktopCompanion = app(DesktopSessionHandoffService::class)->issueForAuthenticatedSession($user, $request);
+            } catch (\Throwable) {
+                // Desktop discovery is optional and must never change a successful login response.
+            }
         }
 
-        return response()->json(['message' => 'Authenticated.']);
+        $response = ['message' => 'Authenticated.'];
+        if ($desktopCompanion !== null) {
+            $response['desktop_companion'] = $desktopCompanion;
+        }
+
+        return response()->json($response)->header('Cache-Control', 'no-store, private');
     }
 }
