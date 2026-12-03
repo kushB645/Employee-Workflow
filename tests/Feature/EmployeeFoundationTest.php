@@ -33,6 +33,8 @@ use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Laravel\Sanctum\Sanctum;
 use Laravel\Sanctum\TransientToken;
@@ -289,6 +291,7 @@ class EmployeeFoundationTest extends TestCase
         $this->getJson('/api/v1/onboarding')->assertOk()->assertJsonPath('data.stage', 'profile_pending');
         $this->postJson('/api/v1/attendance/work-sessions', [])->assertForbidden()->assertJsonPath('code', 'onboarding_required');
         $this->getJson('/api/v1/employees/'.$manager->id.'/profile')->assertForbidden();
+        $this->patchJson('/api/v1/onboarding/employment-classification', ['employment_category' => 'fresher'])->assertOk();
         $this->postJson('/api/v1/onboarding/submit')->assertUnprocessable();
         $this->postJson('/api/v1/onboarding/profile-submit')->assertOk()->assertJsonPath('data.stage', 'policies_pending');
         $this->postJson('/api/v1/onboarding/submit')->assertUnprocessable();
@@ -302,11 +305,24 @@ class EmployeeFoundationTest extends TestCase
                 'employee_id' => $employee->id, 'policy_document_id' => $policyId,
                 'scrolled_to_end_at_utc' => now('UTC'), 'accepted_at_utc' => now('UTC'),
             ]);
-            config(['onboarding.orientation_version' => 'test-v1', 'onboarding.orientation_duration_seconds' => 60]);
+            $videoBytes = pack('N', 24).'ftypmp42synthetic-video';
+            Storage::fake('private');
+            Storage::disk('private')->put('orientation/test-v1.mp4', $videoBytes);
+            config([
+                'onboarding.orientation_version' => 'test-v1',
+                'onboarding.orientation_duration_seconds' => 60,
+                'onboarding.orientation_storage_disk' => 'private',
+                'onboarding.orientation_storage_key' => 'orientation/test-v1.mp4',
+                'onboarding.orientation_sha256' => hash('sha256', $videoBytes),
+            ]);
             $this->getJson('/api/v1/onboarding')->assertOk()->assertJsonPath('data.stage', 'orientation_pending');
             DB::table('employee_orientation_video_progress')->insert([
                 'employee_id' => $employee->id, 'content_version' => 'test-v1', 'duration_seconds' => 60,
-                'last_position_seconds' => 60, 'watched_seconds' => 60, 'completed_at_utc' => now('UTC'),
+                'last_position_seconds' => 60, 'watched_seconds' => 60,
+                'playback_session_id' => (string) Str::uuid(),
+                'last_event_id' => (string) Str::uuid(),
+                'last_event_sequence' => 1, 'tracking_state' => 'server_tracked',
+                'last_watched_at_utc' => now('UTC'), 'completed_at_utc' => now('UTC'),
             ]);
             $this->postJson('/api/v1/onboarding/submit')->assertOk()->assertJsonPath('data.stage', 'hr_review');
             $this->postJson('/api/v1/employees/'.$employee->id.'/onboarding/review', ['decision' => 'approved'])->assertForbidden();
@@ -902,7 +918,7 @@ class EmployeeFoundationTest extends TestCase
         $tableCount = $this->testConnection->selectOne(
             "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
         );
-        $this->assertSame(128, (int) $tableCount->table_count);
+        $this->assertSame(130, (int) $tableCount->table_count);
         $organization = $this->createOrganization();
         $manager = $this->createEmployee($organization['designation'], $organization['office']);
         $directReport = $this->createEmployee($organization['designation'], $organization['office']);

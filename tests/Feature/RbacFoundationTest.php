@@ -121,6 +121,13 @@ class RbacFoundationTest extends TestCase
             'desktop.presence.view.department',
             'desktop.presence.view.team',
             'employees.chart.view',
+            'employees.documents.download-own',
+            'employees.documents.download.all',
+            'employees.documents.requirements.manage',
+            'employees.documents.review.all',
+            'employees.documents.salary.manage',
+            'employees.documents.upload-own',
+            'employees.documents.upload.all',
             'employees.invite',
             'employees.profile.manage-own',
             'employees.profile.view-own',
@@ -158,7 +165,7 @@ class RbacFoundationTest extends TestCase
             'wfh.requests.manage-own',
         ], $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(147, DB::table('role_has_permissions')->count());
+        $this->assertSame(167, DB::table('role_has_permissions')->count());
         $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('organization.employee-offices.manage'));
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('organization.employee-offices.manage'));
         $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('organization.offices.geofence.manage'));
@@ -168,6 +175,13 @@ class RbacFoundationTest extends TestCase
         $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('organization.employee-offices.manage'));
         foreach (['Employee', 'Team Leader', 'Manager', 'HR', 'Admin'] as $roleName) {
             $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('attendance.work-summary.submit-own'));
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('employees.documents.upload-own'));
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('employees.documents.download-own'));
+            $this->assertSame(in_array($roleName, ['HR', 'Admin'], true), Role::findByName($roleName, 'web')->hasPermissionTo('employees.documents.upload.all'));
+            $this->assertSame(in_array($roleName, ['HR', 'Admin'], true), Role::findByName($roleName, 'web')->hasPermissionTo('employees.documents.download.all'));
+            $this->assertSame(in_array($roleName, ['HR', 'Admin'], true), Role::findByName($roleName, 'web')->hasPermissionTo('employees.documents.salary.manage'));
+            $this->assertSame(in_array($roleName, ['HR', 'Admin'], true), Role::findByName($roleName, 'web')->hasPermissionTo('employees.documents.requirements.manage'));
+            $this->assertSame(in_array($roleName, ['HR', 'Admin'], true), Role::findByName($roleName, 'web')->hasPermissionTo('employees.documents.review.all'));
             $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('employees.profile.view-own'));
             $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('employees.profile.manage-own'));
         }

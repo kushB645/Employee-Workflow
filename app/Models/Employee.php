@@ -30,6 +30,9 @@ class Employee extends Model
             'pre_onboarding_date' => 'immutable_date',
             'employment_ended_at' => 'immutable_date',
             'archived_at' => 'immutable_datetime',
+            'declared_experience_years' => 'integer',
+            'declared_experience_months' => 'integer',
+            'previous_employer_count' => 'integer',
         ];
     }
 
@@ -56,6 +59,16 @@ class Employee extends Model
     public function office(): BelongsTo
     {
         return $this->belongsTo(Office::class);
+    }
+
+    public function documents(): HasMany
+    {
+        return $this->hasMany(EmployeeDocument::class);
+    }
+
+    public function payrollBankDetail(): HasOne
+    {
+        return $this->hasOne(EmployeePayrollBankDetail::class);
     }
 
     public function personalDetails(): HasOne

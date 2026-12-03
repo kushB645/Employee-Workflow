@@ -120,7 +120,8 @@ class EmployeePolicy
     ): bool {
         return $this->canManageEducationRecord($actor, $employee, $record)
             && $record->verification_status === 'pending'
-            && $record->certificate_document_id === null;
+            && $record->certificate_document_id === null
+            && $record->getAttribute('marksheet_document_id') === null;
     }
 
     public function viewEmploymentHistory(?User $actor, Employee $employee): bool
@@ -130,7 +131,8 @@ class EmployeePolicy
 
     public function createEmploymentHistory(?User $actor, Employee $employee): bool
     {
-        return $this->isActiveOwner($actor, $employee, true);
+        return $employee->employment_category !== 'fresher'
+            && $this->isActiveOwner($actor, $employee, true);
     }
 
     public function updateEmploymentHistory(
@@ -138,7 +140,8 @@ class EmployeePolicy
         Employee $employee,
         EmployeeEmploymentHistory $record,
     ): bool {
-        return $this->isActiveOwner($actor, $employee, true)
+        return $employee->employment_category !== 'fresher'
+            && $this->isActiveOwner($actor, $employee, true)
             && (string) $record->employee_id === (string) $employee->getKey();
     }
 
