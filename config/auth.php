@@ -129,6 +129,6 @@ return [
 
     'password_timeout' => env('AUTH_PASSWORD_TIMEOUT', 10800),
 
-    'employee_invitation_expire_minutes' => (int) env('EMPLOYEE_INVITATION_EXPIRE_MINUTES', 10080),
+    'employee_invitation_expire_minutes' => min(1440, max(1, (int) env('EMPLOYEE_INVITATION_EXPIRE_MINUTES', 1440))),
 
 ];

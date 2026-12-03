@@ -18,7 +18,11 @@ class EmployeeInvitationPolicy
     public function issue(User $issuer, Employee $employee): bool
     {
         if (! $this->scope->hasPermission($issuer, 'employees.invite')
-            || $employee->status !== 'active'
+            && ! $this->scope->hasPermission($issuer, 'employees.provision')) {
+            return false;
+        }
+
+        if ($employee->status !== 'active'
             || $employee->archived_at !== null
             || $employee->employment_ended_at !== null
             || (int) $employee->user_id === (int) $issuer->getKey()) {
@@ -26,7 +30,9 @@ class EmployeeInvitationPolicy
         }
 
         return match ($this->workspace->activeRoleName($issuer)) {
-            'Admin' => $this->scope->containsEmployee($issuer, 'employees.invite', (int) $employee->getKey(), ['organization']),
+            'Admin' => $this->scope->containsEmployee($issuer, 'employees.invite', (int) $employee->getKey(), ['organization'])
+                || $this->scope->containsEmployee($issuer, 'employees.provision', (int) $employee->getKey(), ['organization']),
+            'HR' => $this->scope->containsEmployee($issuer, 'employees.provision', (int) $employee->getKey(), ['organization']),
             'Manager' => $this->scope->containsEmployee($issuer, 'employees.invite', (int) $employee->getKey(), ['direct_reports']),
             default => false,
         };

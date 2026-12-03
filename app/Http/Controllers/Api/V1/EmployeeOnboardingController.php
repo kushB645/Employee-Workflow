@@ -1,0 +1,47 @@
+<?php
+
+namespace App\Http\Controllers\Api\V1;
+
+use App\Http\Controllers\Controller;
+use App\Services\Employees\EmployeeOnboardingService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+
+class EmployeeOnboardingController extends Controller
+{
+    public function show(Request $request, EmployeeOnboardingService $onboarding): JsonResponse
+    {
+        $record = $onboarding->record($request->user());
+
+        return response()->json(['data' => [
+            'stage' => $onboarding->stage($request->user()),
+            'review_notes' => $record?->review_notes,
+        ]])->header('Cache-Control', 'no-store');
+    }
+
+    public function profile(Request $request, EmployeeOnboardingService $onboarding): JsonResponse
+    {
+        $onboarding->profileSubmitted($request->user());
+
+        return $this->show($request, $onboarding);
+    }
+
+    public function submit(Request $request, EmployeeOnboardingService $onboarding): JsonResponse
+    {
+        $onboarding->submit($request->user());
+
+        return $this->show($request, $onboarding);
+    }
+
+    public function review(Request $request, int $employee, EmployeeOnboardingService $onboarding): JsonResponse
+    {
+        $data = $request->validate([
+            'decision' => ['required', Rule::in(['approved', 'correction_required', 'rejected'])],
+            'notes' => ['nullable', 'string', 'max:2000', 'required_unless:decision,approved'],
+        ]);
+        $onboarding->review($request->user(), $employee, $data['decision'], $data['notes'] ?? null);
+
+        return response()->json(['message' => 'Onboarding reviewed.']);
+    }
+}

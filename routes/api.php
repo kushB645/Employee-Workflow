@@ -14,6 +14,8 @@ use App\Http\Controllers\Api\V1\DesktopPresenceController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationActivationController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationController;
 use App\Http\Controllers\Api\V1\EmployeeOfficeAssignmentController;
+use App\Http\Controllers\Api\V1\EmployeeOnboardingController;
+use App\Http\Controllers\Api\V1\EmployeeProvisioningController;
 use App\Http\Controllers\Api\V1\EmployeeWfhRequestController;
 use App\Http\Controllers\Api\V1\MeController;
 use App\Http\Controllers\Api\V1\MfaController;
@@ -54,6 +56,13 @@ Route::prefix('v1')
     ->middleware(['auth:sanctum', 'account.eligible', 'workspace.context'])
     ->group(function (): void {
         Route::get('/me', MeController::class)->name('api.v1.me');
+        Route::get('/onboarding', [EmployeeOnboardingController::class, 'show'])->name('api.v1.onboarding.show');
+        Route::post('/onboarding/profile-submit', [EmployeeOnboardingController::class, 'profile'])->middleware('throttle:10,1')->name('api.v1.onboarding.profile');
+        Route::post('/onboarding/submit', [EmployeeOnboardingController::class, 'submit'])->middleware('throttle:10,1')->name('api.v1.onboarding.submit');
+        Route::post('/employees/{employee}/onboarding/review', [EmployeeOnboardingController::class, 'review'])->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.onboarding.review');
+
+        Route::post('/employees', [EmployeeProvisioningController::class, 'store'])
+            ->middleware('throttle:10,1')->name('api.v1.employees.store');
 
         Route::get('/notifications', [NotificationController::class, 'index'])->name('api.v1.notifications.index');
         Route::get('/notifications/counts', [NotificationController::class, 'counts'])->name('api.v1.notifications.counts');
