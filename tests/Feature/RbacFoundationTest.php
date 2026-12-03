@@ -158,6 +158,20 @@ class RbacFoundationTest extends TestCase
             'overtime.requests.manage-own',
             'overtime.requests.review.direct',
             'overtime.requests.review.team',
+            'projects.archive.all',
+            'projects.create',
+            'projects.dashboard.team',
+            'projects.manage.all',
+            'projects.manage.assigned',
+            'projects.manage.team',
+            'projects.members.allocate',
+            'projects.tasks.manage',
+            'projects.tasks.progress.own',
+            'projects.tasks.review',
+            'projects.view.all',
+            'projects.view.assigned',
+            'projects.view.own',
+            'projects.view.team',
             'schedules.manage.all',
             'schedules.manage.department',
             'schedules.manage.team',
@@ -165,7 +179,9 @@ class RbacFoundationTest extends TestCase
             'wfh.requests.manage-own',
         ], $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(167, DB::table('role_has_permissions')->count());
+        $this->assertSame(202, DB::table('role_has_permissions')->count());
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('projects.archive.all'));
+        $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('projects.archive.all'));
         $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('organization.employee-offices.manage'));
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('organization.employee-offices.manage'));
         $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('organization.offices.geofence.manage'));

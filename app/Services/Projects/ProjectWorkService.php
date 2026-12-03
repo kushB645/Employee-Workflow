@@ -1,0 +1,365 @@
+<?php
+
+namespace App\Services\Projects;
+
+use App\Models\Project;
+use App\Models\ProjectTask;
+use App\Models\User;
+use App\Services\Employees\NotificationPublisher;
+use App\Services\Employees\OrganizationAudit;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
+
+class ProjectWorkService
+{
+    public function __construct(
+        private readonly ProjectAccess $access,
+        private readonly OrganizationAudit $audit,
+        private readonly NotificationPublisher $notifications,
+    ) {}
+
+    /** @param array<string, mixed> $data
+     * @return array<string, mixed>
+     */
+    public function addMilestone(User $actor, int $projectId, array $data): array
+    {
+        return DB::transaction(function () use ($actor, $projectId, $data): array {
+            $project = Project::query()->whereKey($projectId)->lockForUpdate()->firstOrFail();
+            Gate::forUser($actor)->authorize('update', $project);
+            $this->writable($project);
+            $this->validProjectDate($project, $data['due_on'] ?? null, 'due_on');
+            if (DB::table('project_milestones')->where('project_id', $projectId)
+                ->where('sequence_number', $data['sequence_number'])->exists()) {
+                throw ValidationException::withMessages(['sequence_number' => 'Milestone sequence is already used.']);
+            }
+            $now = CarbonImmutable::now('UTC');
+            $id = DB::table('project_milestones')->insertGetId([
+                'project_id' => $projectId, 'sequence_number' => $data['sequence_number'],
+                'title' => $data['title'], 'description' => $data['description'] ?? null,
+                'due_on' => $data['due_on'] ?? null, 'status' => 'planned',
+                'created_at' => $now, 'updated_at' => $now,
+            ]);
+            $this->audit->record($actor, 'projects.milestone.created', 'project_milestone', $id, null,
+                ['project_id' => $projectId, 'sequence_number' => $data['sequence_number']]);
+
+            return (array) DB::table('project_milestones')->where('id', $id)->first();
+        }, 3);
+    }
+
+    /** @return array<string, mixed> */
+    public function changeMilestoneStatus(User $actor, int $projectId, int $milestoneId, string $status): array
+    {
+        $allowed = ['planned' => ['in_progress', 'on_hold', 'cancelled'],
+            'in_progress' => ['completed', 'on_hold'], 'on_hold' => ['in_progress', 'cancelled']];
+
+        return DB::transaction(function () use ($actor, $projectId, $milestoneId, $status, $allowed): array {
+            $project = Project::query()->whereKey($projectId)->lockForUpdate()->firstOrFail();
+            Gate::forUser($actor)->authorize('update', $project);
+            $this->writable($project);
+            $milestone = DB::table('project_milestones')->where('project_id', $projectId)
+                ->where('id', $milestoneId)->lockForUpdate()->first();
+            abort_if($milestone === null, 404);
+            if (! in_array($status, $allowed[$milestone->status] ?? [], true)) {
+                throw new ConflictHttpException('This milestone transition is not allowed.');
+            }
+            if ($status === 'completed' && DB::table('project_tasks')->where('milestone_id', $milestoneId)
+                ->where('project_id', $projectId)->where('status', '!=', 'completed')->exists()) {
+                throw new ConflictHttpException('Complete linked tasks before this milestone.');
+            }
+            $now = CarbonImmutable::now('UTC');
+            DB::table('project_milestones')->where('id', $milestoneId)->update([
+                'status' => $status, 'completed_at_utc' => $status === 'completed' ? $now : null,
+                'updated_at' => $now,
+            ]);
+            $this->audit->record($actor, 'projects.milestone.status.changed', 'project_milestone', $milestoneId,
+                ['status' => $milestone->status], ['status' => $status]);
+
+            return (array) DB::table('project_milestones')->where('id', $milestoneId)->first();
+        }, 3);
+    }
+
+    /** @param array<string, mixed> $data
+     * @return array<string, mixed>
+     */
+    public function createTask(User $actor, int $projectId, array $data): array
+    {
+        return DB::transaction(function () use ($actor, $projectId, $data): array {
+            $project = Project::query()->whereKey($projectId)->lockForUpdate()->firstOrFail();
+            $this->writable($project);
+            abort_unless($this->access->allowed($actor, 'projects.tasks.manage'), 403);
+            $teamId = isset($data['assigned_team_id']) ? (int) $data['assigned_team_id'] : null;
+            abort_unless($this->access->canManage($actor, $project)
+                || ($teamId !== null && $this->access->canManageTeam($actor, $project, $teamId)), 403);
+            $this->validProjectDate($project, $data['starts_on'] ?? null, 'starts_on');
+            $this->validProjectDate($project, $data['due_on'] ?? null, 'due_on');
+            if (isset($data['starts_on'], $data['due_on']) && $data['due_on'] < $data['starts_on']) {
+                throw ValidationException::withMessages(['due_on' => 'Deadline must follow start date.']);
+            }
+            if (isset($data['milestone_id']) && ! DB::table('project_milestones')
+                ->where('id', $data['milestone_id'])->where('project_id', $projectId)->exists()) {
+                throw ValidationException::withMessages(['milestone_id' => 'Choose a milestone in this project.']);
+            }
+            if (isset($data['parent_task_id']) && ! DB::table('project_tasks')
+                ->where('id', $data['parent_task_id'])->where('project_id', $projectId)->exists()) {
+                throw ValidationException::withMessages(['parent_task_id' => 'Choose a parent task in this project.']);
+            }
+            $employeeId = isset($data['assigned_employee_id']) ? (int) $data['assigned_employee_id'] : null;
+            if ($employeeId !== null) {
+                $this->requireCurrentMember($projectId, $employeeId, $teamId);
+            } elseif ($teamId !== null && ! DB::table('project_members')->where('project_id', $projectId)
+                ->where('team_id', $teamId)->whereIn('status', ['active', 'scheduled'])
+                ->where('effective_from_utc', '<=', CarbonImmutable::now('UTC'))
+                ->where(fn ($q) => $q->whereNull('effective_to_utc')
+                    ->orWhere('effective_to_utc', '>', CarbonImmutable::now('UTC')))->exists()) {
+                throw ValidationException::withMessages(['assigned_team_id' => 'Choose an active team on this project.']);
+            }
+            if (isset($data['task_code']) && DB::table('project_tasks')->where('project_id', $projectId)
+                ->where('task_code', $data['task_code'])->exists()) {
+                throw ValidationException::withMessages(['task_code' => 'Task ID is already used in this project.']);
+            }
+            $now = CarbonImmutable::now('UTC');
+            $id = DB::table('project_tasks')->insertGetId([
+                'project_id' => $projectId, 'milestone_id' => $data['milestone_id'] ?? null,
+                'parent_task_id' => $data['parent_task_id'] ?? null,
+                'assigned_employee_id' => $employeeId, 'assigned_team_id' => $teamId,
+                'assigned_by_user_id' => $actor->getKey(), 'task_code' => $data['task_code'] ?? null,
+                'title' => $data['title'], 'description' => $data['description'] ?? null,
+                'priority' => $data['priority'] ?? 'normal', 'status' => 'not_started',
+                'starts_on' => $data['starts_on'] ?? null, 'due_on' => $data['due_on'] ?? null,
+                'completion_percent' => 0, 'created_at' => $now, 'updated_at' => $now,
+            ]);
+            $this->statusHistory($id, $actor, null, 'not_started', null);
+            if ($employeeId !== null || $teamId !== null) {
+                // The existing assignment table permits exactly one target per row.
+                $this->newAssignment($id, $actor, $employeeId, $employeeId === null ? $teamId : null, $now);
+            }
+            $this->audit->record($actor, 'projects.task.created', 'project_task', $id, null,
+                ['project_id' => $projectId, 'assigned_employee_id' => $employeeId]);
+            $this->notifyAssignee($id, $employeeId, $now);
+
+            return (array) DB::table('project_tasks')->where('id', $id)->first();
+        }, 3);
+    }
+
+    /** @param array<string, mixed> $data
+     * @return array<string, mixed>
+     */
+    public function updateTask(User $actor, int $projectId, int $taskId, array $data): array
+    {
+        return DB::transaction(function () use ($actor, $projectId, $taskId, $data): array {
+            $project = Project::query()->whereKey($projectId)->lockForUpdate()->firstOrFail();
+            $this->writable($project);
+            $task = ProjectTask::query()->where('project_id', $projectId)->whereKey($taskId)
+                ->with('project')->lockForUpdate()->firstOrFail();
+            Gate::forUser($actor)->authorize('manage', $task);
+            if ($task->status === 'completed' || $task->status === 'cancelled') {
+                throw new ConflictHttpException('This task is closed.');
+            }
+            $allowed = ['title', 'description', 'priority', 'starts_on', 'due_on', 'milestone_id'];
+            $changes = array_intersect_key($data, array_flip($allowed));
+            $starts = array_key_exists('starts_on', $changes) ? $changes['starts_on'] : $task->starts_on;
+            $ends = array_key_exists('due_on', $changes) ? $changes['due_on'] : $task->due_on;
+            $this->validProjectDate($project, $starts, 'starts_on');
+            $this->validProjectDate($project, $ends, 'due_on');
+            if ($starts !== null && $ends !== null && $ends < $starts) {
+                throw ValidationException::withMessages(['due_on' => 'Deadline must follow start date.']);
+            }
+            if (isset($changes['milestone_id']) && ! DB::table('project_milestones')
+                ->where('id', $changes['milestone_id'])->where('project_id', $projectId)->exists()) {
+                throw ValidationException::withMessages(['milestone_id' => 'Choose a milestone in this project.']);
+            }
+            if ($changes !== []) {
+                DB::table('project_tasks')->where('id', $taskId)->update([
+                    ...$changes, 'updated_at' => CarbonImmutable::now('UTC'),
+                ]);
+                $this->audit->record($actor, 'projects.task.updated', 'project_task', $taskId,
+                    null, ['fields' => array_keys($changes)]);
+            }
+
+            return (array) DB::table('project_tasks')->where('id', $taskId)->first();
+        }, 3);
+    }
+
+    /** @return array<string, mixed> */
+    public function changeStatus(User $actor, int $projectId, int $taskId, string $status, ?string $reason = null): array
+    {
+        $transitions = [
+            'not_started' => ['in_progress', 'on_hold'],
+            'in_progress' => ['pending_review', 'on_hold'],
+            'pending_review' => ['completed', 'in_progress'],
+            'on_hold' => ['in_progress'],
+        ];
+
+        return DB::transaction(function () use ($actor, $projectId, $taskId, $status, $reason, $transitions): array {
+            $project = Project::query()->whereKey($projectId)->lockForUpdate()->firstOrFail();
+            $this->writable($project);
+            $task = ProjectTask::query()->where('project_id', $projectId)->whereKey($taskId)
+                ->with('project')->lockForUpdate()->firstOrFail();
+            if ($status === 'completed' || $task->status === 'pending_review') {
+                Gate::forUser($actor)->authorize('review', $task);
+            } elseif (! Gate::forUser($actor)->allows('manage', $task)) {
+                Gate::forUser($actor)->authorize('progress', $task);
+            }
+            if (! in_array($status, $transitions[$task->status] ?? [], true)) {
+                throw new ConflictHttpException('This task status transition is not allowed.');
+            }
+            $now = CarbonImmutable::now('UTC');
+            DB::table('project_tasks')->where('id', $taskId)->update([
+                'status' => $status, 'completion_percent' => $status === 'completed' ? 100 : min(99, (int) $task->completion_percent),
+                'updated_at' => $now,
+            ]);
+            $this->statusHistory($taskId, $actor, $task->status, $status, $reason);
+            $this->audit->record($actor, 'projects.task.status.changed', 'project_task', $taskId,
+                ['status' => $task->status], ['status' => $status]);
+            if ($status === 'pending_review' && $project->project_manager_employee_id !== null) {
+                $reviewerUserId = DB::table('employees')->where('id', $project->project_manager_employee_id)->value('user_id');
+                if ($reviewerUserId !== null && (int) $reviewerUserId !== (int) $actor->getKey()) {
+                    $this->notifications->publish((int) $reviewerUserId, 'project.task.review', 'project_task',
+                        'project_task', $taskId, 'Task needs review', 'A project task is ready for review.',
+                        'project-task-review:'.$taskId.':'.$now->format('U.u'), 'projects.tasks.review');
+                }
+            }
+
+            return (array) DB::table('project_tasks')->where('id', $taskId)->first();
+        }, 3);
+    }
+
+    /** @return array<string, mixed> */
+    public function progress(User $actor, int $projectId, int $taskId, int $percent): array
+    {
+        return DB::transaction(function () use ($actor, $projectId, $taskId, $percent): array {
+            $project = Project::query()->whereKey($projectId)->lockForUpdate()->firstOrFail();
+            $this->writable($project);
+            $task = ProjectTask::query()->where('project_id', $projectId)->whereKey($taskId)
+                ->with('project')->lockForUpdate()->firstOrFail();
+            if (! Gate::forUser($actor)->allows('manage', $task)) {
+                Gate::forUser($actor)->authorize('progress', $task);
+            }
+            if (! in_array($task->status, ['not_started', 'in_progress', 'pending_review'], true)) {
+                throw new ConflictHttpException('Progress cannot be changed in this status.');
+            }
+            DB::table('project_tasks')->where('id', $taskId)->update([
+                'completion_percent' => $percent, 'updated_at' => CarbonImmutable::now('UTC'),
+            ]);
+            $this->audit->record($actor, 'projects.task.progress.changed', 'project_task', $taskId,
+                ['completion_percent' => $task->completion_percent], ['completion_percent' => $percent]);
+
+            return (array) DB::table('project_tasks')->where('id', $taskId)->first();
+        }, 3);
+    }
+
+    /** @return array<string, mixed> */
+    public function reassign(User $actor, int $projectId, int $taskId, int $employeeId, int $teamId): array
+    {
+        return DB::transaction(function () use ($actor, $projectId, $taskId, $employeeId, $teamId): array {
+            $project = Project::query()->whereKey($projectId)->lockForUpdate()->firstOrFail();
+            $this->writable($project);
+            $task = ProjectTask::query()->where('project_id', $projectId)->whereKey($taskId)
+                ->with('project')->lockForUpdate()->firstOrFail();
+            Gate::forUser($actor)->authorize('manage', $task);
+            abort_unless($this->access->canManageTeam($actor, $project, $teamId), 403);
+            if ($task->status === 'completed' || $task->status === 'cancelled') {
+                throw new ConflictHttpException('Completed work cannot be reassigned.');
+            }
+            $this->requireCurrentMember($projectId, $employeeId, $teamId);
+            if ((int) $task->assigned_employee_id === $employeeId && (int) $task->assigned_team_id === $teamId) {
+                throw new ConflictHttpException('Task already has this assignment.');
+            }
+            $now = CarbonImmutable::now('UTC');
+            if (DB::table('project_task_assignments')->where('project_task_id', $taskId)
+                ->where('status', 'active')->where('effective_from_utc', '>=', $now->startOfSecond())
+                ->lockForUpdate()->exists()) {
+                throw new ConflictHttpException('Assignment changed this second. Retry shortly.');
+            }
+            DB::table('project_task_assignments')->where('project_task_id', $taskId)->where('status', 'active')
+                ->update(['status' => 'ended', 'effective_to_utc' => $now, 'updated_at' => $now]);
+            $this->newAssignment($taskId, $actor, $employeeId, null, $now);
+            DB::table('project_tasks')->where('id', $taskId)->update([
+                'assigned_employee_id' => $employeeId, 'assigned_team_id' => $teamId,
+                'assigned_by_user_id' => $actor->getKey(), 'updated_at' => $now,
+            ]);
+            $this->audit->record($actor, 'projects.task.reassigned', 'project_task', $taskId,
+                ['employee_id' => $task->assigned_employee_id, 'team_id' => $task->assigned_team_id],
+                ['employee_id' => $employeeId, 'team_id' => $teamId]);
+            $this->notifyAssignee($taskId, $employeeId, $now);
+
+            return (array) DB::table('project_tasks')->where('id', $taskId)->first();
+        }, 3);
+    }
+
+    public function comment(User $actor, int $projectId, int $taskId, string $body): int
+    {
+        abort_unless($this->access->visible($actor)->where('projects.id', $projectId)->exists(), 404);
+        $task = ProjectTask::query()->where('project_id', $projectId)->whereKey($taskId)->firstOrFail();
+        Gate::forUser($actor)->authorize('view', $task);
+        $now = CarbonImmutable::now('UTC');
+
+        return DB::table('project_task_comments')->insertGetId([
+            'project_task_id' => $taskId, 'author_user_id' => $actor->getKey(),
+            'body' => $body, 'created_at' => $now, 'updated_at' => $now,
+        ]);
+    }
+
+    private function writable(Project $project): void
+    {
+        if (! in_array($project->status, ['planning', 'active'], true)) {
+            throw new ConflictHttpException('Project is not open for task changes.');
+        }
+    }
+
+    private function validProjectDate(Project $project, ?string $date, string $field): void
+    {
+        if ($date !== null && ($project->starts_on !== null && $date < $project->starts_on
+            || $project->ends_on !== null && $date > $project->ends_on)) {
+            throw ValidationException::withMessages([$field => 'Date must be inside the project period.']);
+        }
+    }
+
+    private function requireCurrentMember(int $projectId, int $employeeId, ?int $teamId): void
+    {
+        $member = DB::table('project_members')->where('project_id', $projectId)->where('employee_id', $employeeId)
+            ->whereIn('status', ['active', 'scheduled'])->where('effective_from_utc', '<=', CarbonImmutable::now('UTC'))
+            ->where(fn ($q) => $q->whereNull('effective_to_utc')->orWhere('effective_to_utc', '>', CarbonImmutable::now('UTC')));
+        if ($teamId !== null) {
+            $member->where('team_id', $teamId);
+        }
+        if (! $member->exists()) {
+            throw ValidationException::withMessages(['assigned_employee_id' => 'Choose an active member of this project and team.']);
+        }
+    }
+
+    private function newAssignment(int $taskId, User $actor, ?int $employeeId, ?int $teamId, CarbonImmutable $now): void
+    {
+        DB::table('project_task_assignments')->insert([
+            'project_task_id' => $taskId, 'employee_id' => $employeeId, 'team_id' => $teamId,
+            'assigned_by_user_id' => $actor->getKey(), 'effective_from_utc' => $now,
+            'status' => 'active', 'created_at' => $now, 'updated_at' => $now,
+        ]);
+    }
+
+    private function statusHistory(int $taskId, User $actor, ?string $from, string $to, ?string $reason): void
+    {
+        $now = CarbonImmutable::now('UTC');
+        DB::table('project_task_status_history')->insert([
+            'project_task_id' => $taskId, 'changed_by_user_id' => $actor->getKey(),
+            'from_status' => $from, 'to_status' => $to, 'reason' => $reason,
+            'changed_at_utc' => $now, 'created_at' => $now,
+        ]);
+    }
+
+    private function notifyAssignee(int $taskId, ?int $employeeId, CarbonImmutable $now): void
+    {
+        if ($employeeId === null) {
+            return;
+        }
+        $userId = DB::table('employees')->where('id', $employeeId)->value('user_id');
+        if ($userId !== null) {
+            $this->notifications->publish((int) $userId, 'project.task.assigned', 'project_task',
+                'project_task', $taskId, 'Task assigned', 'A project task has been assigned to you.',
+                'project-task:'.$taskId.':'.$now->format('U.u'));
+        }
+    }
+}
