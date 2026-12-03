@@ -100,7 +100,14 @@ class AuthenticationServiceProvider extends ServiceProvider
         Fortify::authenticateUsing(function (Request $request): ?User {
             $user = User::query()
                 ->with('employee')
-                ->where(Fortify::username(), $request->input(Fortify::username()))
+                ->where(function ($query) use ($request): void {
+                    $identity = trim((string) $request->input(Fortify::username()));
+                    if (str_contains($identity, '@')) {
+                        $query->where('email', mb_strtolower($identity));
+                    } else {
+                        $query->whereHas('employee', fn ($employee) => $employee->where('employee_number', $identity));
+                    }
+                })
                 ->first();
 
             if ($user === null || ! Hash::check((string) $request->input('password'), $user->getAuthPassword())) {

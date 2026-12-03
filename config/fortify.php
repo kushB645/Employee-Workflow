@@ -11,7 +11,7 @@ return [
     'views' => false,
     'prefix' => '',
     'domain' => null,
-    'lowercase_usernames' => true,
+    'lowercase_usernames' => false,
     'limiters' => [
         'login' => 'login',
         'two-factor' => 'two-factor',

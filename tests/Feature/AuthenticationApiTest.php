@@ -40,6 +40,18 @@ use Tests\TestCase;
 
 class AuthenticationApiTest extends TestCase
 {
+    public function test_employee_id_login_reuses_the_existing_session_flow(): void
+    {
+        [$user, $password] = $this->createActiveEmployee();
+        $this->postJson('/login', [
+            'email' => $user->employee->employee_number, 'password' => $password,
+            'location' => ['latitude' => 19.076, 'longitude' => 72.8777, 'accuracy_meters' => 20, 'captured_at' => now('UTC')->toIso8601String()],
+        ])->assertOk();
+        $this->assertAuthenticatedAs($user, 'web');
+        $this->postJson('/logout')->assertOk();
+        $this->postJson('/login', ['email' => 'UNKNOWN-ID', 'password' => $password])->assertUnprocessable();
+    }
+
     private int $employeeSequence = 0;
 
     /** @var list<string> */
@@ -1422,6 +1434,12 @@ class AuthenticationApiTest extends TestCase
             $table->softDeletes();
         });
 
+        Schema::create('employee_onboarding_records', function (Blueprint $table): void {
+            $table->id();
+            $table->unsignedBigInteger('employee_id');
+            $table->unsignedInteger('submission_version')->default(1);
+            $table->string('status')->default('draft');
+        });
         Schema::create('employees', function (Blueprint $table): void {
             $table->id();
             $table->foreignId('user_id')->unique()->constrained()->restrictOnDelete();

@@ -14,6 +14,13 @@ class EmployeePolicy
 {
     public function __construct(private readonly EmployeeScopedAuthorization $scope) {}
 
+    public function provision(User $actor): bool
+    {
+        return $actor->account_status === 'active'
+            && ! $actor->trashed()
+            && $this->scope->hasPermission($actor, 'employees.provision');
+    }
+
     /**
      * Callers provide the existing operation permission and expressly allowed scopes.
      * This generic operation adds no implicit role-based bypass.

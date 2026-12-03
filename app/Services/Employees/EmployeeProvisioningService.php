@@ -1,0 +1,285 @@
+<?php
+
+namespace App\Services\Employees;
+
+use App\Events\EmployeeInvitationIssued;
+use App\Models\Department;
+use App\Models\Designation;
+use App\Models\Employee;
+use App\Models\EmployeeInvitation;
+use App\Models\Office;
+use App\Models\Team;
+use App\Models\User;
+use Carbon\CarbonImmutable;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
+use Spatie\Permission\Models\Role as PermissionRole;
+
+class EmployeeProvisioningService
+{
+    public function __construct(
+        private readonly EmployeeStructureLock $structureLock,
+        private readonly TeamMembershipService $teamMemberships,
+        private readonly ReportingRelationshipService $reportingRelationships,
+        private readonly OrganizationAudit $audit,
+        private readonly MfaSessionVerifier $mfaSessionVerifier,
+        private readonly EmployeeInvitationService $invitations,
+        private readonly EmployeeInvitationDelivery $invitationDelivery,
+    ) {}
+
+    /**
+     * @param  array{
+     *     full_name: string,
+     *     official_email: string,
+     *     mobile_number: string,
+     *     department_id: int,
+     *     designation_id: int,
+     *     office_id: int|null,
+     *     reporting_manager_employee_id: int,
+     *     team_id?: int|null,
+     *     joining_date: string,
+     *     pre_onboarding_date: string,
+     *     employment_type: string
+     * }  $data
+     * @return array{employee: Employee, user: User, invitation: EmployeeInvitation}
+     */
+    public function provision(User $actor, array $data): array
+    {
+        $data = $this->validateProvisioningInput($data);
+        $this->invitationDelivery->assertAvailable();
+
+        try {
+            return $this->structureLock->run(function () use ($actor, $data): array {
+                $provisioner = User::query()->whereKey($actor->getKey())->lockForUpdate()->firstOrFail();
+                $this->authorizeProvisioner($provisioner);
+                $this->assertReferencesAreCurrent($data);
+
+                $email = mb_strtolower(trim($data['official_email']));
+                if (User::withTrashed()->where('email', $email)->exists()) {
+                    throw ValidationException::withMessages(['official_email' => 'This official email is already assigned.']);
+                }
+
+                $employeeRole = PermissionRole::query()
+                    ->where('name', 'Employee')
+                    ->where('guard_name', 'web')
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($employeeRole === null) {
+                    throw new \LogicException('The default Employee role must be seeded before provisioning.');
+                }
+
+                $user = User::query()->create([
+                    'name' => $data['full_name'],
+                    'email' => $email,
+                    'password' => bin2hex(random_bytes(32)),
+                ]);
+                $user->forceFill([
+                    'account_status' => 'pending',
+                    'email_verified_at' => null,
+                    'must_change_password' => true,
+                    'temporary_password_expires_at' => null,
+                ])->save();
+                $user->assignRole($employeeRole);
+
+                $employee = $user->employee()->create([
+                    'designation_id' => (int) $data['designation_id'],
+                    'office_id' => $data['office_id'] === null ? null : (int) $data['office_id'],
+                    'employee_number' => $this->newEmployeeNumber(),
+                    'employment_started_at' => $data['joining_date'],
+                    'pre_onboarding_date' => $data['pre_onboarding_date'],
+                    'employment_type' => $data['employment_type'],
+                ]);
+
+                $employee->personalDetails()->create([
+                    'mobile_number' => $data['mobile_number'],
+                ]);
+
+                $effectiveFrom = CarbonImmutable::createFromFormat('!Y-m-d', $data['joining_date'], 'UTC');
+                $managerId = (int) $data['reporting_manager_employee_id'];
+
+                $this->reportingRelationships->assign(
+                    (int) $employee->getKey(),
+                    $managerId,
+                    'primary',
+                    $effectiveFrom,
+                    actor: $provisioner,
+                );
+
+                $teamId = isset($data['team_id']) && $data['team_id'] !== null ? (int) $data['team_id'] : null;
+                if ($teamId !== null) {
+                    $this->teamMemberships->assign(
+                        (int) $employee->getKey(),
+                        $teamId,
+                        'primary',
+                        $effectiveFrom,
+                        actor: $provisioner,
+                    );
+                }
+
+                $this->audit->record(
+                    $provisioner,
+                    'employee.provisioned',
+                    'employee',
+                    (int) $employee->getKey(),
+                    after: [
+                        'user_id' => (int) $user->getKey(),
+                        'employee_number' => $employee->employee_number,
+                        'department_id' => (int) $data['department_id'],
+                        'designation_id' => (int) $employee->designation_id,
+                        'office_id' => $employee->office_id === null ? null : (int) $employee->office_id,
+                        'reporting_manager_employee_id' => $managerId,
+                        'team_id' => $teamId,
+                        'role' => 'Employee',
+                        'account_status' => 'pending',
+                    ],
+                );
+
+                $expiry = CarbonImmutable::now('UTC')->addMinutes(
+                    max(1, (int) config('auth.employee_invitation_expire_minutes', 1440)),
+                );
+                $issued = $this->invitations->issue($provisioner, (int) $employee->getKey(), $expiry);
+                DB::table('employee_onboarding_records')->insert([
+                    'employee_id' => $employee->getKey(),
+                    'employee_invitation_id' => $issued['invitation']->getKey(),
+                    'created_by_user_id' => $provisioner->getKey(),
+                    'submission_version' => 1,
+                    'status' => 'draft',
+                    'created_at' => now('UTC'),
+                    'updated_at' => now('UTC'),
+                ]);
+                Event::dispatch(new EmployeeInvitationIssued($issued['invitation'], $issued['token']));
+
+                return [
+                    'employee' => $employee->fresh(),
+                    'user' => $user->fresh(),
+                    'invitation' => $issued['invitation']->fresh(),
+                ];
+            });
+        } catch (QueryException $exception) {
+            $isDuplicateEmail = (int) ($exception->errorInfo[1] ?? 0) === 1062
+                && str_contains($exception->getMessage(), 'users_email_unique');
+
+            if ($isDuplicateEmail) {
+                throw ValidationException::withMessages(['official_email' => 'This official email is already assigned.']);
+            }
+
+            throw $exception;
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     */
+    private function assertReferencesAreCurrent(array $data): void
+    {
+        $department = Department::query()
+            ->whereKey((int) $data['department_id'])
+            ->where('status', 'active')
+            ->lockForUpdate()
+            ->first();
+        $designation = Designation::query()
+            ->whereKey((int) $data['designation_id'])
+            ->where('status', 'active')
+            ->lockForUpdate()
+            ->first();
+
+        if ($department === null || $designation === null || (int) $designation->department_id !== (int) $department->getKey()) {
+            throw ValidationException::withMessages(['designation_id' => 'Choose an active designation in the selected department.']);
+        }
+
+        if ($data['office_id'] !== null) {
+            $office = Office::query()
+                ->whereKey((int) $data['office_id'])
+                ->where('status', 'active')
+                ->lockForUpdate()
+                ->first();
+
+            if ($office === null) {
+                throw ValidationException::withMessages(['office_id' => 'Choose an active office.']);
+            }
+        }
+
+        $manager = Employee::query()
+            ->whereKey((int) $data['reporting_manager_employee_id'])
+            ->where('status', 'active')
+            ->whereNull('archived_at')
+            ->whereNull('employment_ended_at')
+            ->lockForUpdate()
+            ->first();
+
+        if ($manager === null || $manager->user()->where('account_status', 'active')->first() === null) {
+            throw ValidationException::withMessages(['reporting_manager_employee_id' => 'Choose an active reporting manager.']);
+        }
+
+        if (! isset($data['team_id']) || $data['team_id'] === null) {
+            return;
+        }
+
+        $team = Team::query()
+            ->whereKey((int) $data['team_id'])
+            ->where('status', 'active')
+            ->lockForUpdate()
+            ->first();
+
+        if ($team === null || (int) $team->department_id !== (int) $department->getKey()) {
+            throw ValidationException::withMessages(['team_id' => 'Choose an active team in the selected department.']);
+        }
+
+        if ($team->office_id !== null && (int) $team->office_id !== (int) ($data['office_id'] ?? 0)) {
+            throw ValidationException::withMessages(['office_id' => 'The selected office must match the team location.']);
+        }
+    }
+
+    private function authorizeProvisioner(User $actor): void
+    {
+        if (! $actor->canAuthenticate() && ! $this->mfaSessionVerifier->currentSessionMatches($actor)) {
+            throw new AuthorizationException('The account is not eligible to provision employees.');
+        }
+
+        Gate::forUser($actor)->authorize('provision', Employee::class);
+    }
+
+    private function newEmployeeNumber(): string
+    {
+        return 'EEV-'.strtoupper(bin2hex(random_bytes(12)));
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
+     */
+    private function validateProvisioningInput(array $data): array
+    {
+        $rules = [
+            'full_name' => ['required', 'string', 'max:255'],
+            'official_email' => ['required', 'string', 'email:rfc', 'max:254'],
+            'mobile_number' => ['required', 'string', 'max:32', 'regex:/^\+?[0-9][0-9 ()\-.]{6,30}$/'],
+            'department_id' => ['required', 'integer', 'min:1'],
+            'designation_id' => ['required', 'integer', 'min:1'],
+            'office_id' => ['required', 'nullable', 'integer', 'min:1'],
+            'reporting_manager_employee_id' => ['required', 'integer', 'min:1'],
+            'team_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
+            'joining_date' => ['required', 'date_format:Y-m-d'],
+            'pre_onboarding_date' => ['required', 'date_format:Y-m-d', 'before_or_equal:joining_date'],
+            'employment_type' => ['required', 'string', 'max:32', 'regex:/^[A-Za-z][A-Za-z0-9 _-]{0,31}$/'],
+        ];
+        $unexpectedFields = array_diff(array_keys($data), array_keys($rules));
+
+        if ($unexpectedFields !== []) {
+            $errors = [];
+            foreach ($unexpectedFields as $field) {
+                $errors[$field] = 'This field is not allowed.';
+            }
+
+            throw ValidationException::withMessages($errors);
+        }
+
+        return Validator::make($data, $rules)->validate();
+    }
+}

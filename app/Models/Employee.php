@@ -12,13 +12,22 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\HasOneThrough;
 
-#[Fillable(['user_id', 'designation_id', 'office_id', 'employee_number', 'employment_started_at'])]
+#[Fillable([
+    'user_id',
+    'designation_id',
+    'office_id',
+    'employee_number',
+    'employment_started_at',
+    'pre_onboarding_date',
+    'employment_type',
+])]
 class Employee extends Model
 {
     protected function casts(): array
     {
         return [
             'employment_started_at' => 'immutable_date',
+            'pre_onboarding_date' => 'immutable_date',
             'employment_ended_at' => 'immutable_date',
             'archived_at' => 'immutable_datetime',
         ];

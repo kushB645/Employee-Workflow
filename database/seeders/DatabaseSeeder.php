@@ -87,6 +87,7 @@ class DatabaseSeeder extends Seeder
                 'desktop.presence.view.department',
             ],
             'HR' => [
+                'employees.provision',
                 'wfh.requests.manage-own',
                 'employees.reporting.view',
                 'schedules.manage.all',
@@ -128,6 +129,7 @@ class DatabaseSeeder extends Seeder
             ],
             'Admin' => [
                 'employees.invite',
+                'employees.provision',
                 'wfh.requests.manage-own',
                 'employees.reporting.view',
                 'schedules.manage.all',
