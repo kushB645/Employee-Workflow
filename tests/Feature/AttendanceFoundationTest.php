@@ -616,9 +616,9 @@ class AttendanceFoundationTest extends TestCase
             ->where('table_schema', $settings['database'])
             ->where('table_type', 'BASE TABLE')
             ->count();
-        $this->assertSame(131, $tableCount);
+        $this->assertSame(132, $tableCount);
         $migrationCount = $this->testConnection->table('migrations')->count();
-        $this->assertSame(56, $migrationCount);
+        $this->assertSame(58, $migrationCount);
 
         $grants = $this->testConnection->select('SHOW GRANTS');
         $grantText = implode("\n", array_map(static fn (object $grant): string => (string) array_values((array) $grant)[0], $grants));
@@ -1697,6 +1697,84 @@ class AttendanceFoundationTest extends TestCase
         }
     }
 
+    public function test_session_summaries_preserve_drafts_and_separate_multiple_sessions(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.history.view-own', 'attendance.work-summary.submit-own']);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-12-02',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $first = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id, 'employee_id' => $context['employee']->id,
+            'session_number' => 1, 'check_in_at_utc' => '2026-12-02 09:00:00',
+            'check_in_source' => 'manual_entry', 'work_mode' => 'office', 'office_id' => $context['office']->id,
+        ]);
+        $summaries = app(AttendanceWorkSummaryService::class);
+        $draft = [
+            'version' => 0, 'completed_work' => 'Prepared a draft update.',
+            'pending_work' => 'Finish review.', 'regular_minutes' => 0, 'after_hours_minutes' => 0,
+        ];
+        $this->assertSame(1, $summaries->saveOwnSession($context['user'], $first->id, $draft, false)['version']);
+        $this->assertSame('Finish review.', $summaries->ownSession($context['user'], $first->id)['pending_work']);
+        $this->assertSame(1, $summaries->saveOwnSession($context['user'], $first->id, $draft, false)['version']);
+        $this->assertThrowsValidation(fn () => $summaries->saveOwnSession($context['user'], $first->id,
+            array_replace($draft, ['version' => 1, 'regular_minutes' => 1441]), false));
+        $this->assertThrowsConflict(fn () => $summaries->saveOwnSession($context['user'], $first->id,
+            array_replace($draft, ['completed_work' => 'Conflicting stale draft.']), false));
+        $this->assertThrowsConflict(fn () => $summaries->saveOwnSession($context['user'], $first->id,
+            array_replace($draft, ['version' => 1]), true));
+
+        $first->check_out_at_utc = '2026-12-02 10:00:00';
+        $first->check_out_source = 'manual_entry';
+        $first->save();
+        $submitted = $summaries->saveOwnSession($context['user'], $first->id,
+            array_replace($draft, ['version' => 1, 'regular_minutes' => 30]), true);
+        $this->assertSame('submitted', $submitted['status']);
+        $this->assertSame(3600, $submitted['recorded_activity']['net_recorded_seconds']);
+        $this->assertSame(0, $submitted['offline_seconds']);
+        $this->assertSame(2, $summaries->saveOwnSession($context['user'], $first->id,
+            array_replace($draft, ['version' => 1, 'regular_minutes' => 30]), true)['version']);
+        $this->assertThrowsConflict(fn () => $summaries->saveOwnSession($context['user'], $first->id,
+            array_replace($draft, ['version' => 2]), true));
+
+        $second = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id, 'employee_id' => $context['employee']->id,
+            'session_number' => 2, 'check_in_at_utc' => '2026-12-02 11:00:00',
+            'check_in_source' => 'manual_entry', 'check_out_at_utc' => '2026-12-02 12:00:00',
+            'check_out_source' => 'manual_entry', 'work_mode' => 'office', 'office_id' => $context['office']->id,
+        ]);
+        $this->assertSame('not_started', $summaries->ownSession($context['user'], $second->id)['status']);
+        $this->assertQueryFails(fn () => $this->testConnection->table('attendance_session_work_summaries')->insert([
+            'attendance_session_id' => $first->id, 'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id, 'status' => 'submitted', 'version' => 1,
+            'completed_work' => 'Duplicate session report.', 'regular_minutes' => 30, 'after_hours_minutes' => 0,
+            'submitted_by_user_id' => $context['user']->id, 'submitted_at_utc' => now('UTC'),
+            'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]));
+        $this->assertQueryFails(fn () => $this->testConnection->table('attendance_session_work_summaries')->insert([
+            'attendance_session_id' => $second->id, 'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id, 'status' => 'submitted', 'version' => 1,
+            'submitted_by_user_id' => $context['user']->id, 'submitted_at_utc' => now('UTC'),
+            'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]));
+        $this->assertSame('draft', $summaries->saveOwnSession($context['user'], $second->id,
+            array_replace($draft, ['completed_work' => 'Prepared the second session draft.']), false)['status']);
+        $this->assertSame(2, $this->testConnection->table('attendance_session_work_summaries')->where('attendance_day_id', $day->id)->count());
+        $this->assertNull($summaries->ownSession($context['user'], $first->id)['recorded_activity']['approved_overtime_seconds']);
+        $context['user']->forceFill(['email_verified_at' => now('UTC')])->save();
+        $context['otherUser']->forceFill(['email_verified_at' => now('UTC')])->save();
+        $this->authenticateForApi($context['user']);
+        $url = 'https://localhost/api/v1/attendance/me/work-sessions/'.$first->id.'/work-summary';
+        $this->getJson($url)->assertOk()->assertJsonPath('data.status', 'submitted');
+        $this->postJson('https://localhost/logout')->assertOk();
+        $this->grantWorkspace($context['otherUser'], ['attendance.history.view-own']);
+        $this->authenticateForApi($context['otherUser']);
+        $this->getJson($url)->assertNotFound();
+    }
+
     public function test_activity_report_is_bounded_and_employee_scoped(): void
     {
         $context = $this->createContext();
@@ -2603,6 +2681,7 @@ class AttendanceFoundationTest extends TestCase
                 $intervals[] = [
                     'client_event_uuid' => $eventId,
                     'activity_state' => $index % 2 === 0 ? 'system_active' : 'system_idle',
+                    'connection_state' => $index === 1 ? 'offline' : 'connected',
                     'started_at_utc' => $start->format('Y-m-d\\TH:i:s.u\\Z'),
                     'ended_at_utc' => $start->addSeconds(5)->format('Y-m-d\\TH:i:s.u\\Z'),
                 ];
@@ -2633,16 +2712,53 @@ class AttendanceFoundationTest extends TestCase
             $this->assertSame($expectedEventIds, $firstSync->json('data.accepted_event_uuids'));
             $this->assertSame([], $firstSync->json('data.duplicate_event_uuids'));
             $this->assertSame(50, $this->testConnection->table('desktop_activity_intervals')->where('desktop_device_id', $deviceId)->count());
+            $this->assertSame(1, $this->testConnection->table('desktop_activity_intervals')
+                ->where('desktop_device_id', $deviceId)->where('connectivity_state', 'offline')->count());
 
             $retry = $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/activity-batches', $batch)->assertOk();
             $this->assertSame([], $retry->json('data.accepted_event_uuids'));
             $this->assertSame($expectedEventIds, $retry->json('data.duplicate_event_uuids'));
+
+            $legacyEvent = $intervals[0];
+            $legacyCanonical = [
+                'lease_id' => (string) $lease['lease_id'],
+                'attendance_session_id' => (int) $lease['attendance_session_id'],
+                'client_event_uuid' => $legacyEvent['client_event_uuid'],
+                'activity_state' => $legacyEvent['activity_state'],
+                'started_at_utc' => CarbonImmutable::parse($legacyEvent['started_at_utc'])->utc()->format('Y-m-d H:i:s.u'),
+                'ended_at_utc' => CarbonImmutable::parse($legacyEvent['ended_at_utc'])->utc()->format('Y-m-d H:i:s.u'),
+            ];
+            $this->testConnection->table('desktop_activity_intervals')->where('client_event_uuid', $legacyEvent['client_event_uuid'])
+                ->update(['payload_hash' => hash('sha256', json_encode($legacyCanonical, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES))]);
+            $legacyRetry = $legacyEvent;
+            unset($legacyRetry['connection_state']);
+            $legacyReplay = app(DesktopActivitySyncService::class)->sync(
+                $context['user'],
+                DesktopDevice::query()->findOrFail($deviceId),
+                [
+                    'attendance_session_id' => (int) $session->id,
+                    'offline_lease' => $lease,
+                    'intervals' => [$legacyRetry],
+                ],
+                (int) ($tokenParts[0] ?? 0),
+            );
+            $this->assertSame([$legacyEvent['client_event_uuid']], $legacyReplay['duplicate_event_uuids']);
 
             $tamperedReplay = $batch;
             $tamperedReplay['intervals'][0]['activity_state'] = $tamperedReplay['intervals'][0]['activity_state'] === 'system_active'
                 ? 'system_idle'
                 : 'system_active';
             $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/activity-batches', $tamperedReplay)->assertStatus(409);
+            $tamperedConnectivity = $batch;
+            $tamperedConnectivity['intervals'][0]['connection_state'] = $tamperedConnectivity['intervals'][0]['connection_state'] === 'offline'
+                ? 'connected'
+                : 'offline';
+            $this->assertThrowsConflict(fn () => app(DesktopActivitySyncService::class)->sync(
+                $context['user'],
+                DesktopDevice::query()->findOrFail($deviceId),
+                $tamperedConnectivity,
+                (int) ($tokenParts[0] ?? 0),
+            ));
 
             $foreignSessionBatch = $batch;
             $foreignSessionBatch['attendance_session_id'] = $session->id + 100000;

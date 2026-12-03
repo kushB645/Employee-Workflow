@@ -29,7 +29,7 @@ class WorkModeSummaryCalculator
                 if ($end <= $start) {
                     throw new InvalidArgumentException('An activity interval has invalid boundaries.');
                 }
-                $ranges[] = [$start, $end, $stateKey === null ? null : (string) $row[$stateKey]];
+                $ranges[] = [$start, $end, $stateKey === null ? null : (string) ($row[$stateKey] ?? 'unknown')];
             }
 
             return $ranges;
@@ -39,9 +39,10 @@ class WorkModeSummaryCalculator
         $rest = $convert($breaks);
         $workModes = $convert($modes, 'mode');
         $computer = $convert($activity, 'activity_state');
+        $connectivity = $convert($activity, 'connection_state');
         $schedule = $scheduleStartUtc === null ? [] : $convert([['started_at_utc' => $scheduleStartUtc, 'ended_at_utc' => $scheduleEndUtc]]);
         $boundaries = [];
-        foreach ([$work, $rest, $workModes, $computer, $schedule] as $ranges) {
+        foreach ([$work, $rest, $workModes, $computer, $connectivity, $schedule] as $ranges) {
             foreach ($ranges as [$start, $end]) {
                 $boundaries[$start] = true;
                 $boundaries[$end] = true;
@@ -69,7 +70,7 @@ class WorkModeSummaryCalculator
             return array_keys($found);
         };
 
-        $gross = $net = $breakSeconds = $system = $nonSystem = $active = $idle = $regular = 0;
+        $gross = $net = $breakSeconds = $system = $nonSystem = $active = $idle = $offline = $regular = 0;
         for ($index = 1; $index < count($points); $index++) {
             $start = (int) $points[$index - 1];
             $end = (int) $points[$index];
@@ -92,11 +93,16 @@ class WorkModeSummaryCalculator
                 $nonSystem += $duration;
             } elseif ($mode === ['SYSTEM_WORK']) {
                 $system += $duration;
-                $telemetry = $states($computer, $start, $end);
-                if ($telemetry === ['system_active']) {
-                    $active += $duration;
-                } elseif ($telemetry === ['system_idle']) {
-                    $idle += $duration;
+                $connection = $states($connectivity, $start, $end);
+                if ($connection === ['offline']) {
+                    $offline += $duration;
+                } elseif ($connection === ['connected']) {
+                    $telemetry = $states($computer, $start, $end);
+                    if ($telemetry === ['system_active']) {
+                        $active += $duration;
+                    } elseif ($telemetry === ['system_idle']) {
+                        $idle += $duration;
+                    }
                 }
             }
         }
@@ -110,8 +116,9 @@ class WorkModeSummaryCalculator
             'system_work_seconds' => $seconds($system),
             'system_active_seconds' => $seconds($active),
             'system_idle_seconds' => $seconds($idle),
+            'offline_seconds' => $seconds($offline),
             'declared_non_system_seconds' => $seconds($nonSystem),
-            'unknown_or_unverified_seconds' => $seconds($net - $nonSystem - $active - $idle),
+            'unknown_or_unverified_seconds' => $seconds($net - $nonSystem - $active - $idle - $offline),
             'regular_work_seconds' => $schedule === [] ? null : $seconds($regular),
             'recorded_outside_schedule_seconds' => $schedule === [] ? null : $seconds($net - $regular),
             'approved_overtime_seconds' => $approvedOvertimeMinutes * 60,

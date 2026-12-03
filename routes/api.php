@@ -184,6 +184,12 @@ Route::prefix('v1')
             ->whereNumber('employee')->middleware('throttle:5,1')->name('api.v1.attendance.employees.activity-export');
         Route::get('/attendance/me/days/{date}/work-summary', [AttendanceWorkSummaryController::class, 'own'])
             ->name('api.v1.attendance.me.work-summary');
+        Route::get('/attendance/me/work-sessions/{session}/work-summary', [AttendanceWorkSummaryController::class, 'ownSession'])
+            ->whereNumber('session')->name('api.v1.attendance.me.session-work-summary');
+        Route::put('/attendance/me/work-sessions/{session}/work-summary', [AttendanceWorkSummaryController::class, 'saveSession'])
+            ->whereNumber('session')->middleware('throttle:20,1')->name('api.v1.attendance.me.session-work-summary.save');
+        Route::post('/attendance/me/work-sessions/{session}/work-summary/submit', [AttendanceWorkSummaryController::class, 'submitSession'])
+            ->whereNumber('session')->middleware('throttle:10,1')->name('api.v1.attendance.me.session-work-summary.submit');
         Route::post('/attendance/me/days/{date}/work-summary', [AttendanceWorkSummaryController::class, 'submit'])
             ->middleware('throttle:10,1')->name('api.v1.attendance.me.work-summary.submit');
         Route::get('/attendance/employees/{employee}/days/{date}/work-summary', [AttendanceWorkSummaryController::class, 'employee'])

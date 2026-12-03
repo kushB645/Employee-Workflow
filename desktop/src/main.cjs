@@ -402,6 +402,7 @@ async function flushPending({ maxBatches = MAX_BATCHES_PER_SYNC, timeoutMs = 150
         intervals: rows.map((row) => ({
           client_event_uuid: row.sync_id,
           activity_state: row.state === 'idle' ? 'system_idle' : 'system_active',
+          connection_state: row.connectivity_state,
           started_at_utc: utcMicros(row.started_at_utc),
           ended_at_utc: utcMicros(row.ended_at_utc),
         })),
@@ -621,7 +622,10 @@ if (protocolRegistration.primary) {
       if (Number.isInteger(settings.idleThresholdSeconds) && settings.idleThresholdSeconds >= 60 && settings.idleThresholdSeconds <= 7200) idleThresholdSeconds = settings.idleThresholdSeconds;
       if (Number.isInteger(settings.sampleIntervalSeconds) && settings.sampleIntervalSeconds >= 2 && settings.sampleIntervalSeconds <= 60) sampleIntervalSeconds = settings.sampleIntervalSeconds;
     } catch {}
-    engine = new ActivityEngine({ store });
+    engine = new ActivityEngine({
+      store,
+      connectivityState: () => networkState === 'online' ? 'connected' : networkState,
+    });
     credentials = credentialStore.load();
     try { if (credentials?.accessToken) api(); } catch { lastMessage = 'Configure the trusted HRMS HTTPS origin before connecting.'; }
     sessionLifecycle = new DesktopSessionLifecycle({

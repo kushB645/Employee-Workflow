@@ -54,6 +54,11 @@ class AttendanceDay extends Model
         return $this->hasMany(AttendanceSession::class);
     }
 
+    public function sessionWorkSummaries(): HasMany
+    {
+        return $this->hasMany(AttendanceSessionWorkSummary::class);
+    }
+
     public function breakSessions(): HasMany
     {
         return $this->hasMany(AttendanceBreakSession::class);

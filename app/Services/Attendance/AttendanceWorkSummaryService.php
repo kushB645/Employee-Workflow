@@ -5,6 +5,8 @@ namespace App\Services\Attendance;
 use App\Models\AttendanceBreakSession;
 use App\Models\AttendanceDay;
 use App\Models\AttendanceSession;
+use App\Models\AttendanceWorkModeInterval;
+use App\Models\DesktopActivityInterval;
 use App\Models\Employee;
 use App\Models\User;
 use App\Services\Employees\EmployeeScopedAuthorization;
@@ -168,6 +170,194 @@ class AttendanceWorkSummaryService
         }, 3);
     }
 
+    /** @return array<string, mixed> */
+    public function ownSession(User $actor, int $sessionId): array
+    {
+        $employee = $this->attendance->ownEmployee($actor, 'attendance.history.view-own');
+        $session = AttendanceSession::query()->whereKey($sessionId)
+            ->where('employee_id', $employee->getKey())->with('attendanceDay')->firstOrFail();
+
+        return $this->sessionPayload($session);
+    }
+
+    /** @param array<string, mixed> $data
+     * @return array<string, mixed>
+     */
+    public function saveOwnSession(User $actor, int $sessionId, array $data, bool $submit): array
+    {
+        abort_unless($this->authorization->hasPermission($actor, 'attendance.work-summary.submit-own'), 403);
+
+        return DB::transaction(function () use ($actor, $sessionId, $data, $submit): array {
+            $employee = Employee::query()->where('user_id', $actor->getKey())->where('status', 'active')
+                ->whereNull('archived_at')->whereNull('employment_ended_at')->lockForUpdate()->firstOrFail();
+            $identity = AttendanceSession::query()->whereKey($sessionId)
+                ->where('employee_id', $employee->getKey())->firstOrFail();
+            $day = AttendanceDay::query()->whereKey($identity->attendance_day_id)->lockForUpdate()->firstOrFail();
+            $session = AttendanceSession::query()->whereKey($sessionId)->where('employee_id', $employee->getKey())
+                ->lockForUpdate()->firstOrFail();
+            if ($day->status === 'void' || $session->status !== 'active' || $session->check_in_at_utc === null) {
+                throw new ConflictHttpException('This work session cannot receive a summary.');
+            }
+            if ($submit && $session->check_out_at_utc === null) {
+                throw new ConflictHttpException('End the work session before submitting its summary.');
+            }
+
+            $summary = DB::table('attendance_session_work_summaries')
+                ->where('attendance_session_id', $sessionId)->lockForUpdate()->first();
+            $version = (int) ($data['version'] ?? 0);
+            $fields = [];
+            foreach (['completed_work', 'pending_work', 'progress_outcome', 'challenges', 'remarks'] as $field) {
+                $fields[$field] = $this->text($data[$field] ?? null);
+            }
+            $fields['regular_minutes'] = (int) ($data['regular_minutes'] ?? 0);
+            $fields['after_hours_minutes'] = (int) ($data['after_hours_minutes'] ?? 0);
+            foreach ($fields as $field => $value) {
+                $limit = $field === 'remarks' ? 1000 : 2000;
+                if (is_string($value) && mb_strlen($value) > $limit) {
+                    throw ValidationException::withMessages([$field => 'This summary field is too long.']);
+                }
+            }
+            if ($fields['regular_minutes'] < 0 || $fields['regular_minutes'] > 1440
+                || $fields['after_hours_minutes'] < 0 || $fields['after_hours_minutes'] > 1440
+                || $fields['regular_minutes'] + $fields['after_hours_minutes'] > 1440) {
+                throw ValidationException::withMessages(['regular_minutes' => 'Summary duration allocation is invalid.']);
+            }
+
+            if ($summary?->status === 'submitted') {
+                if ($submit && $version + 1 === (int) $summary->version
+                    && (int) $summary->submitted_by_user_id === (int) $actor->getKey()
+                    && $this->sameSummaryContent($summary, $fields)) {
+                    return $this->sessionPayload($session);
+                }
+                throw new ConflictHttpException('A submitted summary cannot be changed.');
+            }
+            if ($summary !== null && (int) $summary->version !== $version) {
+                if (! $submit && $version + 1 === (int) $summary->version && $this->sameSummaryContent($summary, $fields)) {
+                    return $this->sessionPayload($session);
+                }
+                throw new ConflictHttpException('This summary changed. Reload the latest draft.');
+            }
+            if ($summary === null && $version !== 0) {
+                throw new ConflictHttpException('A new summary must start at version zero.');
+            }
+            if ($submit && ($fields['completed_work'] === null || mb_strlen($fields['completed_work']) < 3)) {
+                throw ValidationException::withMessages(['completed_work' => 'Completed work is required for submission.']);
+            }
+            if ($submit) {
+                $evidence = $this->sessionEvidence($session);
+                $net = intdiv($evidence['net_recorded_seconds'], 60);
+                if ($net < $fields['regular_minutes'] + $fields['after_hours_minutes']) {
+                    throw ValidationException::withMessages(['regular_minutes' => 'Allocated time exceeds recorded session time.']);
+                }
+                if ($evidence['regular_work_seconds'] !== null && $fields['regular_minutes'] > intdiv($evidence['regular_work_seconds'], 60)) {
+                    throw ValidationException::withMessages(['regular_minutes' => 'Regular time exceeds recorded scheduled time.']);
+                }
+                if ($evidence['recorded_outside_schedule_seconds'] !== null && $fields['after_hours_minutes'] > intdiv($evidence['recorded_outside_schedule_seconds'], 60)) {
+                    throw ValidationException::withMessages(['after_hours_minutes' => 'After-hours time exceeds recorded out-of-schedule time.']);
+                }
+            }
+
+            $now = CarbonImmutable::now('UTC');
+            $fields += [
+                'status' => $submit ? 'submitted' : 'draft',
+                'version' => $version + 1,
+                'submitted_by_user_id' => $submit ? $actor->getKey() : null,
+                'submitted_at_utc' => $submit ? $now : null,
+                'updated_at' => $now,
+            ];
+            if ($summary === null) {
+                $id = DB::table('attendance_session_work_summaries')->insertGetId($fields + [
+                    'attendance_session_id' => $sessionId,
+                    'attendance_day_id' => $day->getKey(),
+                    'employee_id' => $employee->getKey(),
+                    'created_at' => $now,
+                ]);
+            } else {
+                $id = (int) $summary->id;
+                DB::table('attendance_session_work_summaries')->where('id', $id)->update($fields);
+            }
+            $this->audit->record($actor, $submit ? 'attendance.session_work_summary.submitted' : 'attendance.session_work_summary.draft',
+                'attendance_session_work_summary', $id, null, ['attendance_session_id' => $sessionId, 'version' => $version + 1]);
+
+            return $this->sessionPayload($session);
+        }, 3);
+    }
+
+    /** @return array<string, mixed> */
+    private function sessionPayload(AttendanceSession $session): array
+    {
+        $summary = DB::table('attendance_session_work_summaries')->where('attendance_session_id', $session->getKey())->first();
+        $evidence = $session->check_out_at_utc === null ? null : $this->sessionEvidence($session);
+        if ($evidence !== null) {
+            // An approved overtime request may cover several sessions; no per-session share is authoritative.
+            $evidence['approved_overtime_seconds'] = null;
+        }
+        $overtime = DB::table('overtime_requests')
+            ->join('overtime_request_sessions', 'overtime_request_sessions.overtime_request_id', '=', 'overtime_requests.id')
+            ->where('overtime_request_sessions.attendance_session_id', $session->getKey())
+            ->orderBy('overtime_requests.id')
+            ->get([
+                'overtime_requests.status',
+                'overtime_requests.requested_minutes',
+                'overtime_requests.approved_minutes',
+                'overtime_request_sessions.eligible_minutes',
+            ])
+            ->map(fn (object $request): array => [
+                'status' => $request->status,
+                'requested_minutes' => (int) $request->requested_minutes,
+                'eligible_session_minutes' => (int) $request->eligible_minutes,
+                'approved_request_minutes' => $request->approved_minutes === null ? null : (int) $request->approved_minutes,
+            ])->all();
+
+        return [
+            'attendance_session_id' => (int) $session->getKey(),
+            'attendance_day_id' => (int) $session->attendance_day_id,
+            'work_date' => $session->attendanceDay->work_date->toDateString(),
+            'work_timezone' => $session->attendanceDay->work_timezone,
+            'session_started_at_utc' => $session->check_in_at_utc?->toIso8601String(),
+            'session_ended_at_utc' => $session->check_out_at_utc?->toIso8601String(),
+            'status' => $summary?->status ?? 'not_started',
+            'version' => (int) ($summary?->version ?? 0),
+            'completed_work' => $summary?->completed_work,
+            'pending_work' => $summary?->pending_work,
+            'progress_outcome' => $summary?->progress_outcome,
+            'challenges' => $summary?->challenges,
+            'remarks' => $summary?->remarks,
+            'regular_minutes' => (int) ($summary?->regular_minutes ?? 0),
+            'after_hours_minutes' => (int) ($summary?->after_hours_minutes ?? 0),
+            'submitted_at_utc' => $summary?->submitted_at_utc,
+            'recorded_activity' => $evidence,
+            'overtime_context' => $overtime,
+            'offline_seconds' => $evidence['offline_seconds'] ?? null,
+        ];
+    }
+
+    /** @return array<string, int|null> */
+    private function sessionEvidence(AttendanceSession $session): array
+    {
+        $breaks = AttendanceBreakSession::query()->where('attendance_session_id', $session->getKey())
+            ->whereNotNull('ended_at_utc')->get();
+        $modes = AttendanceWorkModeInterval::query()->where('attendance_session_id', $session->getKey())
+            ->whereNotNull('ended_at_utc')->get();
+        $activity = DesktopActivityInterval::query()->where('attendance_session_id', $session->getKey())->get();
+        $schedule = $this->scheduleContext->forDay($session->attendanceDay);
+
+        return $this->calculator->calculateActivity(
+            [['started_at_utc' => $session->check_in_at_utc, 'ended_at_utc' => $session->check_out_at_utc]],
+            $breaks->map(fn ($row): array => ['started_at_utc' => $row->started_at_utc, 'ended_at_utc' => $row->ended_at_utc])->all(),
+            $modes->map(fn ($row): array => ['mode' => $row->mode, 'started_at_utc' => $row->started_at_utc, 'ended_at_utc' => $row->ended_at_utc])->all(),
+            $activity->map(fn ($row): array => [
+                'activity_state' => $row->activity_state,
+                'connection_state' => $row->connectivity_state,
+                'started_at_utc' => $row->started_at_utc,
+                'ended_at_utc' => $row->ended_at_utc,
+            ])->all(),
+            is_string($schedule['start_at_utc'] ?? null) ? $schedule['start_at_utc'] : null,
+            is_string($schedule['end_at_utc'] ?? null) ? $schedule['end_at_utc'] : null,
+            0,
+        );
+    }
+
     private function text(mixed $value): ?string
     {
         if ($value === null) {
@@ -178,6 +368,19 @@ class AttendanceWorkSummaryService
         }
 
         return trim($value) === '' ? null : trim($value);
+    }
+
+    /** @param array<string, string|int|null> $fields */
+    private function sameSummaryContent(object $summary, array $fields): bool
+    {
+        foreach (['completed_work', 'pending_work', 'progress_outcome', 'challenges', 'remarks'] as $field) {
+            if ($summary->{$field} !== $fields[$field]) {
+                return false;
+            }
+        }
+
+        return (int) $summary->regular_minutes === $fields['regular_minutes']
+            && (int) $summary->after_hours_minutes === $fields['after_hours_minutes'];
     }
 
     private function validDescription(int $minutes, ?string $description): bool

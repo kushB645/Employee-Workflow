@@ -20,5 +20,8 @@ class WorkModeApiSecurityTest extends TestCase
         $this->getJson('/api/v1/attendance/me/days/2026-12-02/work-summary')->assertUnauthorized();
         $this->postJson('/api/v1/attendance/me/days/2026-12-02/work-summary', [])->assertUnauthorized();
         $this->getJson('/api/v1/attendance/employees/1/days/2026-12-02/work-summary')->assertUnauthorized();
+        $this->getJson('/api/v1/attendance/me/work-sessions/1/work-summary')->assertUnauthorized();
+        $this->putJson('/api/v1/attendance/me/work-sessions/1/work-summary', [])->assertUnauthorized();
+        $this->postJson('/api/v1/attendance/me/work-sessions/1/work-summary/submit', [])->assertUnauthorized();
     }
 }

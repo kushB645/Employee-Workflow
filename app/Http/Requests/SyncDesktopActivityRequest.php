@@ -37,6 +37,7 @@ class SyncDesktopActivityRequest extends FormRequest
             'intervals' => ['required', 'array', 'min:1', 'max:50'],
             'intervals.*.client_event_uuid' => ['required', 'uuid', 'distinct:strict'],
             'intervals.*.activity_state' => ['required', 'in:system_active,system_idle'],
+            'intervals.*.connection_state' => ['sometimes', 'in:connected,offline,unknown'],
             'intervals.*.started_at_utc' => ['required', 'string', 'regex:/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z\z/D'],
             'intervals.*.ended_at_utc' => ['required', 'string', 'regex:/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z\z/D'],
         ];

@@ -134,7 +134,7 @@ class WorkModeService
             ->get(['mode', 'started_at_utc', 'ended_at_utc']);
         $activity = $ids === [] ? collect() : DesktopActivityInterval::query()
             ->whereIn('attendance_session_id', $ids)
-            ->get(['activity_state', 'started_at_utc', 'ended_at_utc']);
+            ->get(['activity_state', 'connectivity_state', 'started_at_utc', 'ended_at_utc']);
         $sessionRanges = $sessions->map(fn ($row) => ['started_at_utc' => $row->check_in_at_utc, 'ended_at_utc' => $row->check_out_at_utc])->all();
         $breakRanges = $breaks->map(fn ($row) => ['started_at_utc' => $row->started_at_utc, 'ended_at_utc' => $row->ended_at_utc])->all();
         $modeRanges = $intervals->map(fn ($row) => ['mode' => $row->mode, 'started_at_utc' => $row->started_at_utc, 'ended_at_utc' => $row->ended_at_utc])->all();
@@ -152,7 +152,12 @@ class WorkModeService
             $sessionRanges,
             $breakRanges,
             $modeRanges,
-            $activity->map(fn ($row) => ['activity_state' => $row->activity_state, 'started_at_utc' => $row->started_at_utc, 'ended_at_utc' => $row->ended_at_utc])->all(),
+            $activity->map(fn ($row) => [
+                'activity_state' => $row->activity_state,
+                'connection_state' => $row->connectivity_state,
+                'started_at_utc' => $row->started_at_utc,
+                'ended_at_utc' => $row->ended_at_utc,
+            ])->all(),
             is_string($schedule['start_at_utc'] ?? null) ? $schedule['start_at_utc'] : null,
             is_string($schedule['end_at_utc'] ?? null) ? $schedule['end_at_utc'] : null,
             $approvedMinutes,
@@ -197,7 +202,7 @@ class WorkModeService
             ->get(['attendance_session_id', 'mode', 'started_at_utc', 'ended_at_utc'])->groupBy('attendance_session_id');
         $computer = $sessionIds === [] ? collect() : DesktopActivityInterval::query()
             ->whereIn('attendance_session_id', $sessionIds)
-            ->get(['attendance_session_id', 'activity_state', 'started_at_utc', 'ended_at_utc'])->groupBy('attendance_session_id');
+            ->get(['attendance_session_id', 'activity_state', 'connectivity_state', 'started_at_utc', 'ended_at_utc'])->groupBy('attendance_session_id');
         $approved = DB::table('overtime_requests')->whereIn('attendance_day_id', $dayIds)->where('status', 'approved')
             ->groupBy('attendance_day_id')->select('attendance_day_id')->selectRaw('SUM(approved_minutes) AS minutes')
             ->pluck('minutes', 'attendance_day_id');
@@ -221,6 +226,7 @@ class WorkModeService
             $activityRanges = $sessionIds->flatMap(fn ($id) => $computer->get($id, collect()))
                 ->map(fn (DesktopActivityInterval $interval): array => [
                     'activity_state' => $interval->activity_state,
+                    'connection_state' => $interval->connectivity_state,
                     'started_at_utc' => $interval->started_at_utc,
                     'ended_at_utc' => $interval->ended_at_utc,
                 ])->all();
