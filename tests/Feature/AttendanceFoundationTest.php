@@ -2,13 +2,17 @@
 
 namespace Tests\Feature;
 
+use App\Http\Controllers\Api\V1\OvertimeRequestController;
+use App\Jobs\DeliverNotificationEmail;
 use App\Models\AttendanceCorrectionRequest;
 use App\Models\AttendanceDay;
 use App\Models\AttendanceSession;
+use App\Models\AttendanceWorkModeInterval;
 use App\Models\BiometricDevice;
 use App\Models\BiometricDeviceEmployeeMapping;
 use App\Models\Department;
 use App\Models\Designation;
+use App\Models\DesktopDevice;
 use App\Models\Employee;
 use App\Models\Office;
 use App\Models\Shift;
@@ -17,12 +21,32 @@ use App\Services\Attendance\AttendanceAuthorization;
 use App\Services\Attendance\AttendanceCorrectionService;
 use App\Services\Attendance\AttendanceReconciliationService;
 use App\Services\Attendance\AttendanceService;
+use App\Services\Attendance\AttendanceWorkSummaryService;
+use App\Services\Attendance\OvertimeRequestService;
+use App\Services\Attendance\WorkModeLifecycleService;
+use App\Services\Attendance\WorkModeService;
+use App\Services\Desktop\DesktopActivitySyncService;
+use App\Services\Desktop\DesktopDeviceService;
+use App\Services\Desktop\OfflineAuthorizationLease;
+use App\Services\Employees\ApprovalReminderService;
+use App\Services\Employees\CentralApprovalService;
+use App\Services\Employees\EmployeeArchiveService;
+use App\Services\Employees\EmployeeOfficeAssignmentResolver;
+use App\Services\Employees\EmployeeOfficeAssignmentService;
+use App\Services\Employees\NotificationPublisher;
+use App\Services\Employees\OfficeGeofenceService;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\Sanctum;
 use PDO;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
@@ -32,6 +56,489 @@ use Tests\TestCase;
 
 class AttendanceFoundationTest extends TestCase
 {
+    public function test_configured_work_summary_reminder_stops_after_submission(): void
+    {
+        $context = $this->createContext();
+        $context['user']->forceFill(['email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC')])->save();
+        $day = AttendanceDay::query()->create(['employee_id' => $context['employee']->id,
+            'work_date' => '2026-12-01', 'work_timezone' => 'Asia/Kolkata']);
+        $summaryId = $this->testConnection->table('attendance_work_summaries')->insertGetId([
+            'attendance_day_id' => $day->id, 'employee_id' => $context['employee']->id,
+            'status' => 'pending', 'created_at' => CarbonImmutable::now('UTC')->subMinutes(12),
+            'updated_at' => now('UTC'),
+        ]);
+        $this->testConnection->table('notification_rules')->insert([
+            'code' => 'SUM-'.strtoupper($this->suffix()), 'version' => 1, 'event_key' => 'work_summary.reminder',
+            'channels' => json_encode(['in_app']), 'recipient_rules' => json_encode(['owner']),
+            'conditions' => json_encode(['after_minutes' => 5, 'repeat_minutes' => 60]),
+            'status' => 'active', 'enabled' => true, 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        $reminders = app(ApprovalReminderService::class);
+        $this->assertSame(1, $reminders->run());
+        $this->assertSame(0, $reminders->run());
+        $this->assertSame(1, $this->testConnection->table('notifications')->where('category', 'work_summary')
+            ->where('notifiable_id', $context['user']->id)->count());
+        $this->testConnection->table('attendance_work_summaries')->where('id', $summaryId)->update([
+            'status' => 'submitted', 'submitted_by_user_id' => $context['user']->id,
+            'submitted_at_utc' => now('UTC'), 'regular_minutes' => 1,
+            'regular_work_summary' => 'Completed one minute of work.', 'updated_at' => now('UTC'),
+        ]);
+        $this->assertSame(0, $reminders->run());
+    }
+
+    public function test_enabled_email_rule_uses_isolated_mail_fake_and_durable_delivery_state(): void
+    {
+        $context = $this->createContext();
+        $context['user']->forceFill(['email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC')])->save();
+        config(['mail.default' => 'smtp', 'mail.mailers.smtp.host' => 'test.invalid',
+            'mail.mailers.smtp.username' => 'synthetic', 'mail.mailers.smtp.password' => 'synthetic',
+            'mail.from.address' => 'test@example.invalid']);
+        Mail::fake();
+        $this->testConnection->table('notification_rules')->insert([
+            'code' => 'TEST-'.strtoupper($this->suffix()), 'version' => 1, 'event_key' => 'test.email',
+            'channels' => json_encode(['email']), 'recipient_rules' => json_encode(['recipient']),
+            'status' => 'active', 'enabled' => true, 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        $localNow = CarbonImmutable::now('Asia/Kolkata');
+        $this->testConnection->table('notification_preferences')->insert([
+            'employee_id' => $context['employee']->id, 'event_key' => 'test.email', 'channel' => 'email',
+            'enabled' => true, 'quiet_hours_start' => $localNow->subMinute()->format('H:i:s'),
+            'quiet_hours_end' => $localNow->addMinutes(10)->format('H:i:s'), 'timezone' => 'Asia/Kolkata',
+            'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        $publisher = app(NotificationPublisher::class);
+        $this->assertTrue($publisher->publish((int) $context['user']->id, 'test.email', 'attendance_exception', 'employee',
+            (int) $context['employee']->id, 'Review needed', 'A work record needs attention.'));
+        $emailId = $this->testConnection->table('notifications')->where('channel', 'email')
+            ->where('notifiable_id', $context['user']->id)->value('id');
+        $this->assertNotNull($emailId);
+        $this->assertGreaterThan(CarbonImmutable::now('UTC'), CarbonImmutable::parse(
+            $this->testConnection->table('notifications')->where('id', $emailId)->value('next_attempt_at_utc'), 'UTC'));
+        config(['queue.default' => 'database', 'queue.connections.database.connection' => 'attendance_test']);
+        $this->testConnection->table('notifications')->where('id', $emailId)
+            ->update(['next_attempt_at_utc' => CarbonImmutable::now('UTC')->subSecond()]);
+        Artisan::call('notifications:dispatch');
+        $queued = Queue::connection('database')->pop('default');
+        $this->assertNotNull($queued);
+        $queued->fire();
+        $queued->delete();
+        $job = new DeliverNotificationEmail($emailId);
+        $job->handle($publisher);
+        Mail::assertSentCount(1);
+        $this->assertSame('delivered', $this->testConnection->table('notifications')->where('id', $emailId)->value('delivery_status'));
+        $this->assertSame(1, $this->testConnection->table('notifications')->where('id', $emailId)->value('attempt_count'));
+        $publisher->publish((int) $context['user']->id, 'test.email', 'attendance_exception', 'employee',
+            (int) $context['employee']->id, 'Review needed', 'A work record needs attention.', 'retry-occurrence');
+        $retryId = $this->testConnection->table('notifications')->where('channel', 'email')
+            ->where('notifiable_id', $context['user']->id)->where('id', '!=', $emailId)->value('id');
+        $this->testConnection->table('notifications')->where('id', $retryId)
+            ->update(['next_attempt_at_utc' => CarbonImmutable::now('UTC')->subSecond()]);
+        $mailManager = Mail::getFacadeRoot()->manager;
+        Mail::shouldReceive('to')->once()->andThrow(new \RuntimeException('Synthetic transport failure'));
+        try {
+            (new DeliverNotificationEmail($retryId))->handle($publisher);
+            $this->fail('The synthetic transport failure should propagate.');
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('Synthetic transport failure', $exception->getMessage());
+        }
+        $this->assertSame('failed', $this->testConnection->table('notifications')->where('id', $retryId)->value('delivery_status'));
+        $this->assertSame(1, $this->testConnection->table('notifications')->where('id', $retryId)->value('attempt_count'));
+        $this->assertGreaterThan(CarbonImmutable::now('UTC'), CarbonImmutable::parse(
+            $this->testConnection->table('notifications')->where('id', $retryId)->value('next_attempt_at_utc'), 'UTC'));
+        $this->testConnection->table('notifications')->where('id', $retryId)
+            ->update(['next_attempt_at_utc' => CarbonImmutable::now('UTC')->subSecond()]);
+        Mail::swap($mailManager);
+        Mail::fake();
+        (new DeliverNotificationEmail($retryId))->handle($publisher);
+        $this->assertSame(2, $this->testConnection->table('notifications')->where('id', $retryId)->value('attempt_count'));
+        $this->assertSame('delivered', $this->testConnection->table('notifications')->where('id', $retryId)->value('delivery_status'));
+        $publisher->publish((int) $context['user']->id, 'test.email', 'attendance_exception', 'employee',
+            (int) $context['employee']->id, 'Review needed', 'A work record needs attention.', 'second-occurrence');
+        $secondId = $this->testConnection->table('notifications')->where('channel', 'email')
+            ->where('notifiable_id', $context['user']->id)->whereNotIn('id', [$emailId, $retryId])->value('id');
+        $this->assertNotNull($secondId);
+        $this->testConnection->table('notification_rules')->where('event_key', 'test.email')->update(['enabled' => false]);
+        $this->testConnection->table('notifications')->where('id', $secondId)
+            ->update(['next_attempt_at_utc' => CarbonImmutable::now('UTC')->subSecond()]);
+        (new DeliverNotificationEmail($secondId))->handle($publisher);
+        $this->assertSame('suppressed', $this->testConnection->table('notifications')->where('id', $secondId)->value('delivery_status'));
+        Mail::assertSentCount(1);
+    }
+
+    public function test_concurrent_email_workers_claim_one_durable_notification_once(): void
+    {
+        $context = $this->createContext();
+        $context['user']->forceFill(['email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC')])->save();
+        $eventKey = 'test.concurrent.'.strtolower($this->suffix());
+        $this->testConnection->table('notification_rules')->insert([
+            'code' => 'TEST-'.strtoupper($this->suffix()), 'version' => 1, 'event_key' => $eventKey,
+            'channels' => json_encode(['email']), 'recipient_rules' => json_encode(['recipient']),
+            'status' => 'active', 'enabled' => true, 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        config(['mail.default' => 'smtp', 'mail.mailers.smtp.host' => '127.0.0.1',
+            'mail.mailers.smtp.username' => 'synthetic', 'mail.mailers.smtp.password' => 'synthetic',
+            'mail.from.address' => 'test@example.invalid']);
+        $publisher = app(NotificationPublisher::class);
+        $this->assertTrue($publisher->publish((int) $context['user']->id, $eventKey, 'attendance_exception', 'employee',
+            (int) $context['employee']->id, 'Review needed', 'A synthetic work record needs review.'));
+        $notificationId = (string) $this->testConnection->table('notifications')->where('channel', 'email')
+            ->where('notifiable_id', $context['user']->id)->value('id');
+        $this->assertNotSame('', $notificationId);
+        $this->testConnection->table('notifications')->where('id', $notificationId)->update([
+            'next_attempt_at_utc' => CarbonImmutable::now('UTC')->subSecond(),
+        ]);
+        $this->testConnection->commit();
+        $this->committedFixture = true;
+        $this->committedContext = [
+            'day_id' => 0,
+            'device_id' => $context['device']->id,
+            'employees' => [$context['employee']->id, $context['otherEmployee']->id],
+            'users' => [$context['user']->id, $context['otherUser']->id],
+            'shifts' => [$context['shift']->id],
+            'offices' => [$context['office']->id],
+            'designations' => [$context['designation']->id],
+            'departments' => [$context['department']->id],
+            'role_ids' => [],
+            'notification_id' => $notificationId,
+            'notification_rule_event_key' => $eventKey,
+        ];
+
+        $gate = 'eev_notify_'.bin2hex(random_bytes(8));
+        $this->assertSame(1, (int) $this->testConnection->selectOne('SELECT GET_LOCK(?, 0) AS acquired', [$gate])->acquired);
+        $environment = getenv();
+        $this->assertIsArray($environment);
+        $environment['APP_ENV'] = 'testing';
+        $environment['DB_CONNECTION'] = 'sqlite';
+        $environment['DB_DATABASE'] = ':memory:';
+        $environment['DB_URL'] = '';
+        $environment['TEST_NOTIFICATION_ID'] = $notificationId;
+        $environment['TEST_NOTIFICATION_GATE'] = $gate;
+        $worker = <<<'PHP'
+            require 'vendor/autoload.php';
+            $app = require 'bootstrap/app.php';
+            $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+            if (getenv('APP_ENV') !== 'testing' || getenv('DB_CONNECTION') !== 'sqlite'
+                || getenv('DB_DATABASE') !== ':memory:' || getenv('DB_URL') !== ''
+                || getenv('ORG_TEST_DB_HOST') !== '127.0.0.1' || getenv('ORG_TEST_DB_PORT') !== '13318'
+                || getenv('ORG_TEST_DB_DATABASE') !== 'eev_workforce_test' || getenv('ORG_TEST_DB_USERNAME') !== 'eev_test_runner') {
+                exit(2);
+            }
+            $connection = config('database.connections.mysql');
+            $connection['url'] = null;
+            $connection['host'] = getenv('ORG_TEST_DB_HOST');
+            $connection['port'] = getenv('ORG_TEST_DB_PORT');
+            $connection['database'] = getenv('ORG_TEST_DB_DATABASE');
+            $connection['username'] = getenv('ORG_TEST_DB_USERNAME');
+            $connection['password'] = getenv('ORG_TEST_DB_PASSWORD');
+            $connection['unix_socket'] = '';
+            $connection['charset'] = 'utf8mb4';
+            $connection['collation'] = 'utf8mb4_unicode_ci';
+            $connection['timezone'] = '+00:00';
+            $connection['options'] = [PDO::MYSQL_ATTR_SSL_CA => getenv('ORG_TEST_DB_SSL_CA'), PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true];
+            config(['database.default' => 'notification_worker', 'database.connections.notification_worker' => $connection]);
+            Illuminate\Support\Facades\DB::purge('notification_worker');
+            $db = Illuminate\Support\Facades\DB::connection('notification_worker');
+            $identity = $db->selectOne('SELECT DATABASE() AS schema_name, CURRENT_USER() AS account_name');
+            if ($identity->schema_name !== 'eev_workforce_test' || $identity->account_name !== 'eev_test_runner@127.0.0.1'
+                || empty($db->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'")->Value)) {
+                exit(3);
+            }
+            echo "READY\n";
+            flush();
+            while ($db->selectOne('SELECT IS_USED_LOCK(?) AS owner', [getenv('TEST_NOTIFICATION_GATE')])->owner !== null) {
+                usleep(1000);
+            }
+            config(['mail.default' => 'smtp', 'mail.mailers.smtp.host' => '127.0.0.1',
+                'mail.mailers.smtp.username' => 'synthetic', 'mail.mailers.smtp.password' => 'synthetic',
+                'mail.from.address' => 'test@example.invalid']);
+            $mailFake = Illuminate\Support\Facades\Mail::fake();
+            try {
+                (new App\Jobs\DeliverNotificationEmail((string) getenv('TEST_NOTIFICATION_ID')))
+                    ->handle(app(App\Services\Employees\NotificationPublisher::class));
+                $row = $db->table('notifications')->where('id', getenv('TEST_NOTIFICATION_ID'))
+                    ->first(['delivery_status', 'attempt_count']);
+                $sentCount = $mailFake->sent(App\Mail\WorkflowNotificationMail::class)->count();
+                echo 'DONE:'.$row->delivery_status.':'.$row->attempt_count.':'.$sentCount;
+            } catch (Throwable $exception) {
+                fwrite(STDERR, get_class($exception));
+                exit(4);
+            }
+            PHP;
+
+        $processes = [];
+        try {
+            for ($index = 0; $index < 2; $index++) {
+                $pipes = [];
+                $process = proc_open([PHP_BINARY, '-r', $worker],
+                    [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, base_path(), $environment);
+                $this->assertIsResource($process);
+                fclose($pipes[0]);
+                stream_set_timeout($pipes[1], 30);
+                stream_set_timeout($pipes[2], 30);
+                $processes[] = [$process, $pipes];
+            }
+            foreach ($processes as [, $pipes]) {
+                $this->assertSame("READY\n", fgets($pipes[1]));
+            }
+            $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+
+            $outcomes = [];
+            $errors = [];
+            $exitCodes = [];
+            foreach ($processes as $index => [$process, $pipes]) {
+                $output = stream_get_contents($pipes[1]);
+                $error = stream_get_contents($pipes[2]);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                $outcomes[] = trim((string) $output);
+                $errors[] = $error;
+                $exitCodes[] = proc_close($process);
+                $processes[$index] = [null, []];
+            }
+            $this->assertSame(['', ''], $errors);
+            $this->assertSame([0, 0], $exitCodes);
+            $this->assertCount(2, $outcomes);
+            $this->assertEqualsCanonicalizing([0, 1], array_map(
+                static fn (string $outcome): int => (int) substr($outcome, -1), $outcomes));
+            foreach ($outcomes as $outcome) {
+                $this->assertMatchesRegularExpression('/^DONE:(pending|delivered):1:[01]$/', $outcome);
+            }
+            $this->assertSame(1, $this->testConnection->table('notifications')->where('id', $notificationId)->value('attempt_count'));
+            $this->assertSame('delivered', $this->testConnection->table('notifications')->where('id', $notificationId)->value('delivery_status'));
+        } finally {
+            $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+            foreach ($processes as [$process, $pipes]) {
+                if (is_resource($process)) {
+                    $status = proc_get_status($process);
+                    if ($status['running']) {
+                        proc_terminate($process);
+                    }
+                    proc_close($process);
+                }
+                foreach ([1, 2] as $pipeIndex) {
+                    if (isset($pipes[$pipeIndex]) && is_resource($pipes[$pipeIndex])) {
+                        fclose($pipes[$pipeIndex]);
+                    }
+                }
+            }
+        }
+    }
+
+    public function test_email_delivery_revalidates_the_current_reporting_reviewer(): void
+    {
+        $context = $this->createContext();
+        $replacementUser = $this->createUser('replacement-reviewer');
+        $replacementEmployee = $this->createEmployee($replacementUser, $context['designation'], $context['office']);
+        foreach ([$context['otherUser'], $replacementUser] as $reviewer) {
+            $reviewer->forceFill(['email_verified_at' => CarbonImmutable::now('UTC'),
+                'password_changed_at' => CarbonImmutable::now('UTC')])->save();
+            $this->grantWorkspace($reviewer, ['wfh.requests.decide']);
+        }
+        $now = CarbonImmutable::now('UTC');
+        $relationshipId = $this->testConnection->table('reporting_relationships')->insertGetId([
+            'employee_id' => $context['employee']->id,
+            'reports_to_employee_id' => $context['otherEmployee']->id,
+            'relationship_type' => 'primary', 'status' => 'active',
+            'effective_from' => $now->subDay(), 'created_at' => $now, 'updated_at' => $now,
+        ]);
+        $requestId = $this->testConnection->table('employee_wfh_requests')->insertGetId([
+            'employee_id' => $context['employee']->id, 'requested_by_user_id' => $context['user']->id,
+            'period_type' => 'full_day', 'reason' => 'Synthetic notification verification request.',
+            'work_timezone' => 'UTC', 'starts_at_utc' => $now->addDay(), 'ends_at_utc' => $now->addDays(2),
+            'status' => 'pending', 'requested_at_utc' => $now,
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        $this->testConnection->table('notification_rules')->insert([
+            'code' => 'TEST-'.strtoupper($this->suffix()), 'version' => 1, 'event_key' => 'wfh.requested',
+            'channels' => json_encode(['email']), 'recipient_rules' => json_encode(['assigned_reviewer']),
+            'status' => 'active', 'enabled' => true, 'created_at' => $now, 'updated_at' => $now,
+        ]);
+        config(['mail.default' => 'smtp', 'mail.mailers.smtp.host' => '127.0.0.1',
+            'mail.mailers.smtp.username' => 'synthetic', 'mail.mailers.smtp.password' => 'synthetic',
+            'mail.from.address' => 'test@example.invalid']);
+        Mail::fake();
+        $publisher = app(NotificationPublisher::class);
+        $this->assertSame((int) $context['otherUser']->id,
+            $publisher->assignedReviewer((int) $context['employee']->id, 'wfh.requests.decide'));
+        $this->assertTrue($publisher->publish((int) $context['otherUser']->id, 'wfh.requested', 'wfh',
+            'employee_wfh', $requestId, 'WFH request pending', 'A request in your reporting scope needs review.',
+            requiredPermission: 'wfh.requests.decide'));
+        $notificationId = $this->testConnection->table('notifications')->where('channel', 'email')
+            ->where('notifiable_id', $context['otherUser']->id)->value('id');
+        $this->assertNotNull($notificationId);
+
+        $switchedAt = CarbonImmutable::now('UTC');
+        $this->testConnection->table('reporting_relationships')->where('id', $relationshipId)->update([
+            'status' => 'ended', 'effective_to' => $switchedAt, 'updated_at' => $switchedAt,
+        ]);
+        $this->testConnection->table('reporting_relationships')->insert([
+            'employee_id' => $context['employee']->id,
+            'reports_to_employee_id' => $replacementEmployee->id,
+            'relationship_type' => 'primary', 'status' => 'active',
+            'effective_from' => $switchedAt, 'created_at' => $switchedAt, 'updated_at' => $switchedAt,
+        ]);
+        $this->testConnection->table('notifications')->where('id', $notificationId)->update([
+            'next_attempt_at_utc' => CarbonImmutable::now('UTC')->subSecond(),
+        ]);
+
+        (new DeliverNotificationEmail((string) $notificationId))->handle($publisher);
+
+        $this->assertSame('suppressed', $this->testConnection->table('notifications')->where('id', $notificationId)->value('delivery_status'));
+        $this->assertSame(0, $this->testConnection->table('notifications')->where('id', $notificationId)->value('attempt_count'));
+        $this->assertSame('recipient_or_mail_unavailable', $this->testConnection->table('notifications')->where('id', $notificationId)->value('last_error_code'));
+        Mail::assertNothingOutgoing();
+    }
+
+    public function test_notification_delivery_is_idempotent_rollback_safe_and_owner_scoped(): void
+    {
+        $context = $this->createContext();
+        foreach ([$context['user'], $context['otherUser']] as $user) {
+            $user->forceFill(['email_verified_at' => CarbonImmutable::now('UTC'),
+                'password_changed_at' => CarbonImmutable::now('UTC')])->save();
+            $this->grantWorkspace($user, []);
+        }
+        $publisher = app(NotificationPublisher::class);
+        $recipientId = (int) $context['user']->id;
+        $employeeId = (int) $context['employee']->id;
+        try {
+            DB::transaction(function () use ($publisher, $recipientId, $employeeId): void {
+                $publisher->publish($recipientId, 'test.rollback', 'attendance_exception', 'employee', $employeeId,
+                    'Review needed', 'A work record needs attention.');
+                throw new \RuntimeException('Rollback fixture');
+            });
+        } catch (\RuntimeException $exception) {
+            $this->assertSame('Rollback fixture', $exception->getMessage());
+        }
+        $this->assertSame(0, $this->testConnection->table('notifications')->where('notifiable_id', $recipientId)->count());
+
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $publisher->publish($recipientId, 'test.delivered', 'attendance_exception', 'employee', $employeeId,
+                'Review needed', 'A work record needs attention.');
+        }
+        $notificationId = $this->testConnection->table('notifications')->where('notifiable_id', $recipientId)->value('id');
+        $this->assertNotNull($notificationId);
+        $this->assertSame(1, $this->testConnection->table('notifications')->where('notifiable_id', $recipientId)->count());
+
+        $this->authenticateForApi($context['otherUser']);
+        $this->getJson('https://localhost/api/v1/notifications')->assertOk()->assertJsonPath('meta.total', 0);
+        $this->postJson('https://localhost/api/v1/notifications/'.$notificationId.'/read')->assertNotFound();
+
+        $this->authenticateForApi($context['user']);
+        $this->getJson('https://localhost/api/v1/notifications?state=unread&per_page=1')
+            ->assertOk()->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.id', $notificationId);
+        $this->getJson('https://localhost/api/v1/notifications/counts')->assertOk()->assertJsonPath('data.unread', 1);
+        $this->postJson('https://localhost/api/v1/notifications/'.$notificationId.'/read')->assertOk();
+        $this->postJson('https://localhost/api/v1/notifications/'.$notificationId.'/read')->assertOk();
+        $this->getJson('https://localhost/api/v1/notifications/counts')->assertOk()->assertJsonPath('data.unread', 0);
+        $this->testConnection->table('notification_preferences')->insert([
+            'employee_id' => $context['employee']->id, 'event_key' => 'test.muted', 'channel' => 'in_app',
+            'enabled' => false, 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        $publisher->publish($recipientId, 'test.muted', 'attendance_exception', 'employee', $employeeId,
+            'Muted notification', 'This should follow the disabled preference.');
+        $this->assertSame(1, $this->testConnection->table('notifications')->where('notifiable_id', $recipientId)->count());
+        $publisher->publish($recipientId, 'test.reviewer', 'wfh', 'employee', $employeeId,
+            'WFH request pending', 'A request needs review.', requiredPermission: 'wfh.requests.decide');
+        $this->getJson('https://localhost/api/v1/notifications')->assertOk()->assertJsonPath('meta.total', 1);
+        $this->grantWorkspace($context['user'], ['wfh.requests.decide']);
+        $reviewRoleId = $context['user']->roles()->whereHas('permissions', fn ($query) => $query->where('name', 'wfh.requests.decide'))->value('roles.id');
+        $this->putJson('https://localhost/api/v1/me/workspace', ['workspace_id' => $reviewRoleId])->assertOk();
+        $this->getJson('https://localhost/api/v1/notifications')->assertOk()->assertJsonPath('meta.total', 2);
+        $context['user']->forceFill(['account_status' => 'disabled'])->save();
+        $publisher->publish($recipientId, 'test.inactive', 'attendance_exception', 'employee', $employeeId,
+            'Review needed', 'A work record needs attention.');
+        $this->assertSame(2, $this->testConnection->table('notifications')->where('notifiable_id', $recipientId)->count());
+    }
+
+    public function test_central_approval_queue_uses_correction_scope_and_domain_decision_history(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['otherUser'], ['attendance.corrections.review.all']);
+        $context['otherUser']->forceFill([
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'work_date' => '2026-12-01',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id, 'employee_id' => $context['employee']->id,
+            'session_number' => 1, 'check_in_at_utc' => '2026-12-01 03:30:00',
+            'check_in_source' => 'manual_entry', 'check_out_at_utc' => '2026-12-01 12:30:00',
+            'check_out_source' => 'manual_entry', 'work_mode' => 'office', 'office_id' => $context['office']->id,
+        ]);
+        $correction = AttendanceCorrectionRequest::query()->create([
+            'attendance_day_id' => $day->id, 'attendance_session_id' => $session->id,
+            'employee_id' => $context['employee']->id, 'requested_by_user_id' => $context['user']->id,
+            'boundary' => 'check_in', 'action' => 'change',
+            'original_at_utc' => '2026-12-01 03:30:00', 'proposed_at_utc' => '2026-12-01 03:45:00',
+            'reason' => 'Clock correction requested',
+        ]);
+        $context['otherUser']->roles()->firstOrFail()->givePermissionTo(Permission::query()->firstOrCreate([
+            'name' => 'attendance.corrections.review.team', 'guard_name' => 'web',
+        ]));
+        $this->testConnection->table('reporting_relationships')->insert([
+            'employee_id' => $context['employee']->id,
+            'reports_to_employee_id' => $context['otherEmployee']->id,
+            'relationship_type' => 'primary', 'status' => 'active',
+            'effective_from' => CarbonImmutable::now('UTC')->subDay(),
+            'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        $this->testConnection->table('notification_rules')->insert([
+            'code' => 'COR-'.strtoupper($this->suffix()), 'version' => 1, 'event_key' => 'approval.reminder',
+            'channels' => json_encode(['in_app']), 'recipient_rules' => json_encode(['reporting_manager']),
+            'conditions' => json_encode(['after_minutes' => 5, 'repeat_minutes' => 60]),
+            'status' => 'active', 'enabled' => true, 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        $this->testConnection->table('attendance_correction_requests')->where('id', $correction->id)
+            ->update(['created_at' => CarbonImmutable::now('UTC')->subMinutes(12)]);
+        $reminders = app(ApprovalReminderService::class);
+        $this->assertSame(1, $reminders->run());
+        $this->assertSame(0, $reminders->run());
+
+        $this->grantWorkspace($context['user'], ['attendance.corrections.review.all']);
+        $context['user']->forceFill([
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+        $this->authenticateForApi($context['user']);
+        $this->getJson('https://localhost/api/v1/approvals/counts')->assertOk()->assertJsonPath('data.total', 0);
+        $this->postJson('https://localhost/api/v1/approvals/attendance_correction/'.$correction->id.'/decision', [
+            'decision' => 'approved', 'reason' => 'Self approval must be denied',
+        ])->assertNotFound();
+
+        $this->authenticateForApi($context['otherUser']);
+        $this->getJson('https://localhost/api/v1/approvals?category=attendance_correction&status=pending')
+            ->assertOk()->assertJsonPath('meta.total', 1)
+            ->assertJsonPath('data.0.request_id', $correction->id);
+        $this->getJson('https://localhost/api/v1/approvals/counts')
+            ->assertOk()->assertJsonPath('data.by_category.attendance_correction', 1);
+        $today = CarbonImmutable::now('UTC')->format('Y-m-d');
+        $this->getJson('https://localhost/api/v1/approvals?category=attendance_correction&status=pending&per_page=1&from='.$today.'&to='.$today)
+            ->assertOk()->assertJsonPath('meta.per_page', 1)->assertJsonPath('meta.total', 1);
+        $this->getJson('https://localhost/api/v1/approvals/attendance_correction/'.$correction->id)
+            ->assertOk()->assertJsonPath('data.status', 'pending');
+        $this->postJson('https://localhost/api/v1/approvals/attendance_correction/'.$correction->id.'/decision', [
+            'decision' => 'rejected', 'reason' => 'Evidence does not support a changed check-in',
+        ])->assertOk()->assertJsonPath('data.status', 'rejected');
+        $this->postJson('https://localhost/api/v1/approvals/attendance_correction/'.$correction->id.'/decision', [
+            'decision' => 'approved', 'reason' => 'Attempt to reverse a completed decision',
+        ])->assertNotFound();
+        $this->getJson('https://localhost/api/v1/approvals?category=attendance_correction&status=rejected')
+            ->assertOk()->assertJsonPath('meta.total', 1);
+        $this->getJson('https://localhost/api/v1/approvals/counts')->assertOk()->assertJsonPath('data.total', 0);
+        $this->assertSame('rejected', $correction->fresh()->status);
+        $this->assertSame(0, $reminders->run());
+        $this->assertSame(1, $this->testConnection->table('notifications')->where('category', 'attendance_correction')
+            ->where('notifiable_id', $context['user']->id)->count());
+        $this->assertSame('2026-12-01 03:30:00', $session->fresh()->check_in_at_utc->format('Y-m-d H:i:s'));
+    }
+
     private ?object $testConnection = null;
 
     private ?string $previousConnection = null;
@@ -104,9 +611,9 @@ class AttendanceFoundationTest extends TestCase
             ->where('table_schema', $settings['database'])
             ->where('table_type', 'BASE TABLE')
             ->count();
-        $this->assertSame(122, $tableCount);
+        $this->assertSame(128, $tableCount);
         $migrationCount = $this->testConnection->table('migrations')->count();
-        $this->assertSame(42, $migrationCount);
+        $this->assertSame(50, $migrationCount);
 
         $grants = $this->testConnection->select('SHOW GRANTS');
         $grantText = implode("\n", array_map(static fn (object $grant): string => (string) array_values((array) $grant)[0], $grants));
@@ -132,9 +639,73 @@ class AttendanceFoundationTest extends TestCase
             $this->testConnection->beginTransaction();
             $dayId = $this->committedContext['day_id'];
             $deviceId = $this->committedContext['device_id'];
+            $workSummaryIds = $this->testConnection->table('attendance_work_summaries')->where('attendance_day_id', $dayId)->pluck('id')->all();
+            if ($workSummaryIds !== []) {
+                $this->testConnection->table('audit_logs')->where('entity_type', 'attendance_work_summary')->whereIn('entity_id', $workSummaryIds)->delete();
+                $this->testConnection->table('attendance_work_summaries')->whereIn('id', $workSummaryIds)->delete();
+            }
+            $desktopDeviceIds = $this->committedContext['desktop_device_ids'] ?? [];
+            if ($desktopDeviceIds !== []) {
+                $this->testConnection->table('desktop_activity_intervals')->whereIn('desktop_device_id', $desktopDeviceIds)->delete();
+                $desktopRows = $this->testConnection->table('desktop_devices')->whereIn('id', $desktopDeviceIds)->get(['id', 'access_token_id']);
+                $desktopTokenIds = $desktopRows->pluck('access_token_id')->filter()->all();
+                $this->testConnection->table('desktop_devices')->whereIn('id', $desktopDeviceIds)->update([
+                    'status' => 'revoked',
+                    'enrollment_token_hash' => null,
+                    'enrollment_expires_at_utc' => null,
+                    'access_token_id' => null,
+                    'credential_expires_at_utc' => null,
+                    'revoked_at_utc' => CarbonImmutable::now('UTC')->format('Y-m-d H:i:s.u'),
+                    'revoked_by_user_id' => $this->committedContext['users'][0],
+                    'offline_lease_id' => null,
+                    'offline_lease_from_utc' => null,
+                    'offline_lease_until_utc' => null,
+                    'offline_attendance_session_id' => null,
+                    'offline_attendance_day_id' => null,
+                    'offline_work_mode_interval_id' => null,
+                    'updated_at' => CarbonImmutable::now('UTC')->format('Y-m-d H:i:s.u'),
+                ]);
+                $this->testConnection->table('desktop_devices')->whereIn('id', $desktopDeviceIds)->delete();
+                if ($desktopTokenIds !== []) {
+                    $this->testConnection->table('personal_access_tokens')->whereIn('id', $desktopTokenIds)->delete();
+                }
+                $this->testConnection->table('audit_logs')->where('entity_type', 'desktop_device')->whereIn('entity_id', $desktopDeviceIds)->delete();
+            }
+            $modeIds = $this->testConnection->table('attendance_work_mode_intervals')->where('attendance_day_id', $dayId)->pluck('id')->all();
+            if ($modeIds !== []) {
+                $this->testConnection->table('audit_logs')->where('entity_type', 'attendance_work_mode_interval')->whereIn('entity_id', $modeIds)->delete();
+                $this->testConnection->table('attendance_work_mode_intervals')->whereIn('id', $modeIds)->delete();
+            }
+            $overtimeIds = $this->testConnection->table('overtime_requests')->where('attendance_day_id', $dayId)->pluck('id')->all();
+            if ($overtimeIds !== []) {
+                $approvalIds = $this->testConnection->table('approval_records')->where('request_type', 'overtime_request')->whereIn('request_id', $overtimeIds)->pluck('id')->all();
+                $this->testConnection->table('approval_record_history')->whereIn('approval_record_id', $approvalIds)->delete();
+                $this->testConnection->table('approval_records')->whereIn('id', $approvalIds)->delete();
+                $this->testConnection->table('audit_logs')->where('entity_type', 'overtime_request')->whereIn('entity_id', $overtimeIds)->delete();
+                $this->testConnection->table('overtime_work_reports')->whereIn('overtime_request_id', $overtimeIds)->delete();
+                $this->testConnection->table('overtime_request_sessions')->whereIn('overtime_request_id', $overtimeIds)->delete();
+                $this->testConnection->table('overtime_requests')->whereIn('id', $overtimeIds)->delete();
+            }
             $this->testConnection->delete('DELETE FROM attendance_correction_requests WHERE attendance_day_id = ?', [$dayId]);
             $this->testConnection->delete('DELETE FROM attendance_sessions WHERE attendance_day_id = ?', [$dayId]);
             $this->testConnection->delete('DELETE FROM attendance_days WHERE id = ?', [$dayId]);
+            $this->testConnection->table('reporting_relationships')->whereIn('employee_id', $this->committedContext['employees'])->delete();
+            $officeAssignmentIds = $this->testConnection->table('employee_office_assignments')
+                ->whereIn('employee_id', $this->committedContext['employees'])->pluck('id')->all();
+            if ($officeAssignmentIds !== []) {
+                $this->testConnection->table('audit_logs')->where('entity_type', 'employee_office_assignment')
+                    ->whereIn('entity_id', $officeAssignmentIds)->delete();
+                $this->testConnection->table('employee_office_assignments')->whereIn('id', $officeAssignmentIds)->delete();
+            }
+            if (($userIds = $this->committedContext['users'] ?? []) !== []) {
+                $this->testConnection->table('audit_logs')->whereIn('actor_user_id', $userIds)->delete();
+            }
+            if (($notificationId = $this->committedContext['notification_id'] ?? null) !== null) {
+                $this->testConnection->table('notifications')->where('id', $notificationId)->delete();
+            }
+            if (($eventKey = $this->committedContext['notification_rule_event_key'] ?? null) !== null) {
+                $this->testConnection->table('notification_rules')->where('event_key', $eventKey)->delete();
+            }
             $this->testConnection->delete('DELETE FROM biometric_attendance_punches WHERE device_id = ?', [$deviceId]);
             $this->testConnection->delete('DELETE FROM biometric_ingestion_records WHERE device_id = ?', [$deviceId]);
             $this->testConnection->delete('DELETE FROM biometric_ingestion_batches WHERE device_id = ?', [$deviceId]);
@@ -145,6 +716,11 @@ class AttendanceFoundationTest extends TestCase
                 if ($ids !== []) {
                     $this->testConnection->delete("DELETE FROM {$table} WHERE id IN (".implode(',', array_fill(0, count($ids), '?')).')', $ids);
                 }
+            }
+            foreach ($this->committedContext['role_ids'] ?? [] as $roleId) {
+                $this->testConnection->table('model_has_roles')->where('role_id', $roleId)->delete();
+                $this->testConnection->table('role_has_permissions')->where('role_id', $roleId)->delete();
+                $this->testConnection->table('roles')->where('id', $roleId)->delete();
             }
             $this->testConnection->commit();
         }
@@ -332,6 +908,287 @@ class AttendanceFoundationTest extends TestCase
         $this->assertQueryFails(fn () => DB::connection('attendance_test')->table('biometric_attendance_punches')->where('id', $context['punches'][0])->delete());
     }
 
+    public function test_concurrent_work_mode_transitions_create_one_effective_interval(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.sessions.manage-own']);
+        $role = $context['user']->roles()->firstOrFail();
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => CarbonImmutable::now('Asia/Kolkata')->toDateString(),
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => CarbonImmutable::now('UTC')->subHour()->format('Y-m-d H:i:s.u'),
+            'check_in_source' => 'manual_entry',
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+        $this->testConnection->commit();
+        $this->committedFixture = true;
+        $this->committedContext = [
+            'day_id' => $day->id,
+            'device_id' => $context['device']->id,
+            'employees' => [$context['employee']->id, $context['otherEmployee']->id],
+            'users' => [$context['user']->id, $context['otherUser']->id],
+            'shifts' => [$context['shift']->id],
+            'offices' => [$context['office']->id],
+            'designations' => [$context['designation']->id],
+            'departments' => [$context['department']->id],
+            'role_ids' => [$role->id],
+        ];
+        $gate = 'eev_modes_'.bin2hex(random_bytes(8));
+        $this->assertSame(1, (int) $this->testConnection->selectOne('SELECT GET_LOCK(?, 0) AS acquired', [$gate])->acquired);
+        $environment = getenv();
+        $this->assertIsArray($environment);
+        $environment['TEST_MODE_USER_ID'] = (string) $context['user']->id;
+        $environment['TEST_MODE_ROLE_ID'] = (string) $role->id;
+        $environment['TEST_MODE_ROLE_NAME'] = $role->name;
+        $environment['TEST_MODE_SESSION_ID'] = (string) $session->id;
+        $environment['TEST_MODE_GATE'] = $gate;
+        $worker = <<<'PHP'
+            require 'vendor/autoload.php';
+            $app = require 'bootstrap/app.php';
+            $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+            if (getenv('ORG_TEST_DB_HOST') !== '127.0.0.1' || getenv('ORG_TEST_DB_PORT') !== '13318'
+                || getenv('ORG_TEST_DB_DATABASE') !== 'eev_workforce_test' || getenv('ORG_TEST_DB_USERNAME') !== 'eev_test_runner') {
+                exit(2);
+            }
+            $connection = config('database.connections.mysql');
+            $connection['url'] = null;
+            $connection['host'] = getenv('ORG_TEST_DB_HOST');
+            $connection['port'] = getenv('ORG_TEST_DB_PORT');
+            $connection['database'] = getenv('ORG_TEST_DB_DATABASE');
+            $connection['username'] = getenv('ORG_TEST_DB_USERNAME');
+            $connection['password'] = getenv('ORG_TEST_DB_PASSWORD');
+            $connection['options'] = [PDO::MYSQL_ATTR_SSL_CA => getenv('ORG_TEST_DB_SSL_CA'), PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true];
+            config(['database.default' => 'mode_worker', 'database.connections.mode_worker' => $connection, 'cache.default' => 'array']);
+            Illuminate\Support\Facades\DB::purge('mode_worker');
+            $db = Illuminate\Support\Facades\DB::connection('mode_worker');
+            $identity = $db->selectOne('SELECT DATABASE() AS schema_name, CURRENT_USER() AS account_name');
+            if ($identity->schema_name !== 'eev_workforce_test' || $identity->account_name !== 'eev_test_runner@127.0.0.1'
+                || empty($db->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'")->Value)) {
+                exit(3);
+            }
+            $request = Illuminate\Http\Request::create('/api/v1/attendance/work-sessions/1/work-mode', 'POST');
+            $request->attributes->set('workspace.user_id', (int) getenv('TEST_MODE_USER_ID'));
+            $request->attributes->set('workspace.role_id', (int) getenv('TEST_MODE_ROLE_ID'));
+            $request->attributes->set('workspace.role_name', getenv('TEST_MODE_ROLE_NAME'));
+            $request->attributes->set('workspace.invalidated', false);
+            $app->instance('request', $request);
+            echo "READY\n"; flush();
+            while ($db->selectOne('SELECT IS_USED_LOCK(?) AS owner', [getenv('TEST_MODE_GATE')])->owner !== null) {
+                usleep(1000);
+            }
+            try {
+                app(App\Services\Attendance\WorkModeService::class)->switch(
+                    App\Models\User::findOrFail((int) getenv('TEST_MODE_USER_ID')),
+                    (int) getenv('TEST_MODE_SESSION_ID'),
+                    ['mode' => 'NON_SYSTEM_WORK', 'non_system_category' => 'meeting',
+                        'description' => 'Concurrent approved meeting declaration.']
+                );
+                echo 'CREATED';
+            } catch (Symfony\Component\HttpKernel\Exception\ConflictHttpException) {
+                echo 'REJECTED';
+            } catch (Throwable $exception) {
+                echo 'ERROR:'.get_class($exception);
+                exit(4);
+            }
+            PHP;
+
+        $processes = [];
+        try {
+            for ($index = 0; $index < 2; $index++) {
+                $pipes = [];
+                $process = proc_open([PHP_BINARY, '-r', $worker], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, base_path(), $environment);
+                $this->assertIsResource($process);
+                fclose($pipes[0]);
+                stream_set_timeout($pipes[1], 30);
+                $processes[] = [$process, $pipes];
+            }
+            foreach ($processes as [, $pipes]) {
+                $this->assertSame("READY\n", fgets($pipes[1]));
+            }
+            $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+            $outcomes = [];
+            foreach ($processes as [$process, $pipes]) {
+                $outcomes[] = trim(stream_get_contents($pipes[1]));
+                $stderr = stream_get_contents($pipes[2]);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                $this->assertSame('', $stderr);
+                $this->assertSame(0, proc_close($process));
+            }
+            $this->assertEqualsCanonicalizing(['CREATED', 'REJECTED'], $outcomes);
+            $this->assertSame(1, $this->testConnection->table('attendance_work_mode_intervals')
+                ->where('attendance_session_id', $session->id)->whereNull('ended_at_utc')->count());
+        } finally {
+            $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+        }
+    }
+
+    public function test_concurrent_overtime_submissions_allocate_one_attendance_session_once(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['overtime.requests.manage-own']);
+        $role = $context['user']->roles()->firstOrFail();
+        $this->grantWorkspace($context['otherUser'], ['overtime.requests.review.direct']);
+        $reviewerRole = $context['otherUser']->roles()->firstOrFail();
+        $this->testConnection->table('reporting_relationships')->insert([
+            'employee_id' => $context['employee']->id,
+            'reports_to_employee_id' => $context['otherEmployee']->id,
+            'relationship_type' => 'primary',
+            'status' => 'active',
+            'effective_from' => CarbonImmutable::now('UTC')->subDay(),
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-11-30',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-12-01 00:35:00',
+            'check_in_source' => 'manual_entry',
+            'check_out_at_utc' => '2026-12-01 01:35:00',
+            'check_out_source' => 'manual_entry',
+            'work_mode' => 'remote',
+        ]);
+        $this->testConnection->commit();
+        $this->committedFixture = true;
+        $this->committedContext = [
+            'day_id' => $day->id,
+            'device_id' => $context['device']->id,
+            'employees' => [$context['employee']->id, $context['otherEmployee']->id],
+            'users' => [$context['user']->id, $context['otherUser']->id],
+            'shifts' => [$context['shift']->id],
+            'offices' => [$context['office']->id],
+            'designations' => [$context['designation']->id],
+            'departments' => [$context['department']->id],
+            'role_ids' => [$role->id, $reviewerRole->id],
+        ];
+        $gate = 'eev_overtime_'.bin2hex(random_bytes(8));
+        $environment = getenv();
+        $this->assertIsArray($environment);
+        $environment['TEST_OT_USER_ID'] = (string) $context['user']->id;
+        $environment['TEST_OT_ROLE_ID'] = (string) $role->id;
+        $environment['TEST_OT_ROLE_NAME'] = $role->name;
+        $environment['TEST_OT_DAY_ID'] = (string) $day->id;
+        $environment['TEST_OT_SESSION_ID'] = (string) $session->id;
+        $environment['TEST_OT_GATE'] = $gate;
+        $worker = <<<'PHP'
+            require 'vendor/autoload.php';
+            $app = require 'bootstrap/app.php';
+            $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+            if (getenv('ORG_TEST_DB_HOST') !== '127.0.0.1' || getenv('ORG_TEST_DB_PORT') !== '13318'
+                || getenv('ORG_TEST_DB_DATABASE') !== 'eev_workforce_test' || getenv('ORG_TEST_DB_USERNAME') !== 'eev_test_runner') {
+                exit(2);
+            }
+            $connection = config('database.connections.mysql');
+            $connection['url'] = null;
+            $connection['host'] = getenv('ORG_TEST_DB_HOST');
+            $connection['port'] = getenv('ORG_TEST_DB_PORT');
+            $connection['database'] = getenv('ORG_TEST_DB_DATABASE');
+            $connection['username'] = getenv('ORG_TEST_DB_USERNAME');
+            $connection['password'] = getenv('ORG_TEST_DB_PASSWORD');
+            $connection['options'] = [PDO::MYSQL_ATTR_SSL_CA => getenv('ORG_TEST_DB_SSL_CA'), PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true];
+            config(['database.default' => 'overtime_worker', 'database.connections.overtime_worker' => $connection, 'cache.default' => 'array']);
+            Illuminate\Support\Facades\DB::purge('overtime_worker');
+            $db = Illuminate\Support\Facades\DB::connection('overtime_worker');
+            $identity = $db->selectOne('SELECT DATABASE() AS schema_name, CURRENT_USER() AS account_name');
+            if ($identity->schema_name !== 'eev_workforce_test' || $identity->account_name !== 'eev_test_runner@127.0.0.1'
+                || empty($db->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'")->Value)) {
+                exit(3);
+            }
+            $request = Illuminate\Http\Request::create('/api/v1/overtime/requests', 'POST');
+            $request->attributes->set('workspace.user_id', (int) getenv('TEST_OT_USER_ID'));
+            $request->attributes->set('workspace.role_id', (int) getenv('TEST_OT_ROLE_ID'));
+            $request->attributes->set('workspace.role_name', getenv('TEST_OT_ROLE_NAME'));
+            $request->attributes->set('workspace.invalidated', false);
+            $app->instance('request', $request);
+            echo "READY\n"; flush();
+            while ($db->selectOne('SELECT IS_USED_LOCK(?) AS owner', [getenv('TEST_OT_GATE')])->owner !== null) {
+                usleep(1000);
+            }
+            try {
+                if (getenv('TEST_OT_MODE') === 'decision') {
+                    app(App\Services\Attendance\OvertimeRequestService::class)->decide(
+                        App\Models\User::findOrFail((int) getenv('TEST_OT_USER_ID')),
+                        (int) getenv('TEST_OT_REQUEST_ID'), 'approved', 30, 'Verified concurrent review.'
+                    );
+                    echo 'APPROVED';
+                } else {
+                    app(App\Services\Attendance\OvertimeRequestService::class)->submit(
+                        App\Models\User::findOrFail((int) getenv('TEST_OT_USER_ID')),
+                        ['attendance_day_id' => (int) getenv('TEST_OT_DAY_ID'),
+                            'attendance_session_ids' => [(int) getenv('TEST_OT_SESSION_ID')],
+                            'requested_minutes' => 45, 'reason' => 'Verified concurrent overtime request.',
+                            'regular_work_summary' => 'Completed scheduled work before overtime.',
+                            'overtime_work_summary' => 'Resolved additional work after the shift.']
+                    );
+                    echo 'CREATED';
+                }
+            } catch (Symfony\Component\HttpKernel\Exception\ConflictHttpException) {
+                echo 'REJECTED';
+            } catch (Throwable $exception) {
+                echo 'ERROR:'.get_class($exception);
+                exit(4);
+            }
+            PHP;
+
+        $race = function (array $settings, array $expected) use ($worker, $gate): void {
+            $this->assertSame(1, (int) $this->testConnection->selectOne('SELECT GET_LOCK(?, 0) AS acquired', [$gate])->acquired);
+            $processes = [];
+            try {
+                for ($index = 0; $index < 2; $index++) {
+                    $pipes = [];
+                    $process = proc_open([PHP_BINARY, '-r', $worker], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, base_path(), $settings);
+                    $this->assertIsResource($process);
+                    fclose($pipes[0]);
+                    stream_set_timeout($pipes[1], 30);
+                    $processes[] = [$process, $pipes];
+                }
+                foreach ($processes as [, $pipes]) {
+                    $this->assertSame("READY\n", fgets($pipes[1]));
+                }
+                $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+                $outcomes = [];
+                foreach ($processes as [$process, $pipes]) {
+                    $outcomes[] = trim(stream_get_contents($pipes[1]));
+                    $stderr = stream_get_contents($pipes[2]);
+                    fclose($pipes[1]);
+                    fclose($pipes[2]);
+                    $this->assertSame('', $stderr);
+                    $this->assertSame(0, proc_close($process));
+                }
+                $this->assertEqualsCanonicalizing($expected, $outcomes);
+            } finally {
+                $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+            }
+        };
+        $race($environment, ['CREATED', 'REJECTED']);
+        $this->assertSame(1, $this->testConnection->table('overtime_request_sessions')->where('attendance_session_id', $session->id)->count());
+        $requestId = (int) $this->testConnection->table('overtime_requests')->where('attendance_day_id', $day->id)->sole()->id;
+        $environment['TEST_OT_MODE'] = 'decision';
+        $environment['TEST_OT_USER_ID'] = (string) $context['otherUser']->id;
+        $environment['TEST_OT_ROLE_ID'] = (string) $reviewerRole->id;
+        $environment['TEST_OT_ROLE_NAME'] = $reviewerRole->name;
+        $environment['TEST_OT_REQUEST_ID'] = (string) $requestId;
+        $race($environment, ['APPROVED', 'REJECTED']);
+        $this->assertSame(30, (int) $this->testConnection->table('overtime_requests')->where('id', $requestId)->value('approved_minutes'));
+    }
+
     public function test_concurrent_overlapping_sessions_are_serialized_by_the_attendance_day_lock(): void
     {
         $context = $this->createContext();
@@ -482,6 +1339,8 @@ class AttendanceFoundationTest extends TestCase
             $this->assertSame(1, $this->testConnection->table('attendance_location_records')
                 ->where('attendance_session_id', $session->getKey())->count());
 
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 08:00:01', 'UTC'));
+            $data['location']['captured_at'] = '2026-12-02T08:00:01Z';
             $this->assertThrowsConflict(fn () => app(AttendanceService::class)->start($context['user'], $request, $data));
         } finally {
             CarbonImmutable::setTestNow();
@@ -537,6 +1396,59 @@ class AttendanceFoundationTest extends TestCase
         }
     }
 
+    public function test_expired_wfh_interval_is_reconciled_at_authoritative_boundary_without_checkout(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.sessions.manage-own']);
+        $this->testConnection->table('employee_wfh_requests')->insert([
+            [
+                'employee_id' => $context['employee']->id, 'requested_by_user_id' => $context['user']->id,
+                'period_type' => 'full_day', 'reason' => 'Expiry reconciliation integration test.',
+                'work_timezone' => 'Asia/Kolkata', 'starts_at_utc' => '2026-12-02 07:00:00',
+                'ends_at_utc' => '2026-12-02 07:20:00', 'status' => 'approved',
+                'requested_at_utc' => '2026-12-01 08:00:00', 'decided_by_user_id' => $context['otherUser']->id,
+                'decided_at_utc' => '2026-12-01 09:00:00', 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+            ],
+            [
+                'employee_id' => $context['employee']->id, 'requested_by_user_id' => $context['user']->id,
+                'period_type' => 'partial_day', 'reason' => 'Continuous approved coverage test.',
+                'work_timezone' => 'Asia/Kolkata', 'starts_at_utc' => '2026-12-02 07:15:00',
+                'ends_at_utc' => '2026-12-02 07:30:00', 'status' => 'approved',
+                'requested_at_utc' => '2026-12-01 08:00:00', 'decided_by_user_id' => $context['otherUser']->id,
+                'decided_at_utc' => '2026-12-01 09:00:00', 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+            ],
+        ]);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id, 'work_date' => '2026-12-02', 'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id, 'employee_id' => $context['employee']->id, 'session_number' => 1,
+            'check_in_at_utc' => '2026-12-02 07:10:00', 'check_in_source' => 'manual_entry', 'work_mode' => 'remote',
+        ]);
+
+        try {
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 07:11:00', 'UTC'));
+            $interval = app(WorkModeService::class)->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 07:20:00', 'UTC'));
+            $this->assertSame(0, app(WorkModeLifecycleService::class)->reconcileExpiredWfh());
+            $this->assertNull($interval->fresh()->ended_at_utc);
+
+            $this->assertSame(0, Artisan::call('schedule:list'));
+            $this->assertStringContainsString('attendance:reconcile-expired-work-modes', Artisan::output());
+
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 07:30:00', 'UTC'));
+            $this->assertSame(0, Artisan::call('attendance:reconcile-expired-work-modes'));
+            $this->assertSame('Closed 1 expired work-mode interval(s).', trim(Artisan::output()));
+            $this->assertSame('2026-12-02 07:30:00.000000', $interval->fresh()->ended_at_utc->format('Y-m-d H:i:s.u'));
+            $this->assertSame('wfh_expired', $interval->fresh()->ended_reason);
+            $this->assertNull($interval->fresh()->ended_by_user_id);
+            $this->assertNull($session->fresh()->check_out_at_utc);
+            $this->assertSame(0, app(WorkModeLifecycleService::class)->reconcileExpiredWfh());
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
     public function test_break_sessions_are_serialized_and_end_after_the_start(): void
     {
         $context = $this->createContext();
@@ -576,6 +1488,539 @@ class AttendanceFoundationTest extends TestCase
                 CarbonImmutable::parse($ended->ended_at_utc)->getTimestamp()
                 - CarbonImmutable::parse($ended->started_at_utc)->getTimestamp(),
             ));
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_work_mode_switches_suspend_for_breaks_and_close_with_the_attendance_session(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.sessions.manage-own', 'attendance.history.view-own']);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-12-02',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-12-02 06:00:00',
+            'check_in_source' => 'manual_entry',
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+        $modes = app(WorkModeService::class);
+        $attendance = app(AttendanceService::class);
+        $request = Request::create('/api/v1/attendance/work-sessions/'.$session->id.'/end', 'POST');
+
+        try {
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:10:00', 'UTC'));
+            $this->assertNull($modes->current($context['user'], $session->id));
+            $system = $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
+            $this->assertThrowsConflict(fn () => $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']));
+            $this->assertThrowsValidation(fn () => $modes->switch($context['user'], $session->id, ['mode' => 'NON_SYSTEM_WORK', 'non_system_category' => 'meeting']));
+
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:20:00', 'UTC'));
+            $declared = $modes->switch($context['user'], $session->id, [
+                'mode' => 'NON_SYSTEM_WORK', 'non_system_category' => 'meeting', 'description' => 'Interview panel discussion.',
+            ]);
+            $this->assertSame('switched', $system->fresh()->ended_reason);
+            $this->assertSame('NON_SYSTEM_WORK', $declared->mode);
+            $this->assertSame(1, AttendanceWorkModeInterval::query()->where('attendance_session_id', $session->id)->whereNull('ended_at_utc')->count());
+
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:30:00', 'UTC'));
+            $break = $attendance->startBreak($context['user'], $session->id, []);
+            $this->assertSame('break_started', $declared->fresh()->ended_reason);
+            $this->assertNull($modes->current($context['user'], $session->id));
+            $this->assertThrowsConflict(fn () => $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']));
+
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:45:00', 'UTC'));
+            $attendance->endBreak($context['user'], $session->id, $break->id);
+            $this->assertNull($modes->current($context['user'], $session->id));
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:46:00', 'UTC'));
+            $resumed = $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
+
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 07:00:00', 'UTC'));
+            $attendance->end($context['user'], $request, $session->id, ['location' => [
+                'latitude' => 12.9716, 'longitude' => 77.5946, 'accuracy_meters' => 10,
+                'captured_at' => '2026-12-02T07:00:00Z',
+            ]]);
+            $this->assertSame('session_ended', $resumed->fresh()->ended_reason);
+            $this->assertNull($modes->current($context['user'], $session->id));
+            $summary = $modes->dailySummary($context['user'], $context['employee']->id, '2026-12-02');
+            $this->assertSame(2700, $summary['classification']['recorded_work_seconds']);
+            $this->assertSame(1440, $summary['classification']['system_work_seconds']);
+            $this->assertSame(600, $summary['classification']['declared_non_system_seconds']);
+            $this->assertSame(660, $summary['classification']['unclassified_seconds']);
+            $this->assertSame(600, $summary['classification']['computer_idle_excluded_seconds']);
+            $this->assertNull($summary['classification']['verified_productivity_seconds']);
+            $this->assertSame(3600, $summary['activity']['gross_recorded_seconds']);
+            $this->assertSame(2700, $summary['activity']['net_recorded_seconds']);
+            $this->assertSame(900, $summary['activity']['break_seconds']);
+            $this->assertSame(0, $summary['activity']['system_active_seconds']);
+            $this->assertSame(0, $summary['activity']['system_idle_seconds']);
+            $this->assertSame(2100, $summary['activity']['unknown_or_unverified_seconds']);
+            $this->assertSame(0, $summary['activity']['approved_overtime_seconds']);
+            $this->assertSame(3, $modes->history($context['user'], $context['employee']->id, $session->id, 20)->total());
+            $this->assertThrowsConflict(fn () => $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']));
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_end_work_creates_pending_summary_and_submission_is_bounded_and_idempotent(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], [
+            'attendance.sessions.manage-own', 'attendance.history.view-own', 'attendance.work-summary.submit-own',
+        ]);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-12-02',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-12-02 16:30:00',
+            'check_in_source' => 'manual_entry',
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+
+        try {
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 17:30:00', 'UTC'));
+            app(AttendanceService::class)->end($context['user'], Request::create('/end', 'POST'), $session->id, [
+                'location' => ['latitude' => 12.9716, 'longitude' => 77.5946, 'accuracy_meters' => 10,
+                    'captured_at' => '2026-12-02T17:30:00Z'],
+            ]);
+            $summaries = app(AttendanceWorkSummaryService::class);
+            $pending = $summaries->own($context['user'], '2026-12-02');
+            $this->assertSame('pending', $pending['status']);
+            $this->assertTrue($pending['pending_summary_exception']);
+
+            AttendanceSession::query()->create([
+                'attendance_day_id' => $day->id,
+                'employee_id' => $context['employee']->id,
+                'session_number' => 2,
+                'check_in_at_utc' => '2026-12-03 01:00:00',
+                'check_in_source' => 'manual_entry',
+                'check_out_at_utc' => '2026-12-03 01:30:00',
+                'check_out_source' => 'manual_entry',
+                'work_mode' => 'office',
+                'office_id' => $context['office']->id,
+            ]);
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-03 01:31:00', 'UTC'));
+            $valid = [
+                'regular_minutes' => 60,
+                'regular_work_summary' => 'Completed scheduled project planning.',
+                'after_hours_minutes' => 30,
+                'after_hours_work_summary' => 'Completed additional support work.',
+                'remarks' => 'Two completed work sessions.',
+            ];
+            $this->assertThrowsValidation(fn () => $summaries->submitOwn($context['user'], '2026-12-02', array_replace($valid, ['regular_minutes' => 61])));
+            $submitted = $summaries->submitOwn($context['user'], '2026-12-02', $valid);
+            $this->assertSame('submitted', $submitted['status']);
+            $this->assertFalse($submitted['pending_summary_exception']);
+            $this->assertSame(60, $submitted['regular_minutes']);
+            $this->assertSame(30, $submitted['after_hours_minutes']);
+            $this->assertSame($submitted, $summaries->submitOwn($context['user'], '2026-12-02', $valid));
+            $this->assertThrowsConflict(fn () => $summaries->submitOwn($context['user'], '2026-12-02', array_replace($valid, ['remarks' => 'Changed after submission.'])));
+            $this->assertSame(1, DB::table('attendance_work_summaries')->where('attendance_day_id', $day->id)->count());
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_activity_report_is_bounded_and_employee_scoped(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.history.view-own']);
+        $this->grantWorkspace($context['otherUser'], ['attendance.history.view-own']);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-12-02',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-12-02 09:00:00',
+            'check_in_source' => 'manual_entry',
+            'check_out_at_utc' => '2026-12-02 10:00:00',
+            'check_out_source' => 'manual_entry',
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+
+        $this->selectWorkspaceForTest($context['user'], $context['user']->roles()->firstOrFail()->name);
+        $report = app(WorkModeService::class)->activityReport($context['user'], $context['employee']->id, '2026-12-01', '2026-12-03', 1);
+        $this->assertSame(1, $report->total());
+        $this->assertSame(3600, $report->items()[0]['activity']['net_recorded_seconds']);
+        $this->assertSame(3600, $report->items()[0]['activity']['unknown_or_unverified_seconds']);
+        $this->assertSame(0, $report->items()[0]['activity']['approved_overtime_seconds']);
+        $this->assertSame('not_ready', $report->items()[0]['work_summary_status']);
+        $context['user']->forceFill(['email_verified_at' => now('UTC')])->save();
+        $context['otherUser']->forceFill(['email_verified_at' => now('UTC')])->save();
+        $this->authenticateForApi($context['user']);
+        $endpoint = 'https://localhost/api/v1/attendance/employees/'.$context['employee']->id.'/activity-report';
+        $this->getJson($endpoint.'?from=2026-12-01&to=2026-12-03&per_page=1')
+            ->assertOk()->assertJsonPath('meta.total', 1)->assertJsonPath('data.0.activity.net_recorded_seconds', 3600);
+        $this->getJson($endpoint.'?from=2026-12-03&to=2026-12-01')->assertUnprocessable();
+        $this->getJson($endpoint.'?from=2026-01-01&to=2026-12-03')->assertUnprocessable();
+        $this->get('https://localhost/api/v1/attendance/employees/'.$context['employee']->id.'/activity-export?from=2026-12-01&to=2026-12-03')
+            ->assertOk()->assertHeader('content-type', 'text/csv; charset=UTF-8');
+        $this->authenticateForApi($context['otherUser']);
+        $this->getJson($endpoint.'?from=2026-12-01&to=2026-12-03')->assertNotFound();
+        try {
+            app(WorkModeService::class)->activityReport($context['otherUser'], $context['employee']->id, '2026-12-01', '2026-12-03', 1);
+            $this->fail('A different employee must not receive this activity report.');
+        } catch (HttpExceptionInterface $exception) {
+            $this->assertSame(404, $exception->getStatusCode());
+        }
+    }
+
+    public function test_unscheduled_summary_keeps_declared_time_separate_from_approved_overtime(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], [
+            'attendance.work-summary.submit-own', 'attendance.history.view-own',
+        ]);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-12-02',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-12-02 09:00:00',
+            'check_in_source' => 'manual_entry',
+            'check_out_at_utc' => '2026-12-02 10:00:00',
+            'check_out_source' => 'manual_entry',
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+        $summary = app(AttendanceWorkSummaryService::class)->submitOwn($context['user'], '2026-12-02', [
+            'regular_minutes' => 30,
+            'regular_work_summary' => 'Completed regular planning work.',
+            'after_hours_minutes' => 30,
+            'after_hours_work_summary' => 'Completed extra support work.',
+        ]);
+        $this->assertSame('submitted', $summary['status']);
+        $this->assertSame(30, $summary['regular_minutes']);
+        $this->assertSame(30, $summary['after_hours_minutes']);
+        $activity = app(WorkModeService::class)->dailySummary($context['user'], $context['employee']->id, '2026-12-02')['activity'];
+        $this->assertNull($activity['recorded_outside_schedule_seconds']);
+        $this->assertSame(0, $activity['approved_overtime_seconds']);
+    }
+
+    public function test_manager_activity_scope_follows_effective_reporting_relationships(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['otherUser'], ['attendance.history.view.department']);
+        $modes = app(WorkModeService::class);
+        $this->assertThrowsHttpStatus(fn () => $modes->activityReport($context['otherUser'], $context['employee']->id,
+            '2026-12-01', '2026-12-03', 20), 404);
+
+        $relationshipId = DB::table('reporting_relationships')->insertGetId([
+            'employee_id' => $context['employee']->id,
+            'reports_to_employee_id' => $context['otherEmployee']->id,
+            'relationship_type' => 'primary',
+            'status' => 'active',
+            'effective_from' => CarbonImmutable::now('UTC')->subDay(),
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $this->assertSame(0, $modes->activityReport($context['otherUser'], $context['employee']->id,
+            '2026-12-01', '2026-12-03', 20)->total());
+
+        DB::table('reporting_relationships')->where('id', $relationshipId)
+            ->update(['effective_to' => CarbonImmutable::now('UTC')->subMinute()]);
+        $this->assertThrowsHttpStatus(fn () => $modes->activityReport($context['otherUser'], $context['employee']->id,
+            '2026-12-01', '2026-12-03', 20), 404);
+    }
+
+    public function test_office_geofence_and_scheduled_assignment_enforce_scope_and_history(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['organization.employee-offices.manage']);
+        $this->grantWorkspace($context['otherUser'], ['attendance.history.view-own']);
+        $office = Office::query()->create([
+            'code' => $this->code('OFF'), 'name' => 'Second test office',
+            'latitude' => 0, 'longitude' => 0, 'geofence_radius_meters' => 100,
+        ]);
+        $from = CarbonImmutable::now('UTC')->addHour();
+        $assignments = app(EmployeeOfficeAssignmentService::class);
+        $geofences = app(OfficeGeofenceService::class);
+        $this->assertThrowsHttpStatus(fn () => $assignments->assign($context['otherUser'], $context['employee']->id,
+            $office->id, $from), 403);
+        $this->selectWorkspaceForTest($context['user'], $context['user']->roles()->firstOrFail()->name);
+        $scheduled = $assignments->assign($context['user'], $context['employee']->id, $office->id, $from);
+        $this->assertSame('scheduled', $scheduled['status']);
+        $resolver = app(EmployeeOfficeAssignmentResolver::class);
+        $this->assertSame((int) $context['office']->id, $resolver->officeIdAt($context['employee'], $from->subSecond()));
+        $this->assertSame((int) $office->id, $resolver->officeIdAt($context['employee'], $from));
+        $this->assertSame((int) $context['office']->id, (int) $context['employee']->fresh()->office_id,
+            'The legacy office column remains unchanged; effective-dated history is authoritative.');
+        $this->assertSame((int) $context['office']->id, (int) $geofences->effectiveOffice($context['employee'], $from->subSecond())->id);
+        $this->assertSame((int) $office->id, (int) $geofences->effectiveOffice($context['employee'], $from)->id);
+        $this->assertThrowsConflict(fn () => $assignments->assign($context['user'], $context['employee']->id,
+            $office->id, $from));
+        $location = ['latitude' => 0.0, 'longitude' => 0.0, 'accuracy_meters' => 100.0,
+            'captured_at' => $from->toIso8601String()];
+        $this->assertSame($office->id, $geofences->verify($context['employee'], $location, $from, $office->id)['office_id']);
+        $this->assertThrowsValidation(fn () => $geofences->verify($context['employee'], $location, $from, $context['office']->id));
+        $this->assertThrowsValidation(fn () => $geofences->verify($context['employee'],
+            array_replace($location, ['longitude' => 1.0]), $from, $office->id));
+        $cancelled = $assignments->cancel($context['user'], $context['employee']->id, (int) $scheduled['id']);
+        $this->assertSame('cancelled', $cancelled['status']);
+        $this->assertSame($context['office']->id, $geofences->effectiveOffice($context['employee'], $from)->id);
+    }
+
+    public function test_authorized_location_report_exposes_outcome_without_coordinates(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.history.view-own']);
+        $context['user']->forceFill(['email_verified_at' => now('UTC')])->save();
+        $accessSessionId = $this->testConnection->table('system_access_sessions')->insertGetId([
+            'employee_id' => $context['employee']->id,
+            'session_fingerprint' => hash('sha256', Str::random(48)),
+            'logged_in_at_utc' => '2026-12-02 08:00:00',
+            'status' => 'closed', 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        $this->testConnection->table('attendance_location_records')->insert([
+            'employee_id' => $context['employee']->id,
+            'system_access_session_id' => $accessSessionId,
+            'event_type' => 'login', 'latitude' => 12.9716, 'longitude' => 77.5946,
+            'accuracy_meters' => 12, 'captured_at_utc' => '2026-12-02 08:00:00',
+            'verification_status' => 'verified', 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        $this->authenticateForApi($context['user']);
+        $response = $this->getJson('https://localhost/api/v1/attendance/employees/'.$context['employee']->id
+            .'/location-events?from=2026-12-02&to=2026-12-02')->assertOk();
+        $response->assertJsonPath('data.0.office_id', $context['office']->id)
+            ->assertJsonPath('data.0.accuracy_meters', 12)
+            ->assertJsonPath('data.0.verification_status', 'verified');
+        $this->assertArrayNotHasKey('latitude', $response->json('data.0'));
+        $this->assertArrayNotHasKey('longitude', $response->json('data.0'));
+    }
+
+    public function test_concurrent_office_assignments_serialize_and_employee_archive_closes_them(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['organization.employee-offices.manage']);
+        $role = $context['user']->roles()->firstOrFail();
+        $secondOffice = Office::query()->create([
+            'code' => $this->code('OFF'), 'name' => 'Assignment race office',
+            'latitude' => 0, 'longitude' => 0, 'geofence_radius_meters' => 100,
+        ]);
+        $effectiveFrom = CarbonImmutable::now('UTC')->subSeconds(10)->startOfSecond();
+        $this->committedFixture = true;
+        $this->committedContext = [
+            'day_id' => 0, 'device_id' => $context['device']->id,
+            'employees' => [$context['employee']->id, $context['otherEmployee']->id],
+            'users' => [$context['user']->id, $context['otherUser']->id],
+            'shifts' => [$context['shift']->id], 'offices' => [$context['office']->id, $secondOffice->id],
+            'designations' => [$context['designation']->id], 'departments' => [$context['department']->id],
+            'role_ids' => [$role->id],
+        ];
+        $this->testConnection->commit();
+
+        $gate = 'eev_office_'.bin2hex(random_bytes(8));
+        $this->assertSame(1, (int) $this->testConnection->selectOne('SELECT GET_LOCK(?, 0) AS acquired', [$gate])->acquired);
+        $environment = getenv();
+        $environment['TEST_OFFICE_USER_ID'] = (string) $context['user']->id;
+        $environment['TEST_OFFICE_EMPLOYEE_ID'] = (string) $context['employee']->id;
+        $environment['TEST_OFFICE_ID'] = (string) $secondOffice->id;
+        $environment['TEST_OFFICE_FROM'] = $effectiveFrom->toIso8601String();
+        $environment['TEST_OFFICE_ROLE_ID'] = (string) $role->id;
+        $environment['TEST_OFFICE_ROLE_NAME'] = $role->name;
+        $environment['TEST_OFFICE_GATE'] = $gate;
+        $worker = <<<'PHP'
+            require 'vendor/autoload.php';
+            $app = require 'bootstrap/app.php';
+            $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+            if (getenv('ORG_TEST_DB_HOST') !== '127.0.0.1' || getenv('ORG_TEST_DB_PORT') !== '13318'
+                || getenv('ORG_TEST_DB_DATABASE') !== 'eev_workforce_test' || getenv('ORG_TEST_DB_USERNAME') !== 'eev_test_runner') exit(2);
+            $connection = config('database.connections.mysql');
+            $connection['url'] = null;
+            $connection['host'] = getenv('ORG_TEST_DB_HOST');
+            $connection['port'] = getenv('ORG_TEST_DB_PORT');
+            $connection['database'] = getenv('ORG_TEST_DB_DATABASE');
+            $connection['username'] = getenv('ORG_TEST_DB_USERNAME');
+            $connection['password'] = getenv('ORG_TEST_DB_PASSWORD');
+            $connection['options'] = [PDO::MYSQL_ATTR_SSL_CA => getenv('ORG_TEST_DB_SSL_CA'), PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true];
+            config(['database.default' => 'office_worker', 'database.connections.office_worker' => $connection, 'cache.default' => 'array']);
+            Illuminate\Support\Facades\DB::purge('office_worker');
+            $db = Illuminate\Support\Facades\DB::connection('office_worker');
+            $identity = $db->selectOne('SELECT DATABASE() AS schema_name, CURRENT_USER() AS account_name');
+            if ($identity->schema_name !== 'eev_workforce_test' || $identity->account_name !== 'eev_test_runner@127.0.0.1'
+                || empty($db->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'")->Value)) exit(3);
+            $request = Illuminate\Http\Request::create('/office-assignment-worker', 'POST');
+            $request->attributes->set('workspace.user_id', (int) getenv('TEST_OFFICE_USER_ID'));
+            $request->attributes->set('workspace.role_id', (int) getenv('TEST_OFFICE_ROLE_ID'));
+            $request->attributes->set('workspace.role_name', getenv('TEST_OFFICE_ROLE_NAME'));
+            $request->attributes->set('workspace.invalidated', false);
+            $app->instance('request', $request);
+            echo "READY\n"; flush();
+            while ($db->selectOne('SELECT IS_USED_LOCK(?) AS owner', [getenv('TEST_OFFICE_GATE')])->owner !== null) usleep(1000);
+            try {
+                app(App\Services\Employees\EmployeeOfficeAssignmentService::class)->assign(
+                    App\Models\User::findOrFail((int) getenv('TEST_OFFICE_USER_ID')),
+                    (int) getenv('TEST_OFFICE_EMPLOYEE_ID'), (int) getenv('TEST_OFFICE_ID'),
+                    Carbon\CarbonImmutable::parse(getenv('TEST_OFFICE_FROM'))->utc()
+                );
+                echo 'ASSIGNED';
+            } catch (Symfony\Component\HttpKernel\Exception\ConflictHttpException) { echo 'CONFLICT'; }
+            catch (Illuminate\Database\QueryException) { echo 'CONFLICT'; }
+            PHP;
+        $processes = [];
+        try {
+            for ($index = 0; $index < 2; $index++) {
+                $pipes = [];
+                $process = proc_open([PHP_BINARY, '-r', $worker], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, base_path(), $environment);
+                $this->assertIsResource($process);
+                fclose($pipes[0]);
+                stream_set_timeout($pipes[1], 30);
+                $processes[] = [$process, $pipes];
+            }
+            foreach ($processes as [, $pipes]) {
+                $this->assertSame("READY\n", fgets($pipes[1]));
+            }
+            $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+            $outcomes = [];
+            foreach ($processes as [$process, $pipes]) {
+                $outcomes[] = trim(stream_get_contents($pipes[1]));
+                $error = stream_get_contents($pipes[2]);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                $this->assertSame('', $error);
+                $this->assertSame(0, proc_close($process));
+            }
+            $this->assertEqualsCanonicalizing(['ASSIGNED', 'CONFLICT'], $outcomes);
+            $assignment = $this->testConnection->table('employee_office_assignments')
+                ->where('employee_id', $context['employee']->id)->sole();
+            $this->assertSame((int) $secondOffice->id, (int) $assignment->office_id);
+            $this->assertThrowsHttpStatus(fn () => app(EmployeeOfficeAssignmentService::class)->assign(
+                $context['user'], $context['employee']->id, $context['office']->id, $effectiveFrom), 409);
+            $this->assertSame(1, $this->testConnection->table('employee_office_assignments')
+                ->where('employee_id', $context['employee']->id)->count());
+
+            $archiveAt = CarbonImmutable::now('UTC')->addMinute();
+            $active = app(EmployeeOfficeAssignmentService::class)->assign($context['user'], $context['employee']->id,
+                $context['office']->id, CarbonImmutable::now('UTC')->subSeconds(2));
+            $future = app(EmployeeOfficeAssignmentService::class)->assign($context['user'], $context['employee']->id,
+                $secondOffice->id, $archiveAt->addMinute());
+            app(EmployeeArchiveService::class)->archive($context['employee']->id, $archiveAt, $context['user']);
+            $this->assertSame($archiveAt->format('Y-m-d H:i:s'), substr((string) $this->testConnection
+                ->table('employee_office_assignments')->where('id', $active['id'])->value('effective_to_utc'), 0, 19));
+            $this->assertSame('cancelled', $this->testConnection->table('employee_office_assignments')
+                ->where('id', $future['id'])->value('status'));
+        } finally {
+            $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+            foreach ($processes as [$process, $pipes]) {
+                if (is_resource($process)) {
+                    foreach (array_slice($pipes, 1) as $pipe) {
+                        if (is_resource($pipe)) {
+                            fclose($pipe);
+                        }
+                    }
+                    proc_close($process);
+                }
+            }
+        }
+    }
+
+    public function test_work_mode_constraints_scopes_logout_and_account_invalidation(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.sessions.manage-own', 'attendance.history.view-own']);
+        $this->grantWorkspace($context['otherUser'], ['attendance.history.view.team']);
+        $ownerRole = $context['user']->roles()->firstOrFail();
+        $otherRole = $context['otherUser']->roles()->firstOrFail();
+        $this->selectWorkspaceForTest($context['user'], $ownerRole->name);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-12-02',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-12-02 06:00:00',
+            'check_in_source' => 'manual_entry',
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+        $modes = app(WorkModeService::class);
+        try {
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:10:00', 'UTC'));
+            $system = $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
+            $this->selectWorkspaceForTest($context['otherUser'], $otherRole->name);
+            $this->assertThrowsHttpStatus(fn () => $modes->history($context['otherUser'], $context['employee']->id, null, 20), 404);
+            $this->selectWorkspaceForTest($context['user'], $ownerRole->name);
+            $this->assertQueryFails(fn () => $this->testConnection->table('attendance_work_mode_intervals')->insert([
+                'attendance_day_id' => $day->id, 'attendance_session_id' => $session->id,
+                'employee_id' => $context['employee']->id, 'started_by_user_id' => $context['user']->id,
+                'mode' => 'SYSTEM_WORK', 'started_at_utc' => '2026-12-02 06:11:00',
+                'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+            ]));
+
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:20:00', 'UTC'));
+            $modes->closeForUser($context['user'], 'logout');
+            $this->assertSame('logout', $system->fresh()->ended_reason);
+            $this->assertNull($modes->current($context['user'], $session->id));
+            $this->assertNull($session->fresh()->check_out_at_utc);
+            $this->assertQueryFails(fn () => $this->testConnection->table('attendance_work_mode_intervals')->insert([
+                'attendance_day_id' => $day->id, 'attendance_session_id' => $session->id,
+                'employee_id' => $context['otherEmployee']->id, 'started_by_user_id' => $context['user']->id,
+                'mode' => 'SYSTEM_WORK', 'started_at_utc' => '2026-12-02 06:21:00',
+                'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+            ]));
+            $this->assertQueryFails(fn () => $this->testConnection->table('attendance_work_mode_intervals')->insert([
+                'attendance_day_id' => $day->id, 'attendance_session_id' => $session->id,
+                'employee_id' => $context['employee']->id, 'started_by_user_id' => $context['user']->id,
+                'mode' => 'NON_SYSTEM_WORK', 'started_at_utc' => '2026-12-02 06:21:00',
+                'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+            ]));
+            try {
+                $system->fresh()->forceFill(['description' => 'Attempted historical edit.'])->save();
+                $this->fail('Closed work-mode history must be immutable through the application model.');
+            } catch (\LogicException) {
+                $this->addToAssertionCount(1);
+            }
+
+            $next = $modes->switch($context['user'], $session->id, [
+                'mode' => 'NON_SYSTEM_WORK', 'non_system_category' => 'physical_documentation',
+                'description' => 'Prepared signed physical records.',
+            ]);
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:30:00', 'UTC'));
+            $modes->closeForUser($context['user'], 'access_revoked');
+            $this->assertSame('access_revoked', $next->fresh()->ended_reason);
+            $last = $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
+            $context['user']->account_status = 'suspended';
+            $context['user']->save();
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:40:00', 'UTC'));
+            $modes->closeForUser($context['user'], 'account_inactive');
+            $this->assertSame('account_inactive', $last->fresh()->ended_reason);
+            $this->assertThrowsHttpStatus(fn () => $modes->switch($context['user'], $session->id, ['mode' => 'NON_SYSTEM_WORK',
+                'non_system_category' => 'meeting', 'description' => 'Should be denied.']), 403);
         } finally {
             CarbonImmutable::setTestNow();
         }
@@ -876,11 +2321,730 @@ class AttendanceFoundationTest extends TestCase
         );
     }
 
+    public function test_overtime_submission_uses_multiple_owned_closed_sessions_and_partial_approval_is_scoped(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['overtime.requests.manage-own', 'overtime.requests.review.direct', 'attendance.corrections.manage-own']);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-11-30',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $sessions = [];
+        foreach ([['2026-12-01 00:35:00', '2026-12-01 01:35:00'], ['2026-12-01 02:00:00', '2026-12-01 03:00:00']] as $index => [$in, $out]) {
+            $sessions[] = AttendanceSession::query()->create([
+                'attendance_day_id' => $day->id,
+                'employee_id' => $context['employee']->id,
+                'session_number' => $index + 1,
+                'check_in_at_utc' => $in,
+                'check_in_source' => 'manual_entry',
+                'check_out_at_utc' => $out,
+                'check_out_source' => 'manual_entry',
+                'work_mode' => $index === 0 ? 'office' : 'remote',
+                'office_id' => $index === 0 ? $context['office']->id : null,
+            ]);
+        }
+        $service = app(OvertimeRequestService::class);
+        $input = [
+            'attendance_day_id' => $day->id,
+            'attendance_session_ids' => array_map(fn ($session) => $session->id, $sessions),
+            'requested_minutes' => 100,
+            'reason' => 'Completed urgent assigned work after the regular shift.',
+            'regular_work_summary' => 'Completed assigned tasks during the scheduled shift.',
+            'overtime_work_summary' => 'Resolved the urgent customer issue after the scheduled shift.',
+        ];
+        $this->assertThrowsValidation(fn () => $service->submit($context['user'], array_replace($input, ['regular_work_summary' => '  '])));
+        $request = $service->submit($context['user'], $input);
+        $this->assertSame('submitted', $request->status);
+        $this->assertSame(120, $request->eligible_minutes);
+        $this->assertSame(2, $this->testConnection->table('overtime_request_sessions')->where('overtime_request_id', $request->id)->count());
+        $report = $request->latestWorkReport;
+        $this->assertSame($input['regular_work_summary'], $report->regular_work_summary);
+        $this->assertSame($input['overtime_work_summary'], $report->work_summary);
+        $this->assertSame(120, $report->reported_minutes);
+        $ownerRequest = Request::create('/api/v1/overtime/me/requests', 'GET');
+        $ownerRequest->setUserResolver(fn () => $context['user']);
+        $ownerPayload = json_decode(app(OvertimeRequestController::class)->own($ownerRequest, $service)->getContent(), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame($input['regular_work_summary'], $ownerPayload['data'][0]['regular_work_summary']);
+        $this->assertSame($input['overtime_work_summary'], $ownerPayload['data'][0]['overtime_work_summary']);
+        $this->assertThrowsConflict(fn () => $service->submit($context['user'], $input));
+        $this->assertThrowsHttpStatus(fn () => $service->decide($context['user'], $request->id, 'approved', 100, null), 403);
+        $correction = app(AttendanceCorrectionService::class)->request($context['user'], [
+            'attendance_day_id' => $day->id,
+            'attendance_session_id' => $sessions[0]->id,
+            'boundary' => 'check_out',
+            'action' => 'change',
+            'proposed_at_utc' => '2026-12-01T01:40:00Z',
+            'reason' => 'Review a recorded device boundary after overtime submission.',
+        ]);
+        $this->grantWorkspace($context['otherUser'], ['overtime.requests.review.direct', 'attendance.corrections.review.all']);
+        $this->assertThrowsHttpStatus(fn () => $service->decide($context['otherUser'], $request->id, 'approved', 100, null), 404);
+        $this->assertThrowsConflict(fn () => app(AttendanceCorrectionService::class)->review($context['otherUser'], $correction->id, 'approved'));
+
+        $this->testConnection->table('reporting_relationships')->insert([
+            'employee_id' => $context['employee']->id,
+            'reports_to_employee_id' => $context['otherEmployee']->id,
+            'relationship_type' => 'primary',
+            'status' => 'active',
+            'effective_from' => CarbonImmutable::now('UTC')->subDay(),
+            'created_at' => now('UTC'),
+            'updated_at' => now('UTC'),
+        ]);
+        $context['otherUser']->forceFill(['email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC')])->save();
+        $this->testConnection->table('notification_rules')->insert([
+            'code' => 'REM-'.strtoupper($this->suffix()), 'version' => 1, 'event_key' => 'approval.reminder',
+            'channels' => json_encode(['in_app']), 'recipient_rules' => json_encode(['reporting_manager']),
+            'conditions' => json_encode(['after_minutes' => 5, 'repeat_minutes' => 60]),
+            'status' => 'active', 'enabled' => true, 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        $this->testConnection->table('approval_records')->where('request_type', 'overtime_request')
+            ->where('request_id', $request->id)->update(['requested_at_utc' => CarbonImmutable::now('UTC')->subMinutes(12)]);
+        $reminders = app(ApprovalReminderService::class);
+        $this->assertSame(1, $reminders->run());
+        $this->assertSame(0, $reminders->run());
+        $this->assertSame(1, $this->testConnection->table('notifications')->where('category', 'overtime')
+            ->where('notifiable_id', $context['otherUser']->id)->count());
+        $this->assertSame(1, $service->reviewQueue($context['otherUser'], 20)->total());
+        $reviewRequest = Request::create('/api/v1/overtime/requests/review-queue', 'GET');
+        $reviewRequest->setUserResolver(fn () => $context['otherUser']);
+        $queueResponse = app(OvertimeRequestController::class)->reviewQueue($reviewRequest, $service);
+        $queuePayload = json_decode($queueResponse->getContent(), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame($input['regular_work_summary'], $queuePayload['data'][0]['regular_work_summary']);
+        $this->assertSame($input['overtime_work_summary'], $queuePayload['data'][0]['overtime_work_summary']);
+        $central = app(CentralApprovalService::class);
+        $this->assertSame(1, $central->counts($context['otherUser'])['by_category']['overtime']);
+        $this->assertSame($request->id, $central->queue($context['otherUser'], ['category' => 'overtime'])['data'][0]['request_id']);
+        $this->testConnection->table('approval_records')->where('request_type', 'overtime_request')
+            ->where('request_id', $request->id)->update(['assigned_to_user_id' => $context['user']->id]);
+        $this->assertThrowsHttpStatus(fn () => $service->decide($context['otherUser'], $request->id, 'approved', 70, 'Review'), 403);
+        $this->assertSame(0, $central->counts($context['otherUser'])['by_category']['overtime'] ?? 0);
+        $this->testConnection->table('approval_records')->where('request_type', 'overtime_request')
+            ->where('request_id', $request->id)->update(['assigned_to_user_id' => null]);
+        $approved = $service->decide($context['otherUser'], $request->id, 'approved', 70, 'Verified the completed work.');
+        $this->assertSame('approved', $approved->status);
+        $this->assertSame(0, $reminders->run());
+        $this->assertSame(70, $approved->approved_minutes);
+        $this->assertSame($input['overtime_work_summary'], $approved->fresh()->latestWorkReport->work_summary);
+        $this->assertSame(1, $this->testConnection->table('overtime_work_reports')->where('overtime_request_id', $request->id)->count());
+        $this->assertSame(2, $this->testConnection->table('approval_record_history')->where('approval_record_id',
+            $this->testConnection->table('approval_records')->where('request_type', 'overtime_request')->where('request_id', $request->id)->value('id'))->count());
+        $this->assertThrowsConflict(fn () => $service->decide($context['otherUser'], $request->id, 'approved', 80, null));
+        $this->assertThrowsConflict(fn () => app(AttendanceCorrectionService::class)->review($context['otherUser'], $correction->id, 'approved'));
+        $this->assertQueryFails(fn () => $this->testConnection->table('overtime_requests')->where('id', $request->id)->update(['approved_minutes' => 121]));
+    }
+
+    public function test_desktop_enrollment_and_activity_sync_are_single_use_and_server_authoritative(): void
+    {
+        $context = $this->createContext();
+        $context['user']->forceFill([
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+        $this->grantWorkspace($context['user'], ['attendance.sessions.manage-own', 'desktop.devices.manage-own']);
+        $workspaceRoleName = (string) $context['user']->roles()->where('roles.guard_name', 'web')->value('roles.name');
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => '2026-12-02',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-12-02 08:00:00',
+            'check_in_source' => 'manual_entry',
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+        $base = CarbonImmutable::parse('2026-12-02 09:00:00', 'UTC');
+        CarbonImmutable::setTestNow($base);
+
+        try {
+            $modes = app(WorkModeService::class);
+            $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
+
+            $expiredUuid = (string) Str::uuid();
+            $this->authenticateForApi($context['user']);
+            $expiredEnrollment = $this->postJson('https://localhost/api/v1/desktop/enrollments', [
+                'client_device_uuid' => $expiredUuid,
+                'device_name' => 'Isolated desktop expiry test',
+                'platform' => 'windows',
+                'app_version' => 'test',
+            ])->assertCreated();
+            $expiredDeviceId = (int) $expiredEnrollment->json('data.device_id');
+            $expiredCode = (string) $expiredEnrollment->json('data.pairing_code');
+            $this->assertTrue(hash_equals(
+                hash('sha256', $expiredCode),
+                (string) $this->testConnection->table('desktop_devices')->where('id', $expiredDeviceId)->value('enrollment_token_hash'),
+            ));
+
+            CarbonImmutable::setTestNow($base->addMinutes(6));
+            $this->postJson('https://localhost/api/v1/desktop/enrollments/consume', [
+                'pairing_code' => $expiredCode,
+                'client_device_uuid' => $expiredUuid,
+            ])->assertUnprocessable();
+            $this->assertSame('pending', $this->testConnection->table('desktop_devices')->where('id', $expiredDeviceId)->value('status'));
+
+            $deviceUuid = (string) Str::uuid();
+            $this->authenticateForApi($context['user']);
+            $enrollment = $this->postJson('https://localhost/api/v1/desktop/enrollments', [
+                'client_device_uuid' => $deviceUuid,
+                'device_name' => 'Isolated desktop synchronization test',
+                'platform' => 'windows',
+                'app_version' => 'test',
+            ])->assertCreated();
+            $deviceId = (int) $enrollment->json('data.device_id');
+            $pairingCode = (string) $enrollment->json('data.pairing_code');
+
+            $this->postJson('https://localhost/api/v1/desktop/enrollments/consume', [
+                'pairing_code' => $pairingCode,
+                'client_device_uuid' => (string) Str::uuid(),
+            ])->assertUnprocessable();
+
+            $consumed = $this->postJson('https://localhost/api/v1/desktop/enrollments/consume', [
+                'pairing_code' => $pairingCode,
+                'client_device_uuid' => $deviceUuid,
+            ])->assertCreated();
+            $accessToken = (string) $consumed->json('data.access_token');
+            $tokenParts = explode('|', $accessToken, 2);
+            $this->assertSame(2, count($tokenParts));
+            $tokenRecord = $this->testConnection->table('personal_access_tokens')->where('id', (int) ($tokenParts[0] ?? 0))->first();
+            $this->assertNotNull($tokenRecord);
+            $this->assertTrue(hash_equals((string) $tokenRecord->token, hash('sha256', (string) ($tokenParts[1] ?? ''))));
+            $this->assertSame(['desktop:companion'], json_decode($tokenRecord->abilities, true, flags: JSON_THROW_ON_ERROR));
+            $this->assertNull($this->testConnection->table('desktop_devices')->where('id', $deviceId)->value('enrollment_token_hash'));
+            $this->assertSame('active', $this->testConnection->table('desktop_devices')->where('id', $deviceId)->value('status'));
+
+            $this->postJson('https://localhost/api/v1/desktop/enrollments/consume', [
+                'pairing_code' => $pairingCode,
+                'client_device_uuid' => $deviceUuid,
+            ])->assertUnprocessable();
+
+            Auth::forgetGuards();
+            $heartbeat = $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/heartbeat', [
+                'activity_state' => 'system_active',
+                'client_time_utc' => CarbonImmutable::now('UTC')->format('Y-m-d\\TH:i:s.u\\Z'),
+            ])->assertOk();
+            $lease = $heartbeat->json('data.offline_authorization');
+            $this->assertTrue($heartbeat->json('data.authorized_for_collection'));
+            $this->assertTrue(app(OfflineAuthorizationLease::class)->verify($lease));
+            $leaseStart = CarbonImmutable::parse($lease['issued_at_utc'])->utc();
+
+            $intervals = [];
+            $expectedEventIds = [];
+            for ($index = 0; $index < 50; $index++) {
+                $eventId = (string) Str::uuid();
+                $start = $leaseStart->addSeconds($index * 5);
+                $intervals[] = [
+                    'client_event_uuid' => $eventId,
+                    'activity_state' => $index % 2 === 0 ? 'system_active' : 'system_idle',
+                    'started_at_utc' => $start->format('Y-m-d\\TH:i:s.u\\Z'),
+                    'ended_at_utc' => $start->addSeconds(5)->format('Y-m-d\\TH:i:s.u\\Z'),
+                ];
+                $expectedEventIds[] = $eventId;
+            }
+
+            $batch = [
+                'attendance_session_id' => (int) $session->id,
+                'offline_lease' => $lease,
+                'intervals' => array_reverse($intervals),
+            ];
+            CarbonImmutable::setTestNow($leaseStart->addSeconds(252));
+            $firstSync = $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/activity-batches', $batch)->assertOk();
+            $this->assertSame($expectedEventIds, $firstSync->json('data.accepted_event_uuids'));
+            $this->assertSame([], $firstSync->json('data.duplicate_event_uuids'));
+            $this->assertSame(50, $this->testConnection->table('desktop_activity_intervals')->where('desktop_device_id', $deviceId)->count());
+
+            $retry = $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/activity-batches', $batch)->assertOk();
+            $this->assertSame([], $retry->json('data.accepted_event_uuids'));
+            $this->assertSame($expectedEventIds, $retry->json('data.duplicate_event_uuids'));
+
+            $tamperedReplay = $batch;
+            $tamperedReplay['intervals'][0]['activity_state'] = $tamperedReplay['intervals'][0]['activity_state'] === 'system_active'
+                ? 'system_idle'
+                : 'system_active';
+            $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/activity-batches', $tamperedReplay)->assertStatus(409);
+
+            $foreignSessionBatch = $batch;
+            $foreignSessionBatch['attendance_session_id'] = $session->id + 100000;
+            $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/activity-batches', $foreignSessionBatch)->assertUnprocessable();
+
+            CarbonImmutable::setTestNow($leaseStart->addSeconds(260));
+            $this->selectWorkspaceForTest($context['user'], $workspaceRoleName);
+            $modes->switch($context['user'], $session->id, [
+                'mode' => 'NON_SYSTEM_WORK',
+                'non_system_category' => 'meeting',
+                'description' => 'Declared test meeting; not desktop activity.',
+            ]);
+            $nonSystemHeartbeat = $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/heartbeat', [
+                'activity_state' => 'system_active',
+                'client_time_utc' => CarbonImmutable::now('UTC')->format('Y-m-d\\TH:i:s.u\\Z'),
+            ])->assertOk();
+            $this->assertSame('non_system_work', $nonSystemHeartbeat->json('data.work_state'));
+            $this->assertFalse($nonSystemHeartbeat->json('data.authorized_for_collection'));
+
+            $outsideModeBatch = $batch;
+            $outsideModeBatch['intervals'] = [[
+                'client_event_uuid' => (string) Str::uuid(),
+                'activity_state' => 'system_active',
+                'started_at_utc' => $leaseStart->addSeconds(261)->format('Y-m-d\\TH:i:s.u\\Z'),
+                'ended_at_utc' => $leaseStart->addSeconds(266)->format('Y-m-d\\TH:i:s.u\\Z'),
+            ]];
+            $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/activity-batches', $outsideModeBatch)->assertUnprocessable();
+
+            CarbonImmutable::setTestNow($leaseStart->addSeconds(267));
+            $this->selectWorkspaceForTest($context['user'], $workspaceRoleName);
+            $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
+            CarbonImmutable::setTestNow($leaseStart->addSeconds(270));
+            $session->forceFill([
+                'check_out_at_utc' => $leaseStart->addSeconds(270)->format('Y-m-d H:i:s.u'),
+                'check_out_source' => 'manual_entry',
+            ])->save();
+            $closedSessionHeartbeat = $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/heartbeat', [
+                'activity_state' => 'system_active',
+                'client_time_utc' => CarbonImmutable::now('UTC')->format('Y-m-d\\TH:i:s.u\\Z'),
+            ])->assertOk();
+            $this->assertSame('unknown', $closedSessionHeartbeat->json('data.work_state'));
+            $this->assertFalse($closedSessionHeartbeat->json('data.authorized_for_collection'));
+
+            $outsideSessionBatch = $batch;
+            $outsideSessionBatch['intervals'] = [[
+                'client_event_uuid' => (string) Str::uuid(),
+                'activity_state' => 'system_active',
+                'started_at_utc' => $leaseStart->addSeconds(271)->format('Y-m-d\\TH:i:s.u\\Z'),
+                'ended_at_utc' => $leaseStart->addSeconds(276)->format('Y-m-d\\TH:i:s.u\\Z'),
+            ]];
+            $this->withToken($accessToken)->postJson('https://localhost/api/v1/desktop/activity-batches', $outsideSessionBatch)->assertUnprocessable();
+
+            $context['user']->forceFill(['account_status' => 'disabled'])->save();
+            Auth::forgetGuards();
+            $this->withToken($accessToken)->getJson('https://localhost/api/v1/desktop/me')->assertUnauthorized();
+
+            $context['user']->forceFill(['account_status' => 'active'])->save();
+            Auth::forgetGuards();
+            $this->authenticateForApi($context['user']);
+            $this->postJson('https://localhost/api/v1/desktop/devices/'.$deviceId.'/revoke')->assertNoContent();
+            $this->assertSame('revoked', $this->testConnection->table('desktop_devices')->where('id', $deviceId)->value('status'));
+            Auth::forgetGuards();
+            $this->withToken($accessToken)->getJson('https://localhost/api/v1/desktop/me')->assertUnauthorized();
+        } finally {
+            Auth::forgetGuards();
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_desktop_offline_lease_is_bounded_by_wfh_expiry_and_allows_only_covered_history(): void
+    {
+        $context = $this->createContext();
+        $context['user']->forceFill([
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+        $this->grantWorkspace($context['user'], ['attendance.sessions.manage-own', 'desktop.devices.manage-own']);
+
+        $start = CarbonImmutable::parse('2026-12-02 09:00:00', 'UTC');
+        $expiresAt = $start->addSeconds(30);
+        $this->testConnection->table('employee_wfh_requests')->insert([
+            'employee_id' => $context['employee']->id,
+            'requested_by_user_id' => $context['user']->id,
+            'period_type' => 'partial_day',
+            'reason' => 'Isolated desktop WFH lease boundary test.',
+            'work_timezone' => 'Asia/Kolkata',
+            'starts_at_utc' => $start->subHour()->format('Y-m-d H:i:s.u'),
+            'ends_at_utc' => $expiresAt->format('Y-m-d H:i:s.u'),
+            'status' => 'approved',
+            'requested_at_utc' => $start->subDay()->format('Y-m-d H:i:s.u'),
+            'decided_by_user_id' => $context['otherUser']->id,
+            'decided_at_utc' => $start->subDay()->addMinute()->format('Y-m-d H:i:s.u'),
+            'created_at' => $start->subDay()->format('Y-m-d H:i:s.u'),
+            'updated_at' => $start->subDay()->format('Y-m-d H:i:s.u'),
+        ]);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'work_date' => '2026-12-02',
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => '2026-12-02 08:00:00',
+            'check_in_source' => 'manual_entry',
+            'work_mode' => 'remote',
+        ]);
+
+        CarbonImmutable::setTestNow($start);
+        try {
+            app(WorkModeService::class)->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
+            $devices = app(DesktopDeviceService::class);
+            $deviceUuid = (string) Str::uuid();
+            $enrollment = $devices->createEnrollment($context['user'], [
+                'client_device_uuid' => $deviceUuid,
+                'device_name' => 'Isolated WFH lease test',
+                'platform' => 'windows',
+                'app_version' => 'test',
+            ]);
+            $credential = $devices->consumeEnrollment($enrollment['pairing_code'], $deviceUuid);
+            $tokenParts = explode('|', $credential['access_token'], 2);
+            $this->assertSame(2, count($tokenParts));
+            $device = DesktopDevice::query()->findOrFail($credential['device_id']);
+            $tokenId = (int) ($tokenParts[0] ?? 0);
+
+            $heartbeat = $devices->heartbeat($context['user'], $device, [
+                'activity_state' => 'system_active',
+                'client_time_utc' => $start->format('Y-m-d\\TH:i:s.u\\Z'),
+            ], $tokenId);
+            $lease = $heartbeat['offline_authorization'];
+            $this->assertTrue($heartbeat['authorized_for_collection']);
+            $this->assertSame($expiresAt->format('Y-m-d\\TH:i:s.u\\Z'), $lease['expires_at_utc']);
+
+            CarbonImmutable::setTestNow($expiresAt);
+            $expiredHeartbeat = $devices->heartbeat($context['user'], $device->fresh(), [
+                'activity_state' => 'system_active',
+                'client_time_utc' => $expiresAt->format('Y-m-d\\TH:i:s.u\\Z'),
+            ], $tokenId);
+            $this->assertSame('unknown', $expiredHeartbeat['work_state']);
+            $this->assertFalse($expiredHeartbeat['authorized_for_collection']);
+            $this->assertNull($expiredHeartbeat['offline_authorization']);
+
+            CarbonImmutable::setTestNow($expiresAt->addSeconds(5));
+            $acceptedId = (string) Str::uuid();
+            $coveredBatch = [
+                'attendance_session_id' => (int) $session->id,
+                'offline_lease' => $lease,
+                'intervals' => [[
+                    'client_event_uuid' => $acceptedId,
+                    'activity_state' => 'system_active',
+                    'started_at_utc' => $expiresAt->subSeconds(6)->format('Y-m-d\\TH:i:s.u\\Z'),
+                    'ended_at_utc' => $expiresAt->subSecond()->format('Y-m-d\\TH:i:s.u\\Z'),
+                ]],
+            ];
+            $accepted = app(DesktopActivitySyncService::class)->sync(
+                $context['user'], $device->fresh(), $coveredBatch, $tokenId,
+            );
+            $this->assertSame([$acceptedId], $accepted['accepted_event_uuids']);
+
+            $outsideApprovalBatch = $coveredBatch;
+            $outsideApprovalBatch['intervals'][0]['client_event_uuid'] = (string) Str::uuid();
+            $outsideApprovalBatch['intervals'][0]['started_at_utc'] = $expiresAt->subSeconds(2)->format('Y-m-d\\TH:i:s.u\\Z');
+            $outsideApprovalBatch['intervals'][0]['ended_at_utc'] = $expiresAt->addSeconds(3)->format('Y-m-d\\TH:i:s.u\\Z');
+            $this->assertThrowsValidation(fn () => app(DesktopActivitySyncService::class)->sync(
+                $context['user'], $device->fresh(), $outsideApprovalBatch, $tokenId,
+            ));
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_concurrent_desktop_activity_replay_is_serialized_and_persisted_once(): void
+    {
+        $context = $this->createContext();
+        $context['user']->forceFill([
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+        $this->grantWorkspace($context['user'], ['attendance.sessions.manage-own', 'desktop.devices.manage-own']);
+        $role = $context['user']->roles()->firstOrFail();
+        $now = CarbonImmutable::now('UTC');
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id,
+            'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id,
+            'work_date' => $now->setTimezone('Asia/Kolkata')->toDateString(),
+            'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id,
+            'employee_id' => $context['employee']->id,
+            'session_number' => 1,
+            'check_in_at_utc' => $now->subHour()->format('Y-m-d H:i:s.u'),
+            'check_in_source' => 'manual_entry',
+            'work_mode' => 'office',
+            'office_id' => $context['office']->id,
+        ]);
+        app(WorkModeService::class)->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
+
+        $devices = app(DesktopDeviceService::class);
+        $deviceUuid = (string) Str::uuid();
+        $enrollment = $devices->createEnrollment($context['user'], [
+            'client_device_uuid' => $deviceUuid,
+            'device_name' => 'Isolated desktop concurrency test',
+            'platform' => 'windows',
+            'app_version' => 'test',
+        ]);
+        $credential = $devices->consumeEnrollment($enrollment['pairing_code'], $deviceUuid);
+        $tokenParts = explode('|', $credential['access_token'], 2);
+        $this->assertSame(2, count($tokenParts));
+        $device = DesktopDevice::query()->findOrFail($credential['device_id']);
+        $tokenId = (int) ($tokenParts[0] ?? 0);
+        $heartbeat = $devices->heartbeat($context['user'], $device, [
+            'activity_state' => 'system_active',
+            'client_time_utc' => $now->format('Y-m-d\\TH:i:s.u\\Z'),
+        ], $tokenId);
+        $lease = $heartbeat['offline_authorization'];
+        $this->assertTrue($heartbeat['authorized_for_collection']);
+
+        $eventId = (string) Str::uuid();
+        $leaseStart = CarbonImmutable::parse($lease['issued_at_utc'])->utc();
+        $payload = [
+            'attendance_session_id' => (int) $session->id,
+            'offline_lease' => $lease,
+            'intervals' => [[
+                'client_event_uuid' => $eventId,
+                'activity_state' => 'system_active',
+                'started_at_utc' => $leaseStart->addSecond()->format('Y-m-d\\TH:i:s.u\\Z'),
+                'ended_at_utc' => $leaseStart->addSeconds(6)->format('Y-m-d\\TH:i:s.u\\Z'),
+            ]],
+        ];
+
+        $this->testConnection->commit();
+        $this->committedFixture = true;
+        $this->committedContext = [
+            'day_id' => $day->id,
+            'device_id' => $context['device']->id,
+            'desktop_device_ids' => [$device->id],
+            'employees' => [$context['employee']->id, $context['otherEmployee']->id],
+            'users' => [$context['user']->id, $context['otherUser']->id],
+            'shifts' => [$context['shift']->id],
+            'offices' => [$context['office']->id],
+            'designations' => [$context['designation']->id],
+            'departments' => [$context['department']->id],
+            'role_ids' => [$role->id],
+        ];
+
+        $gate = 'eev_desktop_sync_'.bin2hex(random_bytes(8));
+        $readyLocks = [$gate.'_worker_a', $gate.'_worker_b'];
+        $this->assertSame(1, (int) $this->testConnection->selectOne('SELECT GET_LOCK(?, 0) AS acquired', [$gate])->acquired);
+        $environment = [
+            'APP_ENV' => 'testing',
+            'DB_CONNECTION' => 'sqlite',
+            'DB_DATABASE' => ':memory:',
+            'DB_URL' => '',
+            'APP_KEY' => (string) getenv('APP_KEY'),
+            'ORG_TEST_DB_HOST' => (string) getenv('ORG_TEST_DB_HOST'),
+            'ORG_TEST_DB_PORT' => (string) getenv('ORG_TEST_DB_PORT'),
+            'ORG_TEST_DB_DATABASE' => (string) getenv('ORG_TEST_DB_DATABASE'),
+            'ORG_TEST_DB_USERNAME' => (string) getenv('ORG_TEST_DB_USERNAME'),
+            'ORG_TEST_DB_PASSWORD' => (string) getenv('ORG_TEST_DB_PASSWORD'),
+            'ORG_TEST_DB_SSL_CA' => (string) getenv('ORG_TEST_DB_SSL_CA'),
+            'TEST_DESKTOP_SYNC_USER_ID' => (string) $context['user']->id,
+            'TEST_DESKTOP_SYNC_DEVICE_ID' => (string) $device->id,
+            'TEST_DESKTOP_SYNC_TOKEN_ID' => (string) $tokenId,
+            'TEST_DESKTOP_SYNC_PAYLOAD' => json_encode($payload, JSON_THROW_ON_ERROR),
+            'TEST_DESKTOP_SYNC_GATE' => $gate,
+            'TEST_DESKTOP_SYNC_READY_LOCK' => '',
+        ];
+        $worker = <<<'PHP'
+            require 'vendor/autoload.php';
+            $app = require 'bootstrap/app.php';
+            $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+            if (getenv('APP_ENV') !== 'testing' || getenv('DB_CONNECTION') !== 'sqlite' || getenv('DB_DATABASE') !== ':memory:'
+                || getenv('DB_URL') !== '' || getenv('ORG_TEST_DB_HOST') !== '127.0.0.1'
+                || getenv('ORG_TEST_DB_PORT') !== '13318' || getenv('ORG_TEST_DB_DATABASE') !== 'eev_workforce_test'
+                || getenv('ORG_TEST_DB_USERNAME') !== 'eev_test_runner') {
+                exit(2);
+            }
+            $connection = config('database.connections.mysql');
+            $connection['url'] = null;
+            $connection['host'] = getenv('ORG_TEST_DB_HOST');
+            $connection['port'] = getenv('ORG_TEST_DB_PORT');
+            $connection['database'] = getenv('ORG_TEST_DB_DATABASE');
+            $connection['username'] = getenv('ORG_TEST_DB_USERNAME');
+            $connection['password'] = getenv('ORG_TEST_DB_PASSWORD');
+            $connection['unix_socket'] = '';
+            $connection['charset'] = 'utf8mb4';
+            $connection['collation'] = 'utf8mb4_unicode_ci';
+            $connection['timezone'] = '+00:00';
+            $connection['options'] = [PDO::MYSQL_ATTR_SSL_CA => getenv('ORG_TEST_DB_SSL_CA'), PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true];
+            config(['database.default' => 'desktop_sync_worker', 'database.connections.desktop_sync_worker' => $connection, 'cache.default' => 'array']);
+            Illuminate\Support\Facades\DB::purge('desktop_sync_worker');
+            $db = Illuminate\Support\Facades\DB::connection('desktop_sync_worker');
+            $identity = $db->selectOne('SELECT DATABASE() AS schema_name, CURRENT_USER() AS account_name');
+            $cipher = $db->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'");
+            if ($identity->schema_name !== 'eev_workforce_test' || $identity->account_name !== 'eev_test_runner@127.0.0.1' || empty($cipher->Value)) {
+                exit(3);
+            }
+            if ((int) $db->selectOne('SELECT GET_LOCK(?, 0) AS acquired', [getenv('TEST_DESKTOP_SYNC_READY_LOCK')])->acquired !== 1) {
+                exit(5);
+            }
+            while ($db->selectOne('SELECT IS_USED_LOCK(?) AS owner', [getenv('TEST_DESKTOP_SYNC_GATE')])->owner !== null) {
+                usleep(1000);
+            }
+            $db->selectOne('SELECT RELEASE_LOCK(?) AS released', [getenv('TEST_DESKTOP_SYNC_READY_LOCK')]);
+            try {
+                $payload = json_decode(getenv('TEST_DESKTOP_SYNC_PAYLOAD'), true, 512, JSON_THROW_ON_ERROR);
+                $result = app(App\Services\Desktop\DesktopActivitySyncService::class)->sync(
+                    App\Models\User::query()->findOrFail((int) getenv('TEST_DESKTOP_SYNC_USER_ID')),
+                    App\Models\DesktopDevice::query()->findOrFail((int) getenv('TEST_DESKTOP_SYNC_DEVICE_ID')),
+                    $payload,
+                    (int) getenv('TEST_DESKTOP_SYNC_TOKEN_ID'),
+                );
+                $eventId = $payload['intervals'][0]['client_event_uuid'];
+                echo in_array($eventId, $result['accepted_event_uuids'], true) ? 'ACCEPTED' : 'DUPLICATE';
+                fflush(STDOUT);
+            } catch (Throwable $exception) {
+                $diagnostic = get_class($exception);
+                if ($exception instanceof Illuminate\Validation\ValidationException) {
+                    $diagnostic .= ' fields='.implode(',', array_keys($exception->errors()));
+                }
+                fwrite(STDERR, $diagnostic);
+                exit(4);
+            }
+            PHP;
+
+        $processes = [];
+        $windowsEnvironment = [];
+        foreach (['SystemRoot', 'windir', 'Path', 'TEMP', 'TMP', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'ComSpec', 'PATHEXT', 'OS', 'PROCESSOR_ARCHITECTURE'] as $name) {
+            $value = getenv($name);
+            if ($value !== false) {
+                $windowsEnvironment[$name] = $value;
+            }
+        }
+
+        try {
+            foreach ($readyLocks as $index => $readyLock) {
+                $pipes = [];
+                $workerEnvironment = array_merge($windowsEnvironment, $environment);
+                $workerEnvironment['TEST_DESKTOP_SYNC_READY_LOCK'] = $readyLock;
+                $process = proc_open(
+                    [PHP_BINARY, '-r', $worker],
+                    [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                    $pipes,
+                    base_path(),
+                    $workerEnvironment,
+                );
+                $this->assertIsResource($process);
+                fclose($pipes[0]);
+                $processes[] = ['process' => $process, 'pipes' => $pipes, 'exit_code' => null];
+            }
+
+            $readyDeadline = microtime(true) + 15;
+            do {
+                $readyCount = 0;
+                foreach ($readyLocks as $readyLock) {
+                    $readyCount += $this->testConnection->selectOne('SELECT IS_USED_LOCK(?) AS owner', [$readyLock])->owner !== null ? 1 : 0;
+                }
+                if ($readyCount === count($readyLocks)) {
+                    break;
+                }
+                usleep(25000);
+            } while (microtime(true) < $readyDeadline);
+
+            if ($readyCount !== count($readyLocks)) {
+                $workerErrors = [];
+                foreach ($processes as &$entry) {
+                    $state = proc_get_status($entry['process']);
+                    if ($state['running']) {
+                        proc_terminate($entry['process']);
+                        $workerDeadline = microtime(true) + 2;
+                        do {
+                            usleep(10000);
+                            $state = proc_get_status($entry['process']);
+                        } while ($state['running'] && microtime(true) < $workerDeadline);
+                    }
+                    $entry['exit_code'] = $state['exitcode'];
+                    $stderr = stream_get_contents($entry['pipes'][2]);
+                    $diagnostic = 'none';
+                    if (preg_match('/Uncaught\s+([A-Za-z0-9_\\\\]+)/', $stderr, $match) === 1) {
+                        $diagnostic = $match[1];
+                    } elseif (preg_match('/(Parse error|Fatal error)/', $stderr, $match) === 1) {
+                        $diagnostic = $match[1];
+                    }
+                    if (preg_match('/SQLSTATE\[([A-Z0-9]+)\]\s+\[(\d+)\]/', $stderr, $match) === 1) {
+                        $diagnostic .= ' sqlstate='.$match[1].' errno='.$match[2];
+                    }
+                    $workerErrors[] = 'worker_exit='.$entry['exit_code'].'; diagnostic='.$diagnostic;
+                }
+                unset($entry);
+                $this->fail('Both isolated desktop workers did not complete TLS-verified readiness.'.($workerErrors === [] ? '' : ' Worker diagnostics: '.implode('; ', $workerErrors)));
+            }
+            $eventEnd = CarbonImmutable::parse($payload['intervals'][0]['ended_at_utc'])->utc();
+            $remainingMicroseconds = $eventEnd->getPreciseTimestamp(6) - CarbonImmutable::now('UTC')->getPreciseTimestamp(6) + 100_000;
+            if ($remainingMicroseconds > 0) {
+                usleep((int) $remainingMicroseconds);
+            }
+            $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+
+            $workerDeadline = microtime(true) + 30;
+            do {
+                $running = false;
+                foreach ($processes as &$entry) {
+                    $state = proc_get_status($entry['process']);
+                    if ($state['running']) {
+                        $running = true;
+                    } else {
+                        $entry['exit_code'] = $state['exitcode'];
+                    }
+                }
+                unset($entry);
+                if (! $running) {
+                    break;
+                }
+                usleep(25000);
+            } while (microtime(true) < $workerDeadline);
+
+            $outcomes = [];
+            foreach ($processes as &$entry) {
+                if ($entry['exit_code'] === null) {
+                    proc_terminate($entry['process']);
+                    $entry['exit_code'] = proc_get_status($entry['process'])['exitcode'];
+                }
+                $outcomes[] = trim(stream_get_contents($entry['pipes'][1]));
+                $stderr = stream_get_contents($entry['pipes'][2]);
+                fclose($entry['pipes'][1]);
+                fclose($entry['pipes'][2]);
+                $closeCode = proc_close($entry['process']);
+                $this->assertSame('', $stderr, 'A desktop replay worker emitted an error.');
+                $this->assertSame(0, $entry['exit_code'] >= 0 ? $entry['exit_code'] : $closeCode, 'A desktop replay worker failed or timed out.');
+            }
+            unset($entry);
+            $processes = [];
+            sort($outcomes);
+            $this->assertSame(['ACCEPTED', 'DUPLICATE'], $outcomes);
+            $this->assertSame(1, $this->testConnection->table('desktop_activity_intervals')->where('client_event_uuid', $eventId)->count());
+        } finally {
+            $this->testConnection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$gate]);
+            foreach ($processes as $entry) {
+                $process = $entry['process'];
+                $pipes = $entry['pipes'];
+                if (is_resource($process)) {
+                    $state = proc_get_status($process);
+                    if ($state['running']) {
+                        proc_terminate($process);
+                    }
+                    foreach (array_slice($pipes, 1) as $pipe) {
+                        if (is_resource($pipe)) {
+                            fclose($pipe);
+                        }
+                    }
+                    proc_close($process);
+                }
+            }
+        }
+    }
+
+    private function authenticateForApi(User $user): void
+    {
+        Auth::forgetGuards();
+        $role = $user->roles()->where('roles.guard_name', 'web')->firstOrFail();
+        $this->selectWorkspaceForTest($user, (string) $role->name);
+        Sanctum::actingAs($user, [], 'web');
+    }
+
     private function createContext(): array
     {
-        $department = Department::query()->create(['code' => $this->code('DEP'), 'name' => 'Attendance test department']);
+        $departmentCode = $this->code('DEP');
+        $department = Department::query()->create(['code' => $departmentCode, 'name' => 'Attendance test department '.$departmentCode]);
         $designation = Designation::query()->create(['department_id' => $department->id, 'code' => $this->code('DSG'), 'name' => 'Attendance test designation']);
-        $office = Office::query()->create(['code' => $this->code('OFF'), 'name' => 'Attendance test office']);
+        $office = Office::query()->create([
+            'code' => $this->code('OFF'), 'name' => 'Attendance test office',
+            'latitude' => 12.9716, 'longitude' => 77.5946, 'geofence_radius_meters' => 250,
+        ]);
         $user = $this->createUser('owner');
         $employee = $this->createEmployee($user, $designation, $office);
         $shift = Shift::query()->create([

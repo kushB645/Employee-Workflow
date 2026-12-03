@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EEV Work Mode Companion</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">EEV Workforce</p>
+      <h1>Work mode companion</h1>
+      <p class="intro">Transparent Windows input-activity classification during server-authorized System Work. No keystrokes, screenshots, clipboard, browser or document contents are collected.</p>
+    </header>
+
+    <section class="notice" aria-live="polite">
+      <strong>Employee transparency</strong>
+      <p>This companion reports only whether Windows observed recent input. It does not measure productivity. Activity is not collected during breaks, Non-System Work or outside a short server-issued authorization window.</p>
+    </section>
+
+    <section class="status-card" aria-labelledby="status-heading">
+      <div>
+        <p class="eyebrow">Tracking status</p>
+        <h2 id="status-heading">Not connected</h2>
+        <p id="status-detail">Pair this device with your existing HRMS account.</p>
+        <p id="status-message" class="hint" aria-live="polite"></p>
+      </div>
+      <span id="state-pill" class="pill">Paused</span>
+    </section>
+
+    <section id="pairing" class="settings" aria-labelledby="pairing-heading">
+      <h2 id="pairing-heading">Secure device pairing</h2>
+      <p class="hint">First create a desktop enrollment in the HRMS using the device ID below. Enter its short-lived, single-use pairing code here. The access token is encrypted by Windows and never shown to the renderer.</p>
+      <label>Device ID for HRMS enrollment <code id="device-uuid">Loading…</code></label>
+      <label>Single-use pairing code<input id="pairing-code" type="password" inputmode="text" autocomplete="off" maxlength="64" spellcheck="false"></label>
+      <button id="pair-device" type="button">Pair device</button>
+      <p id="encryption-warning" class="error" hidden>Windows credential encryption is unavailable. Pairing is disabled.</p>
+    </section>
+
+    <section id="device-controls" class="settings" aria-label="Device controls" hidden>
+      <h2>Connected desktop</h2>
+      <p>Device ID: <code id="paired-device-id"></code></p>
+      <div class="controls">
+        <button id="pause-collection" type="button" class="secondary">Pause collection</button>
+        <button id="revoke-device" type="button" class="danger">Revoke device</button>
+      </div>
+    </section>
+
+    <section class="settings" aria-labelledby="settings-heading">
+      <h2 id="settings-heading">Activity threshold</h2>
+      <div class="setting-grid">
+        <label>Idle threshold (seconds)<input id="idle-threshold" type="number" min="60" max="7200" step="30" value="300"></label>
+        <label>Sampling interval (seconds)<input id="sample-interval" type="number" min="2" max="60" step="1" value="5"></label>
+      </div>
+      <button id="save-settings" type="button" class="secondary">Save settings</button>
+      <p class="hint">“Active” means Windows reported recent system input. It is not a productivity score.</p>
+    </section>
+
+    <section class="history" aria-labelledby="history-heading">
+      <h2 id="history-heading">Local activity history</h2>
+      <p class="hint">Pending records stay on this computer during connection failures. They are retained locally after acknowledgement. Earlier demo records are preserved but are not eligible for server synchronization.</p>
+      <div class="table-wrap"><table><thead><tr><th>Classification</th><th>Started (UTC)</th><th>Duration</th><th>Sync</th></tr></thead><tbody id="intervals"><tr><td colspan="4">No local intervals recorded.</td></tr></tbody></table></div>
+    </section>
+    <p id="error" role="alert" class="error" hidden></p>
+  </main>
+  <script src="renderer.js"></script>
+</body>
+</html>

@@ -4,15 +4,74 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\AttendanceDay;
+use App\Models\Employee;
 use App\Models\User;
 use App\Services\Attendance\AttendanceAuthorization;
 use App\Services\Attendance\AttendanceQueryService;
+use App\Services\Employees\EmployeeOfficeAssignmentResolver;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class AttendanceQueryController extends Controller
 {
+    public function locationEvents(Request $request, string $employee, AttendanceAuthorization $authorization): JsonResponse
+    {
+        $actor = $this->actor($request);
+        $record = Employee::query()->whereKey((int) $employee)->firstOrFail();
+        $authorization->assertCanViewActivityEmployee($actor, $record);
+        $filters = $request->validate([
+            'from' => ['required', 'date_format:Y-m-d'],
+            'to' => ['required', 'date_format:Y-m-d', 'after_or_equal:from'],
+            'per_page' => ['sometimes', 'integer', 'min:1', 'max:100'],
+        ]);
+        abort_if((new \DateTimeImmutable($filters['from']))->diff(new \DateTimeImmutable($filters['to']))->days > 31, 422);
+        $officeSql = app(EmployeeOfficeAssignmentResolver::class)->officeIdSql('employees', 'locations.captured_at_utc');
+        $page = DB::table('attendance_location_records as locations')
+            ->leftJoin('attendance_sessions as sessions', 'sessions.id', '=', 'locations.attendance_session_id')
+            ->join('employees', 'employees.id', '=', 'locations.employee_id')
+            ->leftJoin('offices as sites', DB::raw('sites.id'), '=', DB::raw("COALESCE(sessions.office_id, {$officeSql})"))
+            ->where('locations.employee_id', $record->getKey())
+            ->where('locations.captured_at_utc', '>=', $filters['from'].' 00:00:00')
+            ->where('locations.captured_at_utc', '<', (new \DateTimeImmutable($filters['to']))->modify('+1 day')->format('Y-m-d').' 00:00:00')
+            ->select('locations.id', 'locations.event_type', 'locations.verification_status',
+                'locations.approved_work_location_id', 'locations.accuracy_meters', 'locations.latitude', 'locations.longitude',
+                'locations.captured_at_utc', DB::raw('COALESCE(sessions.office_id, sites.id) AS office_id'),
+                'sites.latitude as office_latitude', 'sites.longitude as office_longitude', 'sites.geofence_radius_meters')
+            ->orderByDesc('locations.captured_at_utc')->orderByDesc('locations.id')
+            ->paginate((int) ($filters['per_page'] ?? 20));
+        $rows = collect($page->items())->map(function (object $row): array {
+            $latitude = $row->latitude === null ? null : (float) $row->latitude;
+            $longitude = $row->longitude === null ? null : (float) $row->longitude;
+            $officeLatitude = $row->office_latitude === null ? null : (float) $row->office_latitude;
+            $officeLongitude = $row->office_longitude === null ? null : (float) $row->office_longitude;
+            $distance = null;
+            if ($latitude !== null && $longitude !== null && $officeLatitude !== null && $officeLongitude !== null) {
+                $latDelta = deg2rad($officeLatitude - $latitude);
+                $lonDelta = deg2rad($officeLongitude - $longitude);
+                $a = sin($latDelta / 2) ** 2 + cos(deg2rad($latitude)) * cos(deg2rad($officeLatitude)) * sin($lonDelta / 2) ** 2;
+                $distance = round(6371008.8 * 2 * atan2(sqrt($a), sqrt(max(0, 1 - $a))), 2);
+            }
+
+            return [
+                'id' => (int) $row->id,
+                'event_type' => $row->event_type,
+                'verification_status' => $row->verification_status,
+                'office_id' => $row->office_id === null ? null : (int) $row->office_id,
+                'approved_work_location_id' => $row->approved_work_location_id === null ? null : (int) $row->approved_work_location_id,
+                'distance_meters' => $distance,
+                'accuracy_meters' => $row->accuracy_meters === null ? null : (float) $row->accuracy_meters,
+                'geofence_radius_meters' => $row->geofence_radius_meters === null ? null : (int) $row->geofence_radius_meters,
+                'captured_at_utc' => $row->captured_at_utc,
+            ];
+        })->all();
+
+        return response()->json(['data' => $rows, 'meta' => [
+            'current_page' => $page->currentPage(), 'per_page' => $page->perPage(), 'total' => $page->total(),
+        ]]);
+    }
+
     public function ownHistory(Request $request, AttendanceAuthorization $authorization, AttendanceQueryService $queries): JsonResponse
     {
         $actor = $this->actor($request);

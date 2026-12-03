@@ -8,9 +8,13 @@ use App\Models\Office;
 use App\Models\Team;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\ValidationException;
+use Laravel\Fortify\Contracts\TwoFactorAuthenticationProvider;
+use Laravel\Fortify\Fortify;
 
 class OrganizationCatalogService
 {
@@ -21,6 +25,7 @@ class OrganizationCatalogService
 
         return DB::transaction(function () use ($resource, $modelClass, $attributes, $actor): Model {
             Gate::forUser($actor)->authorize('create', $modelClass);
+            $changeReason = $this->authorizeGeofenceMutation($resource, $attributes, $actor);
             $this->assertActiveReferences($resource, $attributes);
 
             $model = new $modelClass($attributes);
@@ -32,7 +37,7 @@ class OrganizationCatalogService
                 $resource,
                 (int) $model->getKey(),
                 null,
-                $this->state($model),
+                $this->stateWithReason($model, $changeReason),
             );
 
             return $model->refresh();
@@ -47,6 +52,7 @@ class OrganizationCatalogService
         return DB::transaction(function () use ($resource, $modelClass, $id, $attributes, $actor): Model {
             $model = $modelClass::query()->whereKey($id)->lockForUpdate()->firstOrFail();
             Gate::forUser($actor)->authorize('update', $model);
+            $changeReason = $this->authorizeGeofenceMutation($resource, $attributes, $actor);
             $this->assertActiveReferences($resource, array_merge($model->getAttributes(), $attributes));
 
             if (($attributes['status'] ?? null) === 'inactive' && $model->status === 'active') {
@@ -63,7 +69,7 @@ class OrganizationCatalogService
                 $resource,
                 $id,
                 $before,
-                $this->state($model),
+                $this->stateWithReason($model, $changeReason),
             );
 
             return $model->refresh();
@@ -77,6 +83,7 @@ class OrganizationCatalogService
         return DB::transaction(function () use ($resource, $modelClass, $id, $actor): Model {
             $model = $modelClass::query()->whereKey($id)->lockForUpdate()->firstOrFail();
             Gate::forUser($actor)->authorize('archive', $model);
+            $changeReason = $this->authorizeGeofenceMutation($resource, [], $actor, true);
             $this->assertNoActiveDependents($resource, $id);
 
             $before = $this->state($model);
@@ -90,7 +97,7 @@ class OrganizationCatalogService
                 $resource,
                 $id,
                 $before,
-                $this->state($model),
+                $this->stateWithReason($model, $changeReason),
             );
 
             return $model;
@@ -142,6 +149,7 @@ class OrganizationCatalogService
     private function assertNoActiveDependents(string $resource, int $id): void
     {
         $now = now('UTC');
+        $effectiveOfficeSql = app(EmployeeOfficeAssignmentResolver::class)->officeIdSql('employees', 'UTC_TIMESTAMP(6)');
 
         $hasDependents = match ($resource) {
             'departments' => DB::table('designations')->where('department_id', $id)->where('status', 'active')->whereNull('deleted_at')->exists()
@@ -150,7 +158,11 @@ class OrganizationCatalogService
                     ->where('designations.department_id', $id)->where('employees.status', 'active')
                     ->whereNull('employees.archived_at')->whereNull('employees.employment_ended_at')->exists(),
             'designations' => DB::table('employees')->where('designation_id', $id)->where('status', 'active')->whereNull('archived_at')->whereNull('employment_ended_at')->exists(),
-            'offices' => DB::table('employees')->where('office_id', $id)->where('status', 'active')->whereNull('archived_at')->whereNull('employment_ended_at')->exists()
+            'offices' => DB::table('employees')->whereRaw("{$effectiveOfficeSql} = ?", [$id])
+                ->where('status', 'active')->whereNull('archived_at')->whereNull('employment_ended_at')->exists()
+                || DB::table('employee_office_assignments')
+                    ->where('office_id', $id)->whereIn('status', ['active', 'scheduled'])
+                    ->where(fn ($query) => $query->whereNull('effective_to_utc')->orWhere('effective_to_utc', '>', now('UTC')))->exists()
                 || DB::table('teams')->where('office_id', $id)->where('status', 'active')->whereNull('deleted_at')->exists(),
             'teams' => DB::table('team_members')
                 ->where('team_id', $id)
@@ -178,7 +190,80 @@ class OrganizationCatalogService
     private function state(Model $model): array
     {
         return $model->only(array_values(array_filter([
-            'id', 'department_id', 'office_id', 'code', 'name', 'city', 'state', 'country_code', 'status', 'deleted_at',
+            'id', 'department_id', 'office_id', 'code', 'name', 'address_line_1', 'address_line_2',
+            'city', 'state', 'postal_code', 'country_code', 'latitude', 'longitude',
+            'geofence_radius_meters', 'status', 'deleted_at',
         ], static fn (string $key): bool => array_key_exists($key, $model->getAttributes()))));
+    }
+
+    /** Enforces Admin workspace, recent credential proof and reason for any geofence-affecting change. */
+    private function authorizeGeofenceMutation(string $resource, array $attributes, User $actor, bool $archiving = false): ?string
+    {
+        if ($resource !== 'offices' || (! $archiving && array_intersect(
+            ['latitude', 'longitude', 'geofence_radius_meters', 'status'], array_keys($attributes),
+        ) === [])) {
+            return null;
+        }
+
+        abort_unless(app(WorkspaceContext::class)->activeRoleName($actor) === 'Admin'
+            && app(EmployeeScopedAuthorization::class)->hasPermission($actor, 'organization.offices.geofence.manage'), 403);
+
+        $request = app('request');
+        $rules = [
+            'current_password' => ['required', 'string', 'max:1024'],
+            'change_reason' => ['required', 'string', 'min:10', 'max:500', 'not_regex:/\A\s*\z/u'],
+        ];
+        $currentActor = User::query()->whereKey($actor->getKey())->sharedLock()->firstOrFail();
+        $requiresMfa = $currentActor->hasEnabledTwoFactorAuthentication();
+        if ($requiresMfa) {
+            $rules['mfa_code'] = ['required', 'digits:6'];
+        }
+        $proof = $request->validate($rules);
+
+        if (! Hash::check($proof['current_password'], $currentActor->password)) {
+            throw ValidationException::withMessages(['current_password' => 'The current password is incorrect.']);
+        }
+
+        $reason = trim($proof['change_reason']);
+        if (mb_strlen($reason) < 10) {
+            throw ValidationException::withMessages(['change_reason' => 'Provide a meaningful reason of at least 10 characters.']);
+        }
+
+        if ($requiresMfa) {
+            try {
+                $secret = Fortify::currentEncrypter()->decrypt($currentActor->two_factor_secret);
+                $valid = app(TwoFactorAuthenticationProvider::class)->verify($secret, $proof['mfa_code']);
+            } catch (\Throwable) {
+                $valid = false;
+            }
+            if (! $valid) {
+                throw ValidationException::withMessages(['mfa_code' => 'The MFA proof is invalid.']);
+            }
+
+            try {
+                $replayKey = 'security:office-geofence-reauth:'.$currentActor->getKey().':'
+                    .hash('sha256', $proof['mfa_code']);
+                if (! Cache::add($replayKey, true, 90)) {
+                    throw ValidationException::withMessages(['mfa_code' => 'This MFA proof has already been used.']);
+                }
+            } catch (ValidationException $exception) {
+                throw $exception;
+            } catch (\Throwable) {
+                abort(503, 'Secure re-authentication is temporarily unavailable.');
+            }
+        }
+
+        return $reason;
+    }
+
+    /** @return array<string, mixed> */
+    private function stateWithReason(Model $model, ?string $reason): array
+    {
+        $state = $this->state($model);
+        if ($reason !== null) {
+            $state['change_reason'] = $reason;
+        }
+
+        return $state;
     }
 }

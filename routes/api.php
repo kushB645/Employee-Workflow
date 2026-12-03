@@ -4,17 +4,28 @@ use App\Http\Controllers\Api\V1\AttendanceCorrectionController;
 use App\Http\Controllers\Api\V1\AttendanceQueryController;
 use App\Http\Controllers\Api\V1\AttendanceReconciliationController;
 use App\Http\Controllers\Api\V1\AttendanceSessionController;
+use App\Http\Controllers\Api\V1\AttendanceWorkSummaryController;
 use App\Http\Controllers\Api\V1\BiometricDeviceIngestionController;
 use App\Http\Controllers\Api\V1\BiometricManagementController;
+use App\Http\Controllers\Api\V1\CentralApprovalController;
+use App\Http\Controllers\Api\V1\DesktopActivityController;
+use App\Http\Controllers\Api\V1\DesktopDeviceController;
+use App\Http\Controllers\Api\V1\DesktopPresenceController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationActivationController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationController;
+use App\Http\Controllers\Api\V1\EmployeeOfficeAssignmentController;
 use App\Http\Controllers\Api\V1\EmployeeWfhRequestController;
 use App\Http\Controllers\Api\V1\MeController;
 use App\Http\Controllers\Api\V1\MfaController;
+use App\Http\Controllers\Api\V1\NotificationController;
 use App\Http\Controllers\Api\V1\OrganizationCatalogController;
 use App\Http\Controllers\Api\V1\OrganizationStructureController;
+use App\Http\Controllers\Api\V1\OvertimeRequestController;
 use App\Http\Controllers\Api\V1\ShiftScheduleController;
+use App\Http\Controllers\Api\V1\WorkModeController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
+use App\Http\Middleware\AuthenticateDesktopDevice;
+use App\Http\Middleware\RequireDesktopTls;
 use Illuminate\Support\Facades\Route;
 
 Route::post('/v1/invitations/activate', [EmployeeInvitationActivationController::class, 'store'])
@@ -25,10 +36,53 @@ Route::post('/v1/device-ingestion/biometric/batches', [BiometricDeviceIngestionC
     ->middleware('biometric.device')
     ->name('api.v1.device-ingestion.biometric.batches.store');
 
+Route::post('/v1/desktop/enrollments/consume', [DesktopDeviceController::class, 'consume'])
+    ->middleware([RequireDesktopTls::class, 'throttle:6,1'])
+    ->name('api.v1.desktop.enrollments.consume');
+
+Route::prefix('v1/desktop')
+    ->middleware([RequireDesktopTls::class, 'auth:sanctum', AuthenticateDesktopDevice::class])
+    ->group(function (): void {
+        Route::get('/me', [DesktopDeviceController::class, 'status'])->name('api.v1.desktop.me');
+        Route::post('/heartbeat', [DesktopDeviceController::class, 'heartbeat'])->middleware('throttle:90,1')->name('api.v1.desktop.heartbeat');
+        Route::post('/activity-batches', [DesktopActivityController::class, 'sync'])->middleware('throttle:30,1')->name('api.v1.desktop.activity-batches.sync');
+        Route::post('/device/credentials/rotate', [DesktopDeviceController::class, 'rotate'])->middleware('throttle:5,1')->name('api.v1.desktop.device.credentials.rotate');
+        Route::post('/device/revoke', [DesktopDeviceController::class, 'revokeCurrent'])->middleware('throttle:5,1')->name('api.v1.desktop.device.revoke');
+    });
+
 Route::prefix('v1')
     ->middleware(['auth:sanctum', 'account.eligible', 'workspace.context'])
     ->group(function (): void {
         Route::get('/me', MeController::class)->name('api.v1.me');
+
+        Route::get('/notifications', [NotificationController::class, 'index'])->name('api.v1.notifications.index');
+        Route::get('/notifications/counts', [NotificationController::class, 'counts'])->name('api.v1.notifications.counts');
+        Route::post('/notifications/{id}/read', [NotificationController::class, 'markRead'])
+            ->middleware('throttle:60,1')->name('api.v1.notifications.read');
+
+        Route::get('/approvals', [CentralApprovalController::class, 'index'])->name('api.v1.approvals.index');
+        Route::get('/approvals/counts', [CentralApprovalController::class, 'counts'])->name('api.v1.approvals.counts');
+        Route::get('/approvals/{category}/{id}', [CentralApprovalController::class, 'show'])
+            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction'])->whereNumber('id')->name('api.v1.approvals.show');
+        Route::post('/approvals/{category}/{id}/decision', [CentralApprovalController::class, 'decide'])
+            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction'])->whereNumber('id')
+            ->middleware('throttle:20,1')->name('api.v1.approvals.decide');
+
+        Route::get('/employees/{employee}/office-assignments', [EmployeeOfficeAssignmentController::class, 'index'])
+            ->whereNumber('employee')->name('api.v1.employees.office-assignments.index');
+        Route::post('/employees/{employee}/office-assignments', [EmployeeOfficeAssignmentController::class, 'store'])
+            ->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.employees.office-assignments.store');
+        Route::post('/employees/{employee}/office-assignments/{assignment}/cancel', [EmployeeOfficeAssignmentController::class, 'cancel'])
+            ->whereNumber('employee')->whereNumber('assignment')->middleware('throttle:10,1')->name('api.v1.employees.office-assignments.cancel');
+
+        Route::post('/desktop/enrollments', [DesktopDeviceController::class, 'enroll'])
+            ->middleware([RequireDesktopTls::class, 'throttle:5,1'])->name('api.v1.desktop.enrollments.store');
+        Route::get('/desktop/devices', [DesktopDeviceController::class, 'index'])
+            ->middleware(RequireDesktopTls::class)->name('api.v1.desktop.devices.index');
+        Route::post('/desktop/devices/{device}/revoke', [DesktopDeviceController::class, 'revoke'])
+            ->whereNumber('device')->middleware([RequireDesktopTls::class, 'throttle:10,1'])->name('api.v1.desktop.devices.revoke');
+        Route::get('/desktop/presence', [DesktopPresenceController::class, 'index'])
+            ->middleware([RequireDesktopTls::class, 'throttle:30,1'])->name('api.v1.desktop.presence.index');
 
         Route::post('/attendance/work-sessions', [AttendanceSessionController::class, 'start'])
             ->middleware('throttle:10,1')->name('api.v1.attendance.sessions.start');
@@ -39,12 +93,39 @@ Route::prefix('v1')
         Route::post('/attendance/work-sessions/{session}/breaks/{break}/end', [AttendanceSessionController::class, 'endBreak'])
             ->whereNumber('session')->whereNumber('break')->middleware('throttle:10,1')->name('api.v1.attendance.breaks.end');
 
+        Route::get('/attendance/work-sessions/{session}/work-mode', [WorkModeController::class, 'current'])
+            ->whereNumber('session')->name('api.v1.attendance.work-mode.current');
+        Route::post('/attendance/work-sessions/{session}/work-mode', [WorkModeController::class, 'switch'])
+            ->whereNumber('session')->middleware('throttle:20,1')->name('api.v1.attendance.work-mode.switch');
+        Route::get('/attendance/me/work-modes', [WorkModeController::class, 'ownHistory'])
+            ->name('api.v1.attendance.me.work-modes');
+        Route::get('/attendance/employees/{employee}/work-modes', [WorkModeController::class, 'employeeHistory'])
+            ->whereNumber('employee')->name('api.v1.attendance.employees.work-modes');
+        Route::get('/attendance/me/days/{date}/work-mode-summary', [WorkModeController::class, 'ownSummary'])
+            ->name('api.v1.attendance.me.work-mode-summary');
+        Route::get('/attendance/employees/{employee}/days/{date}/work-mode-summary', [WorkModeController::class, 'employeeSummary'])
+            ->whereNumber('employee')->name('api.v1.attendance.employees.work-mode-summary');
+        Route::get('/attendance/me/activity-report', [WorkModeController::class, 'ownActivityReport'])
+            ->name('api.v1.attendance.me.activity-report');
+        Route::get('/attendance/employees/{employee}/activity-report', [WorkModeController::class, 'employeeActivityReport'])
+            ->whereNumber('employee')->name('api.v1.attendance.employees.activity-report');
+        Route::get('/attendance/employees/{employee}/activity-export', [WorkModeController::class, 'employeeActivityExport'])
+            ->whereNumber('employee')->middleware('throttle:5,1')->name('api.v1.attendance.employees.activity-export');
+        Route::get('/attendance/me/days/{date}/work-summary', [AttendanceWorkSummaryController::class, 'own'])
+            ->name('api.v1.attendance.me.work-summary');
+        Route::post('/attendance/me/days/{date}/work-summary', [AttendanceWorkSummaryController::class, 'submit'])
+            ->middleware('throttle:10,1')->name('api.v1.attendance.me.work-summary.submit');
+        Route::get('/attendance/employees/{employee}/days/{date}/work-summary', [AttendanceWorkSummaryController::class, 'employee'])
+            ->whereNumber('employee')->name('api.v1.attendance.employees.work-summary');
+
         Route::get('/attendance/me/days', [AttendanceQueryController::class, 'ownHistory'])->name('api.v1.attendance.me.days');
         Route::get('/attendance/me/summary', [AttendanceQueryController::class, 'ownSummary'])->name('api.v1.attendance.me.summary');
         Route::get('/attendance/employees/{employee}/days', [AttendanceQueryController::class, 'history'])
             ->whereNumber('employee')->name('api.v1.attendance.employees.days');
         Route::get('/attendance/employees/{employee}/summary', [AttendanceQueryController::class, 'summary'])
             ->whereNumber('employee')->name('api.v1.attendance.employees.summary');
+        Route::get('/attendance/employees/{employee}/location-events', [AttendanceQueryController::class, 'locationEvents'])
+            ->whereNumber('employee')->name('api.v1.attendance.employees.location-events');
         Route::get('/attendance/employees/{employee}/export', [AttendanceQueryController::class, 'export'])
             ->whereNumber('employee')->middleware('throttle:5,1')->name('api.v1.attendance.employees.export');
 
@@ -58,6 +139,16 @@ Route::prefix('v1')
             ->whereNumber('correction')->middleware('throttle:20,1')->name('api.v1.attendance.corrections.decide');
         Route::post('/attendance/days/{day}/reconcile', [AttendanceReconciliationController::class, 'store'])
             ->whereNumber('day')->middleware('throttle:10,1')->name('api.v1.attendance.days.reconcile');
+
+        Route::get('/overtime/me/requests', [OvertimeRequestController::class, 'own'])->name('api.v1.overtime.me.requests');
+        Route::post('/overtime/requests', [OvertimeRequestController::class, 'store'])
+            ->middleware('throttle:10,1')->name('api.v1.overtime.requests.store');
+        Route::get('/overtime/requests/review-queue', [OvertimeRequestController::class, 'reviewQueue'])
+            ->name('api.v1.overtime.requests.review-queue');
+        Route::post('/overtime/requests/{overtimeRequest}/decision', [OvertimeRequestController::class, 'decide'])
+            ->whereNumber('overtimeRequest')->middleware('throttle:20,1')->name('api.v1.overtime.requests.decide');
+        Route::post('/overtime/requests/{overtimeRequest}/cancel', [OvertimeRequestController::class, 'cancel'])
+            ->whereNumber('overtimeRequest')->middleware('throttle:10,1')->name('api.v1.overtime.requests.cancel');
 
         Route::get('/me/workspaces', [WorkspaceController::class, 'index'])->name('api.v1.me.workspaces');
         Route::get('/me/workspace', [WorkspaceController::class, 'active'])->name('api.v1.me.workspace.active');

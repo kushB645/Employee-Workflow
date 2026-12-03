@@ -69,6 +69,9 @@ class EmployeeInvitationService
             $invitation->status = 'pending';
             $invitation->save();
             $this->recordAudit($currentIssuer->id, 'invitation.issued', $invitation->id, null, ['status' => 'pending']);
+            app(NotificationPublisher::class)->publish((int) $currentIssuer->id, 'invitation.issued', 'onboarding',
+                'employee_invitation', (int) $invitation->id, 'Invitation issued',
+                'An employee invitation was issued. It expires at '.$expiry->toIso8601String().'.');
 
             return ['invitation' => $invitation, 'token' => $token];
         }, 3);
@@ -157,6 +160,8 @@ class EmployeeInvitationService
             $invitation->accepted_at = $now;
             $invitation->save();
             $this->recordAudit($user->id, 'invitation.accepted', $invitation->id, ['status' => 'pending'], ['status' => 'accepted']);
+            app(NotificationPublisher::class)->publish((int) $invitation->issued_by_user_id, 'invitation.accepted', 'onboarding',
+                'employee_invitation', (int) $invitation->id, 'Invitation accepted', 'An employee accepted the invitation.');
 
             return $invitation->refresh();
         }, 3);

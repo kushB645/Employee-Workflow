@@ -7,6 +7,7 @@ use App\Models\Designation;
 use App\Models\Employee;
 use App\Models\Office;
 use App\Models\User;
+use App\Services\Employees\SystemAccessSessionService;
 use App\Services\Employees\WfhEligibilityResolver;
 use App\Services\Employees\WorkspaceContext;
 use Carbon\CarbonImmutable;
@@ -887,6 +888,30 @@ class AuthenticationApiTest extends TestCase
         $this->assertNull($audit->reason);
     }
 
+    public function test_login_enforces_assigned_office_boundary_and_rejects_replayed_location(): void
+    {
+        [$user, $password] = $this->createActiveEmployee();
+        $credentials = ['email' => $user->email, 'password' => $password];
+        $reading = ['latitude' => 19.076, 'longitude' => 72.8777, 'accuracy_meters' => 20,
+            'captured_at' => CarbonImmutable::now('UTC')->toIso8601String()];
+        Office::query()->whereKey($user->employee->office_id)->update(['geofence_radius_meters' => 20]);
+        parent::postJson('/login', $credentials + ['location' => $reading])->assertOk();
+        $this->assertSame('verified', DB::table('attendance_location_records')->where('event_type', 'login')->value('verification_status'));
+        $this->assertSame(hash('sha256', session()->getId()), DB::table('system_access_sessions')->value('session_fingerprint'));
+        $logoutEvent = HttpRequest::create('/logout', 'POST');
+        $logoutEvent->setLaravelSession($this->app['session']->driver());
+        app(SystemAccessSessionService::class)->recordLogout($user, $logoutEvent);
+        $this->postJson('/logout')->assertOk();
+        $this->assertSame('closed', DB::table('system_access_sessions')->value('status'));
+        $this->assertSame('not_provided', DB::table('attendance_location_records')->where('event_type', 'logout')->value('verification_status'));
+        parent::postJson('/login', $credentials + ['location' => $reading])
+            ->assertUnprocessable()->assertJsonPath('code', 'location_invalid');
+        $this->assertGuest('web');
+        parent::postJson('/login', $credentials + ['location' => array_replace($reading, [
+            'latitude' => 19.08, 'captured_at' => CarbonImmutable::now('UTC')->toIso8601String(),
+        ])])->assertUnprocessable()->assertJsonPath('code', 'location_invalid');
+    }
+
     public function test_missing_or_invalid_location_never_creates_a_session(): void
     {
         [$user, $password] = $this->createActiveEmployee();
@@ -1389,6 +1414,9 @@ class AuthenticationApiTest extends TestCase
             $table->id();
             $table->string('code')->unique();
             $table->string('name');
+            $table->decimal('latitude', 10, 7)->nullable();
+            $table->decimal('longitude', 10, 7)->nullable();
+            $table->unsignedInteger('geofence_radius_meters')->nullable();
             $table->string('status')->default('active');
             $table->timestamps();
             $table->softDeletes();
@@ -1405,6 +1433,16 @@ class AuthenticationApiTest extends TestCase
             $table->string('status')->default('active');
             $table->timestamp('archived_at')->nullable();
             $table->timestamps();
+        });
+
+        Schema::create('employee_office_assignments', function (Blueprint $table): void {
+            $table->id();
+            $table->foreignId('employee_id');
+            $table->foreignId('office_id');
+            $table->foreignId('assigned_by_user_id');
+            $table->string('status');
+            $table->dateTime('effective_from_utc', 6);
+            $table->dateTime('effective_to_utc', 6)->nullable();
         });
 
         Schema::create('reporting_relationships', function (Blueprint $table): void {
@@ -1477,6 +1515,9 @@ class AuthenticationApiTest extends TestCase
         $office = Office::query()->create([
             'code' => 'OFF-'.$suffix,
             'name' => 'Mumbai Office',
+            'latitude' => 19.076,
+            'longitude' => 72.8777,
+            'geofence_radius_meters' => 250,
             'status' => 'active',
         ]);
         $password = 'SecureTestPassword!123';

@@ -11,7 +11,7 @@ class MeController extends Controller
     public function __invoke(Request $request): AuthenticatedUserResource
     {
         $user = $request->user();
-        $user->loadMissing(['employee.designation.department', 'employee.office']);
+        $user->loadMissing(['employee.designation.department']);
 
         return AuthenticatedUserResource::make($user);
     }

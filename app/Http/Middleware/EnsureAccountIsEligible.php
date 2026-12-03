@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 use App\Models\User;
+use App\Services\Attendance\WorkModeService;
 use App\Services\Employees\AuthenticationSecurityAudit;
 use App\Services\Employees\MfaSessionVerifier;
 use App\Services\Employees\WfhEligibilityResolver;
@@ -31,6 +32,9 @@ class EnsureAccountIsEligible
         $user = User::query()->with('employee')->find($authenticatedUser->getAuthIdentifier());
 
         if ($user === null || ! $user->canCompleteAuthentication()) {
+            if ($user !== null) {
+                $this->closeWorkModes($user, 'account_inactive');
+            }
             Auth::guard('web')->logout();
 
             $session->invalidate();
@@ -47,6 +51,7 @@ class EnsureAccountIsEligible
         }
 
         if (! $mfaValid) {
+            $this->closeWorkModes($user, 'access_revoked');
             Auth::guard('web')->logout();
             $session->invalidate();
             $session->regenerateToken();
@@ -65,6 +70,7 @@ class EnsureAccountIsEligible
             }
 
             if (! $valid) {
+                $this->closeWorkModes($user, 'access_revoked');
                 try {
                     app(AuthenticationSecurityAudit::class)->record($user, 'auth.wfh_exemption_invalidated');
                 } catch (\Throwable) {
@@ -82,5 +88,14 @@ class EnsureAccountIsEligible
         $request->setUserResolver(static fn (?string $guard = null): User => $user);
 
         return $next($request);
+    }
+
+    private function closeWorkModes(User $user, string $reason): void
+    {
+        try {
+            app(WorkModeService::class)->closeForUser($user, $reason);
+        } catch (\Throwable) {
+            // Authentication denial still takes priority if interval storage is unavailable.
+        }
     }
 }

@@ -7,6 +7,7 @@ use App\Models\AttendanceDay;
 use App\Models\AttendanceSession;
 use App\Models\Employee;
 use App\Models\User;
+use App\Services\Employees\EmployeeOfficeAssignmentResolver;
 use App\Services\Employees\EmployeeScopedAuthorization;
 use App\Services\Employees\OrganizationAudit;
 use Carbon\CarbonImmutable;
@@ -22,6 +23,9 @@ class AttendanceService
         private readonly AttendanceScheduleContextResolver $scheduleContext,
         private readonly AttendanceLocationVerifier $locations,
         private readonly OrganizationAudit $audit,
+        private readonly WorkModeService $workModes,
+        private readonly AttendanceWorkSummaryService $workSummaries,
+        private readonly EmployeeOfficeAssignmentResolver $officeAssignments,
     ) {}
 
     /** @param array<string, mixed> $data */
@@ -68,7 +72,7 @@ class AttendanceService
                 $day = AttendanceDay::query()->create([
                     'employee_id' => $employee->getKey(),
                     'shift_id' => $context['shift']['id'] ?? null,
-                    'office_id' => $employee->office_id,
+                    'office_id' => $this->officeAssignments->officeIdAt($employee, $now),
                     'work_date' => $context['work_date'],
                     'work_timezone' => $timezone,
                 ]);
@@ -76,6 +80,9 @@ class AttendanceService
 
             if (in_array($day->status, ['finalized', 'void'], true)) {
                 throw new ConflictHttpException('This attendance day is no longer open for work sessions.');
+            }
+            if (DB::table('attendance_work_summaries')->where('attendance_day_id', $day->getKey())->where('status', 'submitted')->exists()) {
+                throw new ConflictHttpException('The submitted work summary closes this work date.');
             }
 
             $sessionNumber = (int) AttendanceSession::query()
@@ -92,7 +99,7 @@ class AttendanceService
                 'check_in_at_utc' => $now,
                 'check_in_source' => 'manual_entry',
                 'work_mode' => $workMode,
-                'office_id' => $officeId,
+                'office_id' => $location['office_id'] ?? null,
             ]);
 
             $this->locations->record($session, $request, 'attendance_checkin', $location, $now);
@@ -102,7 +109,17 @@ class AttendanceService
                 'source' => 'manual_entry',
             ]);
 
-            return $session->fresh(['attendanceDay', 'office']);
+            $result = $session->fresh(['attendanceDay', 'office']);
+            $result->setAttribute('location_outcome', [
+                'status' => $location['verification_status'],
+                'office_id' => $location['office_id'] ?? null,
+                'approved_work_location_id' => $location['approved_work_location_id'],
+                'distance_meters' => $location['distance_meters'] ?? null,
+                'radius_meters' => $location['radius_meters'] ?? null,
+                'accuracy_meters' => $location['accuracy_meters'],
+            ]);
+
+            return $result;
         }, 3);
     }
 
@@ -156,9 +173,11 @@ class AttendanceService
                 $now,
             );
 
+            $this->workModes->closeActiveForSession($session, $actor, 'session_ended', $now);
             $session->check_out_at_utc = $now;
             $session->check_out_source = 'manual_entry';
             $session->save();
+            $this->workSummaries->markPending($actor, $day);
 
             $this->locations->record($session, $request, 'attendance_checkout', $location, $now);
             $this->audit->record($actor, 'attendance.session.ended', 'attendance_session', (int) $session->getKey(), null, [
@@ -166,7 +185,17 @@ class AttendanceService
                 'source' => 'manual_entry',
             ]);
 
-            return $session->fresh(['attendanceDay', 'office']);
+            $result = $session->fresh(['attendanceDay', 'office']);
+            $result->setAttribute('location_outcome', [
+                'status' => $location['verification_status'],
+                'office_id' => $location['office_id'] ?? null,
+                'approved_work_location_id' => $location['approved_work_location_id'],
+                'distance_meters' => $location['distance_meters'] ?? null,
+                'radius_meters' => $location['radius_meters'] ?? null,
+                'accuracy_meters' => $location['accuracy_meters'],
+            ]);
+
+            return $result;
         }, 3);
     }
 
@@ -202,6 +231,7 @@ class AttendanceService
                 throw new ConflictHttpException('An active break already exists for this work session.');
             }
 
+            $this->workModes->closeActiveForSession($session, $actor, 'break_started', $now);
             $break = AttendanceBreakSession::query()->create([
                 'attendance_day_id' => $day->getKey(),
                 'attendance_session_id' => $session->getKey(),

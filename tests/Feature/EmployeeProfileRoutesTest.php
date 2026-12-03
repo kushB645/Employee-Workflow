@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Http\Middleware\Employees\EnsureEmployeeProfileOwner;
 use App\Models\Department;
 use App\Models\Employee;
+use App\Models\Office;
 use App\Models\User;
 use App\Services\Employees\OrganizationAudit;
 use Database\Seeders\DatabaseSeeder;
@@ -23,6 +24,8 @@ use Tests\TestCase;
 class EmployeeProfileRoutesTest extends TestCase
 {
     private ?string $previousConnection = null;
+
+    private int $locationSequence = 0;
 
     protected function setUp(): void
     {
@@ -420,7 +423,8 @@ class EmployeeProfileRoutesTest extends TestCase
         $this->prepareCsrf();
         $this->postJson('/login', [
             'email' => $user->email, 'password' => 'FixturePassword!123',
-            'location' => ['latitude' => 19.076, 'longitude' => 72.8777, 'accuracy_meters' => 20, 'captured_at' => now('UTC')->toIso8601String()],
+            'location' => ['latitude' => 19.076, 'longitude' => 72.8777, 'accuracy_meters' => 20,
+                'captured_at' => now('UTC')->addSeconds(++$this->locationSequence)->toIso8601String()],
         ])->assertOk();
         $this->withHeader('X-CSRF-TOKEN', $this->app['session']->driver()->token());
 
@@ -432,6 +436,14 @@ class EmployeeProfileRoutesTest extends TestCase
         $suffix = bin2hex(random_bytes(6));
         $department = Department::query()->create(['code' => 'DEP-'.$suffix, 'name' => 'Profile Department '.$suffix]);
         $designation = $department->designations()->create(['code' => 'DSG-'.$suffix, 'name' => 'Profile Engineer']);
+        $office = Office::query()->create([
+            'code' => 'OFF-'.$suffix,
+            'name' => 'Profile Office '.$suffix,
+            'latitude' => 19.076,
+            'longitude' => 72.8777,
+            'geofence_radius_meters' => 250,
+            'status' => 'active',
+        ]);
         $user = new User;
         $user->forceFill([
             'name' => 'Synthetic Employee', 'email' => $suffix.'@example.test',
@@ -441,6 +453,7 @@ class EmployeeProfileRoutesTest extends TestCase
         $user->assignRole(Role::findByName('Employee', 'web'));
         $employee = Employee::query()->create([
             'user_id' => $user->id, 'designation_id' => $designation->id,
+            'office_id' => $office->id,
             'employee_number' => 'EMP-'.$suffix, 'employment_started_at' => '2020-01-01',
         ])->refresh();
 

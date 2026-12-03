@@ -1,0 +1,170 @@
+const crypto = require('node:crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+class ActivityStore {
+  constructor(filePath) {
+    this.database = new DatabaseSync(filePath);
+    this.database.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 3000;
+      CREATE TABLE IF NOT EXISTS activity_intervals (
+        id INTEGER PRIMARY KEY,
+        sync_id TEXT NOT NULL UNIQUE,
+        session_ref TEXT NOT NULL,
+        server_session_id TEXT,
+        work_mode_interval_id TEXT,
+        offline_lease_id TEXT,
+        offline_lease_json TEXT,
+        offline_lease_expires_at_utc TEXT,
+        state TEXT NOT NULL CHECK (state IN ('active', 'idle')),
+        started_at_utc TEXT NOT NULL,
+        last_sampled_at_utc TEXT NOT NULL,
+        ended_at_utc TEXT,
+        duration_seconds INTEGER,
+        end_reason TEXT,
+        sync_state TEXT NOT NULL DEFAULT 'pending' CHECK (sync_state IN ('pending', 'synced')),
+        CHECK (ended_at_utc IS NULL OR ended_at_utc >= started_at_utc),
+        CHECK ((ended_at_utc IS NULL AND duration_seconds IS NULL AND end_reason IS NULL)
+          OR (ended_at_utc IS NOT NULL AND duration_seconds IS NOT NULL AND end_reason IS NOT NULL))
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS activity_one_open_interval
+        ON activity_intervals(session_ref) WHERE ended_at_utc IS NULL;
+      CREATE INDEX IF NOT EXISTS activity_pending_sync
+        ON activity_intervals(sync_state, id);
+    `);
+    this.ensureColumn('server_session_id', 'TEXT');
+    this.ensureColumn('work_mode_interval_id', 'TEXT');
+    this.ensureColumn('offline_lease_id', 'TEXT');
+    this.ensureColumn('offline_lease_json', 'TEXT');
+    this.ensureColumn('offline_lease_expires_at_utc', 'TEXT');
+    this.database.exec(`CREATE INDEX IF NOT EXISTS activity_pending_lease ON activity_intervals(sync_state, offline_lease_id, id);`);
+    this.recoverOpenIntervals();
+  }
+
+  ensureColumn(name, type) {
+    const columns = this.database.prepare('PRAGMA table_info(activity_intervals)').all();
+    if (!columns.some((column) => column.name === name)) {
+      this.database.exec(`ALTER TABLE activity_intervals ADD COLUMN ${name} ${type}`);
+    }
+  }
+
+  start({ sessionRef, state, startedAt, authorization }) {
+    const insert = this.database.prepare(`
+      INSERT INTO activity_intervals (
+        sync_id, session_ref, server_session_id, work_mode_interval_id, offline_lease_id,
+        offline_lease_json, offline_lease_expires_at_utc, state, started_at_utc, last_sampled_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const lease = authorization?.offlineLease;
+    return insert.run(
+      crypto.randomUUID(), sessionRef,
+      authorization?.serverSessionId ?? null,
+      authorization?.workModeIntervalId ?? null,
+      lease?.lease_id ?? null,
+      lease ? JSON.stringify(lease) : null,
+      lease?.expires_at_utc ?? null,
+      state, startedAt, startedAt,
+    ).lastInsertRowid;
+  }
+
+  touch(sessionRef, sampledAt) {
+    return this.database.prepare(`
+      UPDATE activity_intervals SET last_sampled_at_utc = ?
+      WHERE session_ref = ? AND ended_at_utc IS NULL
+    `).run(sampledAt, sessionRef).changes;
+  }
+
+  end(sessionRef, endedAt, reason) {
+    const row = this.database.prepare(`
+      SELECT sync_id, started_at_utc, last_sampled_at_utc
+      FROM activity_intervals WHERE session_ref = ? AND ended_at_utc IS NULL
+    `).get(sessionRef);
+    if (!row) return 0;
+
+    const effectiveEnd = new Date(Math.max(Date.parse(row.started_at_utc), Date.parse(endedAt))).toISOString();
+    const seconds = Math.max(0, Math.floor((Date.parse(effectiveEnd) - Date.parse(row.started_at_utc)) / 1000));
+    return this.database.prepare(`
+      UPDATE activity_intervals
+      SET ended_at_utc = ?, duration_seconds = ?, end_reason = ?
+      WHERE sync_id = ? AND ended_at_utc IS NULL
+    `).run(effectiveEnd, seconds, reason, row.sync_id).changes;
+  }
+
+  recoverOpenIntervals() {
+    const open = this.database.prepare(`
+      SELECT sync_id, started_at_utc, last_sampled_at_utc FROM activity_intervals WHERE ended_at_utc IS NULL
+    `).all();
+    const recover = this.database.prepare(`
+      UPDATE activity_intervals SET ended_at_utc = ?, duration_seconds = ?, end_reason = 'app_restart'
+      WHERE sync_id = ? AND ended_at_utc IS NULL
+    `);
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of open) {
+        const end = new Date(Math.max(Date.parse(row.started_at_utc), Date.parse(row.last_sampled_at_utc))).toISOString();
+        const seconds = Math.max(0, Math.floor((Date.parse(end) - Date.parse(row.started_at_utc)) / 1000));
+        recover.run(end, seconds, row.sync_id);
+      }
+      this.database.exec('COMMIT');
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+    return open.length;
+  }
+
+  recent(limit = 25) {
+    return this.database.prepare(`
+      SELECT sync_id, session_ref, state, started_at_utc, ended_at_utc, duration_seconds, end_reason, sync_state
+      FROM activity_intervals ORDER BY id DESC LIMIT ?
+    `).all(Math.max(1, Math.min(100, Math.trunc(limit))));
+  }
+
+  pendingBatches(limit = 50) {
+    const rows = this.database.prepare(`
+      SELECT sync_id, server_session_id, work_mode_interval_id, offline_lease_id,
+        offline_lease_json, state, started_at_utc, ended_at_utc
+      FROM activity_intervals
+      WHERE sync_state = 'pending' AND ended_at_utc IS NOT NULL
+        AND offline_lease_json IS NOT NULL AND server_session_id IS NOT NULL
+      ORDER BY started_at_utc, id
+      LIMIT ?
+    `).all(Math.max(50, Math.min(1000, Math.trunc(limit) * 10)));
+    const grouped = new Map();
+    for (const row of rows) {
+      const key = `${row.offline_lease_id}:${row.server_session_id}`;
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(row);
+    }
+    const batchLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
+    return [...grouped.values()].flatMap((rows) => {
+      const chunks = [];
+      for (let offset = 0; offset < rows.length; offset += batchLimit) chunks.push(rows.slice(offset, offset + batchLimit));
+      return chunks;
+    });
+  }
+
+  markSynced(syncIds) {
+    if (!Array.isArray(syncIds) || syncIds.length === 0) return 0;
+    const statement = this.database.prepare(`
+      UPDATE activity_intervals SET sync_state = 'synced'
+      WHERE sync_id = ? AND sync_state = 'pending'
+    `);
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      let changed = 0;
+      for (const syncId of new Set(syncIds)) changed += statement.run(syncId).changes;
+      this.database.exec('COMMIT');
+      return changed;
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  close() {
+    this.database.close();
+  }
+}
+
+module.exports = { ActivityStore };

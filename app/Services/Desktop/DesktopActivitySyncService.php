@@ -1,0 +1,269 @@
+<?php
+
+namespace App\Services\Desktop;
+
+use App\Models\AttendanceBreakSession;
+use App\Models\AttendanceDay;
+use App\Models\AttendanceSession;
+use App\Models\AttendanceWorkModeInterval;
+use App\Models\DesktopActivityInterval;
+use App\Models\DesktopDevice;
+use App\Models\Employee;
+use App\Models\User;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
+
+class DesktopActivitySyncService
+{
+    public function __construct(private readonly OfflineAuthorizationLease $leaseSigner) {}
+
+    /** @param array<string, mixed> $data
+     * @return array{accepted_event_uuids: list<string>, duplicate_event_uuids: list<string>}
+     */
+    public function sync(User $actor, DesktopDevice $device, array $data, int $accessTokenId): array
+    {
+        $now = CarbonImmutable::now('UTC');
+        $lease = $data['offline_lease'] ?? null;
+        if (! is_array($lease) || ! $this->leaseSigner->verify($lease)) {
+            throw ValidationException::withMessages(['offline_lease' => 'The offline authorization is invalid.']);
+        }
+
+        $leaseIssuedAt = $this->parseUtc($lease['issued_at_utc'] ?? null, 'offline_lease');
+        $leaseExpiresAt = $this->parseUtc($lease['expires_at_utc'] ?? null, 'offline_lease');
+        $maximumLeaseSeconds = (int) config('desktop.offline_authorization_minutes', 5) * 60;
+        $maximumSkew = (int) config('desktop.maximum_future_skew_seconds', 30);
+        $maximumAge = (int) config('desktop.maximum_sync_age_hours', 24) * 3600;
+
+        if (
+            (int) ($lease['device_id'] ?? 0) !== (int) $device->getKey()
+            || (int) ($lease['employee_id'] ?? 0) !== (int) $device->employee_id
+            || (int) ($lease['attendance_session_id'] ?? 0) !== (int) $data['attendance_session_id']
+            || $leaseExpiresAt->lessThanOrEqualTo($leaseIssuedAt)
+            || ($leaseExpiresAt->getPreciseTimestamp(6) - $leaseIssuedAt->getPreciseTimestamp(6)) > $maximumLeaseSeconds * 1_000_000
+            || $leaseIssuedAt->greaterThan($now->addSeconds($maximumSkew))
+        ) {
+            throw ValidationException::withMessages(['offline_lease' => 'The offline authorization is invalid.']);
+        }
+
+        $intervals = $this->normalizeIntervals($data['intervals'], $lease, $leaseIssuedAt, $leaseExpiresAt, $now, $maximumAge, $maximumSkew);
+        $this->assertNoBatchOverlap($intervals);
+
+        return DB::transaction(function () use ($actor, $device, $data, $accessTokenId, $lease, $leaseIssuedAt, $leaseExpiresAt, $intervals, $now): array {
+            $user = User::query()->with('employee')->lockForUpdate()->findOrFail($actor->getKey());
+            $employee = Employee::query()->where('user_id', $user->getKey())->lockForUpdate()->firstOrFail();
+            $lockedDevice = DesktopDevice::query()->whereKey($device->getKey())->lockForUpdate()->firstOrFail();
+
+            $user->setRelation('employee', $employee);
+            abort_unless(
+                $employee->status === 'active'
+                    && $employee->archived_at === null
+                    && $employee->employment_ended_at === null
+                    && $user->canCompleteAuthentication()
+                    && (int) $lockedDevice->employee_id === (int) $employee->getKey()
+                    && $lockedDevice->status === 'active'
+                    && (int) $lockedDevice->access_token_id === $accessTokenId,
+                401,
+            );
+
+            $day = AttendanceDay::query()->whereKey((int) $lease['attendance_day_id'])->lockForUpdate()->firstOrFail();
+            $session = AttendanceSession::query()
+                ->whereKey((int) $data['attendance_session_id'])
+                ->where('attendance_day_id', $day->getKey())
+                ->where('employee_id', $employee->getKey())
+                ->lockForUpdate()
+                ->firstOrFail();
+            $mode = AttendanceWorkModeInterval::query()
+                ->whereKey((int) $lease['work_mode_interval_id'])
+                ->where('attendance_session_id', $session->getKey())
+                ->where('attendance_day_id', $day->getKey())
+                ->where('employee_id', $employee->getKey())
+                ->where('mode', 'SYSTEM_WORK')
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($session->status !== 'active' || $session->check_in_at_utc === null
+                || $leaseIssuedAt->lessThan(CarbonImmutable::parse($mode->started_at_utc)->utc())
+                || ($mode->ended_at_utc !== null && $leaseIssuedAt->greaterThan(CarbonImmutable::parse($mode->ended_at_utc)->utc()))
+                || ($session->check_out_at_utc !== null && $leaseIssuedAt->greaterThan(CarbonImmutable::parse($session->check_out_at_utc)->utc()))) {
+                throw ValidationException::withMessages(['attendance_session_id' => 'The recorded attendance session is no longer eligible for synchronization.']);
+            }
+
+            $eventIds = array_column($intervals, 'client_event_uuid');
+            $existing = DesktopActivityInterval::query()
+                ->where('desktop_device_id', $lockedDevice->getKey())
+                ->whereIn('client_event_uuid', $eventIds)
+                ->get(['client_event_uuid', 'payload_hash'])
+                ->keyBy('client_event_uuid');
+
+            $accepted = [];
+            $duplicates = [];
+            $newIntervals = [];
+            foreach ($intervals as $interval) {
+                $prior = $existing->get($interval['client_event_uuid']);
+                if ($prior !== null) {
+                    if (! hash_equals((string) $prior->payload_hash, $interval['payload_hash'])) {
+                        throw new ConflictHttpException('A previously used event identifier has different content.');
+                    }
+                    $duplicates[] = $interval['client_event_uuid'];
+
+                    continue;
+                }
+                $newIntervals[] = $interval;
+            }
+
+            foreach ($newIntervals as $interval) {
+                $start = $interval['started_at_utc'];
+                $end = $interval['ended_at_utc'];
+                $modeStart = CarbonImmutable::parse($mode->started_at_utc)->utc();
+                $modeEnd = $mode->ended_at_utc === null ? $now : CarbonImmutable::parse($mode->ended_at_utc)->utc();
+                $sessionStart = CarbonImmutable::parse($session->check_in_at_utc)->utc();
+                $sessionEnd = $session->check_out_at_utc === null ? $now : CarbonImmutable::parse($session->check_out_at_utc)->utc();
+
+                if (
+                    $start->lessThan($leaseIssuedAt)
+                    || $end->greaterThan($leaseExpiresAt)
+                    || $start->lessThan($modeStart)
+                    || $end->greaterThan($modeEnd)
+                    || $start->lessThan($sessionStart)
+                    || $end->greaterThan($sessionEnd)
+                ) {
+                    throw ValidationException::withMessages(['intervals' => 'An activity interval falls outside its authorized System Work session.']);
+                }
+
+                $breakOverlap = AttendanceBreakSession::query()
+                    ->where('attendance_session_id', $session->getKey())
+                    ->whereIn('status', ['active', 'ended'])
+                    ->where('started_at_utc', '<', $end->format('Y-m-d H:i:s.u'))
+                    ->where(fn ($query) => $query->whereNull('ended_at_utc')->orWhere('ended_at_utc', '>', $start->format('Y-m-d H:i:s.u')))
+                    ->exists();
+                if ($breakOverlap) {
+                    throw ValidationException::withMessages(['intervals' => 'An activity interval overlaps a break.']);
+                }
+
+                if ($session->work_mode === 'remote') {
+                    $remoteEligibilityCoversInterval = $employee->wfhRequests()
+                        ->where('status', 'approved')
+                        ->whereNull('revoked_at_utc')
+                        ->where('starts_at_utc', '<=', $start->format('Y-m-d H:i:s.u'))
+                        ->where('ends_at_utc', '>=', $end->format('Y-m-d H:i:s.u'))
+                        ->lockForUpdate()
+                        ->exists();
+                    if (! $remoteEligibilityCoversInterval) {
+                        throw new ValidationException(['intervals' => 'Remote activity is not covered by a valid approved work-from-home window.']);
+                    }
+                }
+
+                $overlap = DesktopActivityInterval::query()
+                    ->where('attendance_session_id', $session->getKey())
+                    ->where('started_at_utc', '<', $end->format('Y-m-d H:i:s.u'))
+                    ->where('ended_at_utc', '>', $start->format('Y-m-d H:i:s.u'))
+                    ->exists();
+                if ($overlap) {
+                    throw new ConflictHttpException('Activity intervals cannot overlap within an attendance session.');
+                }
+
+                $row = new DesktopActivityInterval;
+                $row->forceFill([
+                    'desktop_device_id' => $lockedDevice->getKey(),
+                    'employee_id' => $employee->getKey(),
+                    'attendance_session_id' => $session->getKey(),
+                    'attendance_day_id' => $day->getKey(),
+                    'work_mode_interval_id' => $mode->getKey(),
+                    'offline_lease_id' => $lease['lease_id'],
+                    'client_event_uuid' => $interval['client_event_uuid'],
+                    'activity_state' => $interval['activity_state'],
+                    'started_at_utc' => $start->format('Y-m-d H:i:s.u'),
+                    'ended_at_utc' => $end->format('Y-m-d H:i:s.u'),
+                    'payload_hash' => $interval['payload_hash'],
+                    'received_at_utc' => $now->format('Y-m-d H:i:s.u'),
+                ])->save();
+                $accepted[] = $interval['client_event_uuid'];
+            }
+
+            return [
+                'accepted_event_uuids' => $accepted,
+                'duplicate_event_uuids' => $duplicates,
+            ];
+        }, 3);
+    }
+
+    /** @param list<array<string, mixed>> $rawIntervals
+     * @param  array<string, mixed>  $lease
+     * @return list<array{client_event_uuid: string, activity_state: string, started_at_utc: CarbonImmutable, ended_at_utc: CarbonImmutable, payload_hash: string}>
+     */
+    private function normalizeIntervals(array $rawIntervals, array $lease, CarbonImmutable $leaseIssuedAt, CarbonImmutable $leaseExpiresAt, CarbonImmutable $now, int $maximumAge, int $maximumSkew): array
+    {
+        $normalized = [];
+        $seen = [];
+        $maxDuration = (int) config('desktop.maximum_interval_seconds', 300);
+
+        foreach ($rawIntervals as $raw) {
+            $eventId = (string) $raw['client_event_uuid'];
+            if (isset($seen[$eventId])) {
+                throw ValidationException::withMessages(['intervals' => 'Duplicate event identifiers are not allowed in one batch.']);
+            }
+            $seen[$eventId] = true;
+            $start = $this->parseUtc($raw['started_at_utc'], 'intervals');
+            $end = $this->parseUtc($raw['ended_at_utc'], 'intervals');
+            $duration = $end->getPreciseTimestamp(6) - $start->getPreciseTimestamp(6);
+
+            if (
+                $end->lessThanOrEqualTo($start)
+                || $duration < 1_000_000
+                || $duration > $maxDuration * 1_000_000
+                || $start->lessThan($leaseIssuedAt)
+                || $end->greaterThan($leaseExpiresAt)
+                || $end->greaterThan($now->addSeconds($maximumSkew))
+                || $now->getTimestamp() - $start->getTimestamp() > $maximumAge
+            ) {
+                throw ValidationException::withMessages(['intervals' => 'An activity interval has invalid or stale UTC boundaries.']);
+            }
+
+            $canonical = [
+                'lease_id' => (string) $lease['lease_id'],
+                'attendance_session_id' => (int) $lease['attendance_session_id'],
+                'client_event_uuid' => $eventId,
+                'activity_state' => (string) $raw['activity_state'],
+                'started_at_utc' => $start->format('Y-m-d H:i:s.u'),
+                'ended_at_utc' => $end->format('Y-m-d H:i:s.u'),
+            ];
+            $normalized[] = [
+                'client_event_uuid' => $eventId,
+                'activity_state' => (string) $raw['activity_state'],
+                'started_at_utc' => $start,
+                'ended_at_utc' => $end,
+                'payload_hash' => hash('sha256', json_encode($canonical, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)),
+            ];
+        }
+
+        usort($normalized, static fn (array $left, array $right): int => $left['started_at_utc']->getTimestamp() <=> $right['started_at_utc']->getTimestamp());
+
+        return $normalized;
+    }
+
+    /** @param list<array{started_at_utc: CarbonImmutable, ended_at_utc: CarbonImmutable}> $intervals */
+    private function assertNoBatchOverlap(array $intervals): void
+    {
+        $previousEnd = null;
+        foreach ($intervals as $interval) {
+            if ($previousEnd !== null && $interval['started_at_utc']->lessThan($previousEnd)) {
+                throw ValidationException::withMessages(['intervals' => 'Activity intervals in a batch cannot overlap.']);
+            }
+            $previousEnd = $interval['ended_at_utc'];
+        }
+    }
+
+    private function parseUtc(mixed $value, string $field): CarbonImmutable
+    {
+        if (! is_string($value)) {
+            throw ValidationException::withMessages([$field => 'A valid UTC timestamp is required.']);
+        }
+        try {
+            return CarbonImmutable::parse($value, 'UTC')->utc();
+        } catch (\Throwable) {
+            throw ValidationException::withMessages([$field => 'A valid UTC timestamp is required.']);
+        }
+    }
+}

@@ -83,7 +83,7 @@ class OrganizationManagementTest extends TestCase
         $this->assertSame('eev_test_runner', explode('@', $identity->account_name)[0]);
         $cipher = $this->connection->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'");
         $this->assertNotEmpty($cipher->Value ?? null, 'Organization integration tests require verified TLS.');
-        $this->assertSame(122, (int) $this->connection->table('information_schema.tables')
+        $this->assertSame(128, (int) $this->connection->table('information_schema.tables')
             ->where('table_schema', $settings['database'])->where('table_type', 'BASE TABLE')->count());
 
         $this->seed(DatabaseSeeder::class);
@@ -128,6 +128,7 @@ class OrganizationManagementTest extends TestCase
     {
         $base = $this->createOrganization();
         $admin = $this->createEmployee($base['designation'], $base['office'], 'Admin');
+        $admin['user']->forceFill(['password' => 'geofence-test-password'])->save();
         $this->authenticate($admin['user'], 'Admin');
 
         $department = $this->postJson('/api/v1/organization/departments', [
@@ -152,7 +153,23 @@ class OrganizationManagementTest extends TestCase
             'latitude' => 18.5204,
             'longitude' => 73.8567,
             'geofence_radius_meters' => 250,
+            'current_password' => 'geofence-test-password',
+            'change_reason' => 'Initial verified office geofence setup',
         ])->assertCreated()->json('data');
+        Role::findByName('Admin', 'web')->revokePermissionTo('organization.offices.geofence.manage');
+        $this->patchJson('/api/v1/organization/offices/'.$office['id'], ['geofence_radius_meters' => 300])->assertForbidden();
+        Role::findByName('Admin', 'web')->givePermissionTo('organization.offices.geofence.manage');
+        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+            'geofence_radius_meters' => 300,
+            'current_password' => 'geofence-test-password',
+            'change_reason' => 'Approved office radius adjustment',
+        ])
+            ->assertOk()->assertJsonPath('data.geofence_radius_meters', 300);
+        $audit = $this->connection->table('audit_logs')->where('action', 'organization.offices.updated')
+            ->where('entity_id', $office['id'])->orderByDesc('id')->first();
+        $this->assertSame(250, json_decode($audit->before_state, true)['geofence_radius_meters']);
+        $this->assertSame(300, json_decode($audit->after_state, true)['geofence_radius_meters']);
+        $this->assertSame('Approved office radius adjustment', json_decode($audit->after_state, true)['change_reason']);
         $team = $this->postJson('/api/v1/organization/teams', [
             'department_id' => $department['id'], 'office_id' => $office['id'],
             'code' => $this->code('TEM'), 'name' => 'Research operations',
@@ -164,10 +181,70 @@ class OrganizationManagementTest extends TestCase
             ->assertUnprocessable()->assertJsonValidationErrors('status');
     }
 
+    public function test_geofence_mutations_require_admin_workspace_reauthentication_and_audited_reason(): void
+    {
+        $base = $this->createOrganization();
+        $admin = $this->createEmployee($base['designation'], $base['office'], 'Admin');
+        $hr = $this->createEmployee($base['designation'], $base['office'], 'HR');
+        $admin['user']->forceFill(['password' => 'geofence-test-password'])->save();
+        Role::findByName('HR', 'web')->givePermissionTo('organization.offices.geofence.manage');
+
+        $this->authenticate($admin['user'], 'Admin');
+        $office = $this->postJson('/api/v1/organization/offices', [
+            'code' => $this->code('OFF'), 'name' => 'Admin geofence office',
+            'latitude' => 12.9716, 'longitude' => 77.5946, 'geofence_radius_meters' => 150,
+            'current_password' => 'geofence-test-password', 'change_reason' => 'Initial approved geofence',
+        ])->assertCreated()->json('data');
+
+        $this->authenticate($hr['user'], 'HR');
+        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+            'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+            'current_password' => 'geofence-test-password', 'change_reason' => 'Attempted HR geofence change',
+        ])->assertForbidden();
+        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+            'status' => 'inactive', 'current_password' => 'geofence-test-password',
+            'change_reason' => 'Attempted HR enforcement change',
+        ])->assertForbidden();
+        $this->deleteJson('/api/v1/organization/offices/'.$office['id'])->assertForbidden();
+
+        foreach (['Manager', 'Team Leader', 'Employee'] as $roleName) {
+            $nonAdmin = $this->createEmployee($base['designation'], $base['office'], $roleName);
+            $this->authenticate($nonAdmin['user'], $roleName);
+            $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+                'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+                'current_password' => 'geofence-test-password', 'change_reason' => 'Attempted non-admin change',
+            ])->assertForbidden();
+        }
+
+        $this->authenticate($admin['user'], 'Admin');
+        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+            'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+            'change_reason' => 'Missing re-authentication proof',
+        ])->assertUnprocessable()->assertJsonValidationErrors('current_password');
+        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+            'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+            'current_password' => 'wrong-password', 'change_reason' => 'Rejected invalid password proof',
+        ])->assertUnprocessable()->assertJsonValidationErrors('current_password');
+        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+            'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+            'current_password' => 'geofence-test-password', 'change_reason' => '   ',
+        ])->assertUnprocessable()->assertJsonValidationErrors('change_reason');
+
+        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+            'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+            'current_password' => 'geofence-test-password', 'change_reason' => 'Verified Admin location update',
+        ])->assertOk();
+        $audit = $this->connection->table('audit_logs')->where('action', 'organization.offices.updated')
+            ->where('entity_id', $office['id'])->orderByDesc('id')->first();
+        $this->assertSame('Verified Admin location update', json_decode($audit->after_state, true)['change_reason']);
+        $this->assertStringNotContainsString('geofence-test-password', $audit->after_state);
+    }
+
     public function test_archival_is_soft_and_preserves_referenced_history(): void
     {
         $base = $this->createOrganization();
         $admin = $this->createEmployee($base['designation'], $base['office'], 'Admin');
+        $admin['user']->forceFill(['password' => 'geofence-test-password'])->save();
         $this->authenticate($admin['user'], 'Admin');
         $department = $this->postJson('/api/v1/organization/departments', [
             'code' => $this->code('DEP'), 'name' => 'Archive '.$this->suffix(),
@@ -185,10 +262,13 @@ class OrganizationManagementTest extends TestCase
 
         $this->deleteJson('/api/v1/organization/teams/'.$team['id'])->assertOk()->assertJsonPath('data.archived', true);
         $this->deleteJson('/api/v1/organization/designations/'.$designation['id'])->assertOk();
-        $this->deleteJson('/api/v1/organization/offices/'.$office['id'])->assertOk();
+        $this->deleteJson('/api/v1/organization/offices/'.$office['id'], [
+            'current_password' => 'geofence-test-password',
+            'change_reason' => 'Retiring office configuration',
+        ])->assertOk();
         $this->deleteJson('/api/v1/organization/departments/'.$department['id'])->assertOk();
 
-        $this->assertSame(122, (int) $this->connection->table('information_schema.tables')
+        $this->assertSame(128, (int) $this->connection->table('information_schema.tables')
             ->where('table_schema', 'eev_workforce_test')->where('table_type', 'BASE TABLE')->count());
     }
 

@@ -4,9 +4,11 @@ namespace App\Services\Employees;
 
 use App\Models\Employee;
 use App\Models\User;
+use App\Services\Attendance\WorkModeService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use RuntimeException;
 
 class SystemAccessSessionService
@@ -55,7 +57,11 @@ class SystemAccessSessionService
             ]);
         }, 3);
 
-        $this->recordLocation($employee, $accessSessionId, 'login', $location, $now);
+        if ($location !== null) {
+            app(OfficeGeofenceService::class)->verify($employee, $location, $now);
+        }
+        $this->recordLocation($employee, $accessSessionId, 'login', $location, $now,
+            $location === null ? 'not_provided' : 'verified');
     }
 
     public function recordLogout(User $user, Request $request): void
@@ -67,6 +73,12 @@ class SystemAccessSessionService
         $employee = Employee::query()->where('user_id', $user->getKey())->first();
         if ($employee === null) {
             return;
+        }
+
+        try {
+            app(WorkModeService::class)->closeForUser($user, 'logout');
+        } catch (\Throwable) {
+            // Access-session closure and logout evidence remain independent of work-mode storage.
         }
 
         $fingerprint = hash('sha256', $request->session()->getId());
@@ -95,7 +107,24 @@ class SystemAccessSessionService
         }, 3);
 
         if ($accessSessionId !== null) {
-            $this->recordLocation($employee, $accessSessionId, 'logout', null, $now);
+            $location = $request->input('location');
+            $status = 'not_provided';
+            if ($location !== null) {
+                $error = app(LoginLocationPolicy::class)->error($location, $now);
+                if ($error !== null) {
+                    $status = $error === 'inaccurate' ? 'inaccurate' : 'unavailable';
+                    $location = null;
+                } else {
+                    try {
+                        app(OfficeGeofenceService::class)->verify($employee, $location, $now);
+                        $status = 'verified';
+                    } catch (ValidationException) {
+                        $status = 'outside_geofence';
+                        $location = null;
+                    }
+                }
+            }
+            $this->recordLocation($employee, $accessSessionId, 'logout', $location, $now, $status);
         }
     }
 
@@ -118,7 +147,7 @@ class SystemAccessSessionService
     }
 
     /** @param array{latitude: float, longitude: float, accuracy_meters: float, captured_at: string}|null $location */
-    private function recordLocation(Employee $employee, int $accessSessionId, string $event, ?array $location, CarbonImmutable $receivedAt): void
+    private function recordLocation(Employee $employee, int $accessSessionId, string $event, ?array $location, CarbonImmutable $receivedAt, string $status): void
     {
         $hasLocation = $location !== null;
         DB::table('attendance_location_records')->insert([
@@ -131,7 +160,7 @@ class SystemAccessSessionService
             'longitude' => $hasLocation ? $location['longitude'] : null,
             'accuracy_meters' => $hasLocation ? $location['accuracy_meters'] : null,
             'captured_at_utc' => $hasLocation ? CarbonImmutable::parse($location['captured_at'])->utc() : $receivedAt,
-            'verification_status' => $hasLocation ? 'pending' : 'not_provided',
+            'verification_status' => $status,
             'created_at' => $receivedAt,
             'updated_at' => $receivedAt,
         ]);

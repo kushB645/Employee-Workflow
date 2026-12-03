@@ -1,0 +1,492 @@
+<?php
+
+namespace App\Services\Desktop;
+
+use App\Models\AttendanceBreakSession;
+use App\Models\AttendanceDay;
+use App\Models\AttendanceSession;
+use App\Models\AttendanceWorkModeInterval;
+use App\Models\DesktopDevice;
+use App\Models\Employee;
+use App\Models\User;
+use App\Services\Employees\EmployeeScopedAuthorization;
+use App\Services\Employees\OrganizationAudit;
+use App\Services\Employees\WfhEligibilityResolver;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
+
+class DesktopDeviceService
+{
+    public function __construct(
+        private readonly EmployeeScopedAuthorization $authorization,
+        private readonly OrganizationAudit $audit,
+        private readonly WfhEligibilityResolver $wfhEligibility,
+        private readonly OfflineAuthorizationLease $leaseSigner,
+    ) {}
+
+    /** @param array{client_device_uuid: string, device_name: string, platform: string, app_version?: string|null} $data
+     * @return array{device_id: int, pairing_code: string, expires_at_utc: string}
+     */
+    public function createEnrollment(User $actor, array $data): array
+    {
+        abort_unless($this->authorization->hasPermission($actor, 'desktop.devices.manage-own'), 403);
+
+        return DB::transaction(function () use ($actor, $data): array {
+            $user = User::query()->with('employee')->lockForUpdate()->findOrFail($actor->getKey());
+            $employee = Employee::query()->where('user_id', $user->getKey())->lockForUpdate()->firstOrFail();
+            $this->assertEligibleIdentity($user, $employee);
+
+            $now = CarbonImmutable::now('UTC');
+            $existing = DesktopDevice::query()
+                ->where('employee_id', $employee->getKey())
+                ->where('client_device_uuid', $data['client_device_uuid'])
+                ->whereIn('status', ['pending', 'active'])
+                ->lockForUpdate()
+                ->first();
+
+            if ($existing?->status === 'active') {
+                throw new ConflictHttpException('This desktop is already enrolled. Revoke it before pairing again.');
+            }
+
+            if ($existing !== null && $existing->enrollment_expires_at_utc?->greaterThan($now)) {
+                throw new ConflictHttpException('An unexpired pairing code already exists for this desktop.');
+            }
+
+            $pairingCode = bin2hex(random_bytes(32));
+            $expiresAt = $now->addMinutes((int) config('desktop.enrollment_ttl_minutes', 5));
+
+            if ($existing === null) {
+                $device = new DesktopDevice;
+                $device->forceFill([
+                    'employee_id' => $employee->getKey(),
+                    'registered_by_user_id' => $user->getKey(),
+                    'client_device_uuid' => $data['client_device_uuid'],
+                    'device_name' => trim($data['device_name']),
+                    'platform' => $data['platform'],
+                    'app_version' => $data['app_version'] ?? null,
+                    'status' => 'pending',
+                    'enrollment_token_hash' => hash('sha256', $pairingCode),
+                    'enrollment_expires_at_utc' => $expiresAt->format('Y-m-d H:i:s.u'),
+                ])->save();
+            } else {
+                $device = $existing;
+                $device->forceFill([
+                    'registered_by_user_id' => $user->getKey(),
+                    'device_name' => trim($data['device_name']),
+                    'platform' => $data['platform'],
+                    'app_version' => $data['app_version'] ?? null,
+                    'enrollment_token_hash' => hash('sha256', $pairingCode),
+                    'enrollment_expires_at_utc' => $expiresAt->format('Y-m-d H:i:s.u'),
+                ])->save();
+            }
+
+            $this->audit->record($user, 'desktop.device.enrollment_issued', 'desktop_device', (int) $device->getKey(), null, [
+                'employee_id' => (int) $employee->getKey(),
+                'platform' => $device->platform,
+                'status' => 'pending',
+                'expires_at_utc' => $expiresAt->format('Y-m-d\TH:i:s.u\Z'),
+            ]);
+
+            return [
+                'device_id' => (int) $device->getKey(),
+                'pairing_code' => $pairingCode,
+                'expires_at_utc' => $expiresAt->format('Y-m-d\TH:i:s.u\Z'),
+            ];
+        }, 3);
+    }
+
+    /** @return array{device_id: int, access_token: string, expires_at_utc: string, server_now_utc: string} */
+    public function consumeEnrollment(string $pairingCode, string $clientDeviceUuid): array
+    {
+        $tokenHash = hash('sha256', $pairingCode);
+        $candidate = DesktopDevice::query()->where('enrollment_token_hash', $tokenHash)->first();
+        if ($candidate === null) {
+            throw ValidationException::withMessages(['pairing_code' => 'The pairing code is invalid or expired.']);
+        }
+
+        return DB::transaction(function () use ($tokenHash, $candidate, $clientDeviceUuid): array {
+            $candidateEmployee = Employee::query()->findOrFail($candidate->employee_id);
+            $user = User::query()->with('employee')->lockForUpdate()->findOrFail($candidateEmployee->user_id);
+            $employee = Employee::query()->whereKey($candidateEmployee->getKey())->lockForUpdate()->firstOrFail();
+            $device = DesktopDevice::query()->whereKey($candidate->getKey())->lockForUpdate()->firstOrFail();
+            $now = CarbonImmutable::now('UTC');
+
+            if (
+                $device->status !== 'pending'
+                || ! is_string($device->enrollment_token_hash)
+                || ! hash_equals($device->enrollment_token_hash, $tokenHash)
+                || ! hash_equals(Str::lower((string) $device->client_device_uuid), Str::lower($clientDeviceUuid))
+                || $device->enrollment_expires_at_utc === null
+                || $device->enrollment_expires_at_utc->lessThanOrEqualTo($now)
+            ) {
+                throw ValidationException::withMessages(['pairing_code' => 'The pairing code is invalid or expired.']);
+            }
+            $this->assertEligibleIdentity($user, $employee);
+
+            $expiresAt = $now->addDays((int) config('desktop.credential_ttl_days', 30));
+            $issued = $user->createToken(
+                'desktop-device-'.$device->getKey(),
+                ['desktop:companion'],
+                $expiresAt,
+            );
+
+            $device->forceFill([
+                'status' => 'active',
+                'enrollment_token_hash' => null,
+                'enrollment_expires_at_utc' => null,
+                'enrolled_at_utc' => $now->format('Y-m-d H:i:s.u'),
+                'access_token_id' => $issued->accessToken->getKey(),
+                'credential_expires_at_utc' => $expiresAt->format('Y-m-d H:i:s.u'),
+                'credential_rotated_at_utc' => $now->format('Y-m-d H:i:s.u'),
+            ])->save();
+
+            $this->audit->record($user, 'desktop.device.enrolled', 'desktop_device', (int) $device->getKey(),
+                ['status' => 'pending'], ['status' => 'active', 'platform' => $device->platform]);
+
+            return [
+                'device_id' => (int) $device->getKey(),
+                'access_token' => $issued->plainTextToken,
+                'expires_at_utc' => $expiresAt->format('Y-m-d\TH:i:s.u\Z'),
+                'server_now_utc' => $now->format('Y-m-d\TH:i:s.u\Z'),
+            ];
+        }, 3);
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function ownDevices(User $actor): array
+    {
+        abort_unless($this->authorization->hasPermission($actor, 'desktop.devices.manage-own'), 403);
+        $employeeId = $this->authorization->activeEmployeeId($actor);
+        abort_if($employeeId === null, 403);
+
+        return DesktopDevice::query()->where('employee_id', $employeeId)
+            ->orderByDesc('id')
+            ->get(['id', 'client_device_uuid', 'device_name', 'platform', 'app_version', 'status', 'enrollment_expires_at_utc', 'enrolled_at_utc', 'credential_expires_at_utc', 'revoked_at_utc', 'last_heartbeat_at_utc'])
+            ->map(static fn (DesktopDevice $device): array => [
+                'id' => (int) $device->getKey(),
+                'client_device_uuid' => $device->client_device_uuid,
+                'device_name' => $device->device_name,
+                'platform' => $device->platform,
+                'app_version' => $device->app_version,
+                'status' => $device->status,
+                'enrollment_expires_at_utc' => $device->enrollment_expires_at_utc?->toIso8601String(),
+                'enrolled_at_utc' => $device->enrolled_at_utc?->toIso8601String(),
+                'credential_expires_at_utc' => $device->credential_expires_at_utc?->toIso8601String(),
+                'revoked_at_utc' => $device->revoked_at_utc?->toIso8601String(),
+                'last_heartbeat_at_utc' => $device->last_heartbeat_at_utc?->toIso8601String(),
+            ])->all();
+    }
+
+    public function revokeManagedDevice(User $actor, int $deviceId): void
+    {
+        $candidate = DesktopDevice::query()->with('employee')->whereKey($deviceId)->firstOrFail();
+        abort_if($candidate->employee === null, 404);
+        $this->assertCanManageEmployee($actor, $candidate->employee);
+        $this->revoke($actor, $candidate);
+    }
+
+    /** @return array{access_token: string, expires_at_utc: string} */
+    public function rotateCurrentCredential(User $actor, DesktopDevice $device, int $accessTokenId): array
+    {
+        return DB::transaction(function () use ($actor, $device, $accessTokenId): array {
+            $user = User::query()->with('employee')->lockForUpdate()->findOrFail($actor->getKey());
+            $employee = Employee::query()->where('user_id', $user->getKey())->lockForUpdate()->firstOrFail();
+            $locked = DesktopDevice::query()->whereKey($device->getKey())->lockForUpdate()->firstOrFail();
+            $this->assertEligibleIdentity($user, $employee);
+            abort_unless(
+                (int) $locked->employee_id === (int) $employee->getKey()
+                    && $locked->status === 'active'
+                    && (int) $locked->access_token_id === $accessTokenId,
+                401,
+            );
+
+            return $this->rotateToken($user, $locked, CarbonImmutable::now('UTC'));
+        }, 3);
+    }
+
+    public function revokeCurrentDevice(User $actor, DesktopDevice $device, int $accessTokenId): void
+    {
+        $this->revoke($actor, $device, $accessTokenId);
+    }
+
+    /** @param array{activity_state: string, client_time_utc: string} $data
+     * @return array<string, mixed>
+     */
+    public function heartbeat(User $actor, DesktopDevice $device, array $data, ?int $accessTokenId): array
+    {
+        return DB::transaction(function () use ($actor, $device, $data, $accessTokenId): array {
+            $user = User::query()->with('employee')->lockForUpdate()->findOrFail($actor->getKey());
+            $employee = Employee::query()->where('user_id', $user->getKey())->lockForUpdate()->firstOrFail();
+            $locked = DesktopDevice::query()->whereKey($device->getKey())->lockForUpdate()->firstOrFail();
+            $this->assertEligibleIdentity($user, $employee);
+            abort_unless(
+                (int) $locked->employee_id === (int) $employee->getKey()
+                    && $locked->status === 'active'
+                    && (int) $locked->access_token_id === (int) $accessTokenId,
+                401,
+            );
+
+            $now = CarbonImmutable::now('UTC');
+            $context = $this->currentWorkContext($employee, $now);
+            $clientTime = $this->tryUtc($data['client_time_utc']);
+            $clockValid = $clientTime !== null
+                && abs($clientTime->getTimestamp() - $now->getTimestamp()) <= (int) config('desktop.maximum_client_clock_skew_seconds', 120);
+            $activityState = $context['work_state'] === 'system_work' && $clockValid
+                ? $data['activity_state']
+                : 'unknown';
+
+            $locked->forceFill([
+                'last_heartbeat_at_utc' => $now->format('Y-m-d H:i:s.u'),
+                'last_activity_state' => $activityState,
+                'last_work_state' => $context['work_state'],
+            ]);
+
+            $lease = null;
+            if ($context['work_state'] === 'system_work' && $clockValid && $context['session'] instanceof AttendanceSession
+                && $context['day'] instanceof AttendanceDay && $context['mode'] instanceof AttendanceWorkModeInterval) {
+                $from = $now;
+                $until = $now->addMinutes((int) config('desktop.offline_authorization_minutes', 5));
+                if ($context['session']->work_mode === 'remote') {
+                    $approval = $employee->wfhRequests()
+                        ->where('status', 'approved')
+                        ->whereNull('revoked_at_utc')
+                        ->where('starts_at_utc', '<=', $now->format('Y-m-d H:i:s.u'))
+                        ->where('ends_at_utc', '>', $now->format('Y-m-d H:i:s.u'))
+                        ->orderBy('ends_at_utc')
+                        ->lockForUpdate()
+                        ->first(['id', 'ends_at_utc']);
+                    if ($approval === null) {
+                        $this->clearLease($locked);
+                        $locked->forceFill([
+                            'last_activity_state' => 'unknown',
+                            'last_work_state' => 'unknown',
+                        ]);
+                        $locked->save();
+
+                        return [
+                            'device_id' => (int) $locked->getKey(),
+                            'server_now_utc' => $now->format('Y-m-d\\TH:i:s.u\\Z'),
+                            'connection_state' => 'online',
+                            'work_state' => 'unknown',
+                            'activity_state' => 'unknown',
+                            'authorized_for_collection' => false,
+                            'attendance_session_id' => null,
+                            'offline_authorization' => null,
+                        ];
+                    }
+                    $until = CarbonImmutable::instance($approval->ends_at_utc)->utc()->min($until);
+                }
+
+                if ($until->greaterThan($now)) {
+                    $lease = $this->leaseSigner->issue([
+                        'device_id' => (int) $locked->getKey(),
+                        'employee_id' => (int) $employee->getKey(),
+                        'attendance_session_id' => (int) $context['session']->getKey(),
+                        'attendance_day_id' => (int) $context['day']->getKey(),
+                        'work_mode_interval_id' => (int) $context['mode']->getKey(),
+                        'issued_at_utc' => $from->format('Y-m-d\TH:i:s.u\Z'),
+                        'expires_at_utc' => $until->format('Y-m-d\TH:i:s.u\Z'),
+                    ]);
+                    $locked->forceFill([
+                        'offline_lease_id' => $lease['lease_id'],
+                        'offline_lease_from_utc' => $from->format('Y-m-d H:i:s.u'),
+                        'offline_lease_until_utc' => $until->format('Y-m-d H:i:s.u'),
+                        'offline_attendance_session_id' => $context['session']->getKey(),
+                        'offline_attendance_day_id' => $context['day']->getKey(),
+                        'offline_work_mode_interval_id' => $context['mode']->getKey(),
+                    ]);
+                } else {
+                    $this->clearLease($locked);
+                }
+            } else {
+                $this->clearLease($locked);
+            }
+
+            $locked->save();
+
+            return [
+                'device_id' => (int) $locked->getKey(),
+                'server_now_utc' => $now->format('Y-m-d\TH:i:s.u\Z'),
+                'connection_state' => 'online',
+                'work_state' => $context['work_state'],
+                'activity_state' => $activityState,
+                'authorized_for_collection' => $lease !== null,
+                'attendance_session_id' => $context['session']?->getKey(),
+                'offline_authorization' => $lease,
+            ];
+        }, 3);
+    }
+
+    /** @return array{session: ?AttendanceSession, day: ?AttendanceDay, mode: ?AttendanceWorkModeInterval, work_state: string} */
+    private function currentWorkContext(Employee $employee, CarbonImmutable $now): array
+    {
+        $sessions = AttendanceSession::query()
+            ->where('employee_id', $employee->getKey())
+            ->where('status', 'active')
+            ->whereNotNull('check_in_at_utc')
+            ->whereNull('check_out_at_utc')
+            ->orderByDesc('check_in_at_utc')
+            ->limit(2)
+            ->get();
+
+        if ($sessions->count() !== 1) {
+            return ['session' => null, 'day' => null, 'mode' => null, 'work_state' => 'unknown'];
+        }
+
+        $identity = $sessions->first();
+        $day = AttendanceDay::query()->whereKey($identity->attendance_day_id)->lockForUpdate()->first();
+        $session = AttendanceSession::query()->whereKey($identity->getKey())->lockForUpdate()->first();
+        if ($day === null || $session === null || $day->status !== 'open' || $session->status !== 'active'
+            || $session->check_in_at_utc === null || $session->check_out_at_utc !== null) {
+            return ['session' => null, 'day' => null, 'mode' => null, 'work_state' => 'unknown'];
+        }
+
+        if (AttendanceBreakSession::query()->where('attendance_session_id', $session->getKey())->where('status', 'active')->exists()) {
+            return ['session' => $session, 'day' => $day, 'mode' => null, 'work_state' => 'break'];
+        }
+
+        $mode = AttendanceWorkModeInterval::query()
+            ->where('attendance_session_id', $session->getKey())
+            ->whereNull('ended_at_utc')
+            ->lockForUpdate()
+            ->first();
+        if ($mode === null) {
+            return ['session' => $session, 'day' => $day, 'mode' => null, 'work_state' => 'unknown'];
+        }
+        if ($mode->mode !== 'SYSTEM_WORK') {
+            return ['session' => $session, 'day' => $day, 'mode' => $mode, 'work_state' => 'non_system_work'];
+        }
+        if ($session->work_mode === 'remote' && ! $this->wfhEligibility->isEligible($employee, $now)) {
+            return ['session' => $session, 'day' => $day, 'mode' => null, 'work_state' => 'unknown'];
+        }
+
+        return ['session' => $session, 'day' => $day, 'mode' => $mode, 'work_state' => 'system_work'];
+    }
+
+    private function rotateToken(User $user, DesktopDevice $device, CarbonImmutable $now): array
+    {
+        $oldToken = $device->accessToken()->lockForUpdate()->first();
+        if ($oldToken !== null) {
+            $oldToken->expires_at = $now;
+            $oldToken->save();
+        }
+
+        $expiresAt = $now->addDays((int) config('desktop.credential_ttl_days', 30));
+        $issued = $user->createToken('desktop-device-'.$device->getKey(), ['desktop:companion'], $expiresAt);
+        $device->forceFill([
+            'access_token_id' => $issued->accessToken->getKey(),
+            'credential_expires_at_utc' => $expiresAt->format('Y-m-d H:i:s.u'),
+            'credential_rotated_at_utc' => $now->format('Y-m-d H:i:s.u'),
+        ])->save();
+        $this->audit->record($user, 'desktop.device.credential_rotated', 'desktop_device', (int) $device->getKey(), null, [
+            'credential_expires_at_utc' => $expiresAt->format('Y-m-d\TH:i:s.u\Z'),
+        ]);
+
+        return [
+            'access_token' => $issued->plainTextToken,
+            'expires_at_utc' => $expiresAt->format('Y-m-d\TH:i:s.u\Z'),
+        ];
+    }
+
+    private function revoke(User $actor, DesktopDevice $device, ?int $expectedTokenId = null): void
+    {
+        DB::transaction(function () use ($actor, $device, $expectedTokenId): void {
+            $user = User::query()->with('employee')->lockForUpdate()->findOrFail($actor->getKey());
+            $candidate = DesktopDevice::query()->whereKey($device->getKey())->firstOrFail();
+            $employee = Employee::query()->whereKey($candidate->employee_id)->lockForUpdate()->firstOrFail();
+            $locked = DesktopDevice::query()->whereKey($candidate->getKey())->lockForUpdate()->firstOrFail();
+            if ($expectedTokenId === null) {
+                $this->assertCanManageEmployee($user, $employee);
+            } else {
+                abort_unless((int) $employee->user_id === (int) $user->getKey()
+                    && (int) $locked->access_token_id === $expectedTokenId, 401);
+            }
+
+            if ($locked->status === 'revoked') {
+                return;
+            }
+
+            $before = ['status' => $locked->status];
+            $now = CarbonImmutable::now('UTC');
+            $token = $locked->accessToken()->lockForUpdate()->first();
+            if ($token !== null) {
+                $token->expires_at = $now;
+                $token->save();
+                $locked->credential_expires_at_utc = $now->format('Y-m-d H:i:s.u');
+            }
+
+            $locked->forceFill([
+                'status' => 'revoked',
+                'enrollment_token_hash' => null,
+                'enrollment_expires_at_utc' => null,
+                'revoked_at_utc' => $now->format('Y-m-d H:i:s.u'),
+                'revoked_by_user_id' => $user->getKey(),
+            ]);
+            $this->clearLease($locked);
+            $locked->save();
+
+            $this->audit->record($user, 'desktop.device.revoked', 'desktop_device', (int) $locked->getKey(), $before, [
+                'status' => 'revoked',
+                'revoked_at_utc' => $now->format('Y-m-d\TH:i:s.u\Z'),
+            ]);
+        }, 3);
+    }
+
+    private function assertCanManageEmployee(User $actor, Employee $employee): void
+    {
+        if ((int) $employee->user_id === (int) $actor->getKey()) {
+            abort_unless($this->authorization->hasPermission($actor, 'desktop.devices.manage-own'), 403);
+
+            return;
+        }
+
+        $scopes = [
+            ['desktop.devices.manage.team', ['shared_teams']],
+            ['desktop.devices.manage.department', ['direct_reports', 'indirect_reports']],
+            ['desktop.devices.manage.all', ['organization']],
+        ];
+        foreach ($scopes as [$permission, $employeeScopes]) {
+            if ($this->authorization->containsEmployee($actor, $permission, (int) $employee->getKey(), $employeeScopes)) {
+                return;
+            }
+        }
+        abort(404);
+    }
+
+    private function assertEligibleIdentity(User $user, Employee $employee): void
+    {
+        $user->setRelation('employee', $employee);
+        abort_unless(
+            (int) $employee->user_id === (int) $user->getKey()
+                && $employee->status === 'active'
+                && $employee->archived_at === null
+                && $employee->employment_ended_at === null
+                && $user->canCompleteAuthentication(),
+            401,
+        );
+    }
+
+    private function clearLease(DesktopDevice $device): void
+    {
+        $device->forceFill([
+            'offline_lease_id' => null,
+            'offline_lease_from_utc' => null,
+            'offline_lease_until_utc' => null,
+            'offline_attendance_session_id' => null,
+            'offline_attendance_day_id' => null,
+            'offline_work_mode_interval_id' => null,
+        ]);
+    }
+
+    private function tryUtc(string $value): ?CarbonImmutable
+    {
+        try {
+            return CarbonImmutable::parse($value, 'UTC')->utc();
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+}

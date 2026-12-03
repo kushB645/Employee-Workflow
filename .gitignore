@@ -12,6 +12,8 @@
 # Dependencies and generated assets
 /vendor/
 /node_modules/
+/desktop/node_modules/
+/desktop/activity-data/
 /public/build/
 /public/hot
 /public/storage

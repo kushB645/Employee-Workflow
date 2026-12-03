@@ -1,0 +1,34 @@
+:root { color-scheme: light; font-family: "Segoe UI", Arial, sans-serif; color: #1f2937; background: #f4f6f8; font-synthesis: none; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 920px; margin: 0 auto; padding: 34px 28px 48px; }
+header { margin-bottom: 22px; }
+h1 { margin: 5px 0 8px; font-size: 30px; letter-spacing: -0.02em; }
+h2 { margin: 0 0 12px; font-size: 17px; }
+p { line-height: 1.5; }
+.eyebrow { margin: 0; color: #526171; font-size: 11px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; }
+.intro { max-width: 720px; margin: 0; color: #596779; }
+.notice, .status-card, .settings, .history { margin-top: 18px; padding: 18px 20px; border: 1px solid #dce2e9; border-radius: 12px; background: #fff; }
+.notice { border-left: 4px solid #c18415; background: #fffaf0; }
+.notice p { margin: 4px 0 0; color: #624a1a; }
+.status-card { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+.status-card h2 { margin: 5px 0; font-size: 20px; }
+.status-card p:last-child { margin: 0; color: #596779; }
+.pill { padding: 6px 11px; border-radius: 999px; background: #eef1f5; color: #526171; font-size: 12px; font-weight: 700; white-space: nowrap; }
+.pill.active { background: #e4f4eb; color: #17673a; }
+.controls { display: flex; gap: 10px; margin-top: 14px; }
+button { border: 0; border-radius: 8px; padding: 10px 15px; background: #145d43; color: white; font: inherit; font-weight: 650; cursor: pointer; }
+button.secondary { border: 1px solid #cbd3dc; background: white; color: #293747; }
+button.danger { background: #a52a2a; }
+button:disabled { opacity: .48; cursor: not-allowed; }
+.setting-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; max-width: 540px; margin-bottom: 14px; }
+label { display: grid; gap: 6px; color: #495869; font-size: 13px; }
+input { width: 100%; border: 1px solid #cbd3dc; border-radius: 7px; padding: 9px 10px; color: #1f2937; font: inherit; }
+.hint { margin-bottom: 0; color: #667586; font-size: 12px; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th, td { padding: 9px 8px; border-top: 1px solid #e4e8ed; text-align: left; white-space: nowrap; }
+th { color: #526171; font-size: 11px; }
+.error { color: #a52a2a; }
+code { display: inline-block; max-width: 100%; overflow-wrap: anywhere; padding: 3px 6px; border-radius: 4px; background: #eef1f5; font-size: 12px; }
+@media (max-width: 640px) { main { padding: 22px 16px; } .setting-grid { grid-template-columns: 1fr; } .status-card { align-items: flex-start; flex-direction: column; } }
