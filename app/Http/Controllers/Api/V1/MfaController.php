@@ -7,6 +7,7 @@ use App\Models\User;
 use App\Services\Employees\AuthenticationSecurityAudit;
 use App\Services\Employees\LoginLocationPolicy;
 use App\Services\Employees\OfficeGeofenceService;
+use App\Services\Employees\OfficialDutyEligibilityResolver;
 use App\Services\Employees\WfhEligibilityResolver;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -188,7 +189,7 @@ class MfaController extends Controller
                     return ['status' => 'expired'];
                 }
 
-                if ($pending['mode'] === 'location') {
+                if (in_array($pending['mode'], ['location', 'field_access'], true)) {
                     if (app(LoginLocationPolicy::class)->timestampError($pending['location_captured_at'] ?? null, $completedAt) !== null) {
                         return ['status' => 'location_expired'];
                     }
@@ -227,20 +228,28 @@ class MfaController extends Controller
                 }
 
                 $verifiedAt = CarbonImmutable::now('UTC');
-                if ($pending['mode'] === 'location'
+                if (in_array($pending['mode'], ['location', 'field_access'], true)
                     && app(LoginLocationPolicy::class)->timestampError($pending['location_captured_at'] ?? null, $verifiedAt) !== null) {
                     return ['status' => 'location_expired'];
                 }
 
-                if ($pending['mode'] === 'location') {
+                if (in_array($pending['mode'], ['location', 'field_access'], true)) {
                     $location = $request->session()->get('auth.login_location_payload');
                     if (! is_array($location) || $user->employee === null) {
                         return ['status' => 'location_expired'];
                     }
-                    try {
-                        app(OfficeGeofenceService::class)->verify($user->employee, $location, $verifiedAt);
-                    } catch (ValidationException) {
-                        return ['status' => 'location_expired'];
+                    if ($pending['mode'] === 'field_access') {
+                        $fieldId = $pending['field_duty_id'] ?? null;
+                        if (! is_int($fieldId) || ! app(OfficialDutyEligibilityResolver::class)
+                            ->isApprovedRequestEffective($user->employee, $fieldId, $verifiedAt)) {
+                            return ['status' => 'location_expired'];
+                        }
+                    } else {
+                        try {
+                            app(OfficeGeofenceService::class)->verify($user->employee, $location, $verifiedAt);
+                        } catch (ValidationException) {
+                            return ['status' => 'location_expired'];
+                        }
                     }
                 }
 
@@ -260,6 +269,9 @@ class MfaController extends Controller
                 ]);
                 if ($pending['mode'] === 'wfh_exempt') {
                     $request->session()->put('auth.wfh_exempt', $user->getKey());
+                }
+                if ($pending['mode'] === 'field_access') {
+                    $request->session()->put('auth.field_duty_id', $pending['field_duty_id']);
                 }
                 $user->forceFill(['last_login_at' => CarbonImmutable::now('UTC')])->save();
                 app(AuthenticationSecurityAudit::class)->record($user, $usedRecoveryCode ? 'auth.mfa_recovery_login' : 'auth.mfa_login');

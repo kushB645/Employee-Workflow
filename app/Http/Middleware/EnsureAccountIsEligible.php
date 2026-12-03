@@ -7,6 +7,7 @@ use App\Services\Attendance\WorkModeService;
 use App\Services\Employees\AuthenticationSecurityAudit;
 use App\Services\Employees\EmployeeOnboardingService;
 use App\Services\Employees\MfaSessionVerifier;
+use App\Services\Employees\OfficialDutyEligibilityResolver;
 use App\Services\Employees\WfhEligibilityResolver;
 use Carbon\CarbonImmutable;
 use Closure;
@@ -78,6 +79,25 @@ class EnsureAccountIsEligible
                     // Session invalidation still takes priority.
                 }
 
+                Auth::guard('web')->logout();
+                $session->invalidate();
+                $session->regenerateToken();
+
+                return response()->json(['message' => 'Unauthenticated.'], 401);
+            }
+        }
+
+        if ($session->has('auth.field_duty_id')) {
+            $fieldId = $session->get('auth.field_duty_id');
+            $valid = false;
+            try {
+                $valid = is_int($fieldId) && $user->employee !== null
+                    && app(OfficialDutyEligibilityResolver::class)->isApprovedRequestEffective($user->employee, $fieldId, CarbonImmutable::now('UTC'));
+            } catch (\Throwable) {
+                // An unavailable authorization source denies field access.
+            }
+            if (! $valid) {
+                $this->closeWorkModes($user, 'access_revoked');
                 Auth::guard('web')->logout();
                 $session->invalidate();
                 $session->regenerateToken();

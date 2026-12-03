@@ -32,16 +32,17 @@ class CentralApprovalController extends Controller
             'decision' => ['required', Rule::in(['approved', 'rejected'])],
             'reason' => ['required', 'string', 'min:3', 'max:2000'],
             'approved_minutes' => [$category === 'overtime' ? 'required_if:decision,approved' : 'prohibited', 'nullable', 'integer', 'min:1', 'max:65535'],
+            'field_access_approved' => [$category === 'official_duty' ? 'sometimes' : 'prohibited', 'boolean'],
         ]);
 
         return response()->json(['data' => $approvals->decide($this->actor($request), $category, (int) $id,
-            $data['decision'], $data['reason'] ?? null, $data['approved_minutes'] ?? null)]);
+            $data['decision'], $data['reason'] ?? null, $data['approved_minutes'] ?? null, (bool) ($data['field_access_approved'] ?? false))]);
     }
 
     private function filters(Request $request): array
     {
         $data = $request->validate([
-            'category' => ['sometimes', Rule::in(['wfh', 'overtime', 'attendance_correction', 'finance_expense', 'finance_invoice', 'finance_revenue'])],
+            'category' => ['sometimes', Rule::in(['wfh', 'official_duty', 'overtime', 'attendance_correction', 'finance_expense', 'finance_invoice', 'finance_revenue'])],
             'status' => ['sometimes', Rule::in(['pending', 'approved', 'rejected', 'cancelled', 'withdrawn'])],
             'from' => ['sometimes', 'date_format:Y-m-d'],
             'to' => ['sometimes', 'date_format:Y-m-d', 'after_or_equal:from'],

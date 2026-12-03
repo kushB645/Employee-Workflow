@@ -58,10 +58,15 @@ class SystemAccessSessionService
         }, 3);
 
         if ($location !== null) {
-            app(OfficeGeofenceService::class)->verify($employee, $location, $now);
+            $fieldDutyId = $request->session()->get('auth.field_duty_id');
+            if (! is_int($fieldDutyId)) {
+                app(OfficeGeofenceService::class)->verify($employee, $location, $now);
+            } elseif (! app(OfficialDutyEligibilityResolver::class)->isApprovedRequestEffective($employee, $fieldDutyId, $now)) {
+                throw new RuntimeException('Official duty field access expired before the system session was recorded.');
+            }
         }
         $this->recordLocation($employee, $accessSessionId, 'login', $location, $now,
-            $location === null ? 'not_provided' : 'verified');
+            $location === null ? 'not_provided' : (is_int($request->session()->get('auth.field_duty_id')) ? 'pending' : 'verified'));
     }
 
     public function recordLogout(User $user, Request $request): void

@@ -4,10 +4,12 @@ namespace App\Http\Responses;
 
 use App\Models\User;
 use App\Services\Employees\AuthenticationSecurityAudit;
+use App\Services\Employees\OfficialDutyEligibilityResolver;
 use App\Services\Employees\SystemAccessSessionService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Laravel\Fortify\Contracts\LoginResponse;
 
 class AuthenticationLoginResponse implements LoginResponse
@@ -28,7 +30,7 @@ class AuthenticationLoginResponse implements LoginResponse
             $mode = $request->session()->pull('auth.login_mode_pending');
             $request->session()->forget('auth.login_location_captured_at');
             $location = $request->session()->pull('auth.login_location_payload');
-            if (! in_array($mode, ['location', 'wfh_exempt'], true)) {
+            if (! in_array($mode, ['location', 'wfh_exempt', 'field_access'], true)) {
                 Auth::guard('web')->logout();
                 $request->session()->invalidate();
                 $request->session()->regenerateToken();
@@ -37,10 +39,26 @@ class AuthenticationLoginResponse implements LoginResponse
             }
 
             $exempt = $mode === 'wfh_exempt';
+            $fieldDutyId = $request->session()->pull('auth.field_duty_pending');
+            if ($mode === 'field_access' && (! is_int($fieldDutyId) || $user->employee === null
+                || ! app(OfficialDutyEligibilityResolver::class)
+                    ->isApprovedRequestEffective($user->employee, $fieldDutyId, CarbonImmutable::now('UTC')))) {
+                Auth::guard('web')->logout();
+                $request->session()->invalidate();
+                $request->session()->regenerateToken();
+
+                return response()->json(['message' => 'Authentication is temporarily unavailable.'], 503);
+            }
+
+            if ($mode === 'field_access') {
+                $request->session()->put('auth.field_duty_id', $fieldDutyId);
+            }
 
             try {
-                app(SystemAccessSessionService::class)->recordLogin($user, $request, is_array($location) ? $location : null);
-                app(AuthenticationSecurityAudit::class)->record($user, $exempt ? 'auth.wfh_exemption_used' : 'auth.location_login');
+                DB::transaction(function () use ($user, $request, $location, $exempt, $mode): void {
+                    app(SystemAccessSessionService::class)->recordLogin($user, $request, is_array($location) ? $location : null);
+                    app(AuthenticationSecurityAudit::class)->record($user, $exempt ? 'auth.wfh_exemption_used' : ($mode === 'field_access' ? 'auth.field_access_used' : 'auth.location_login'));
+                }, 3);
             } catch (\Throwable) {
                 Auth::guard('web')->logout();
                 $request->session()->invalidate();
@@ -53,6 +71,9 @@ class AuthenticationLoginResponse implements LoginResponse
                 $request->session()->put('auth.wfh_exempt', $user->id);
             } else {
                 $request->session()->forget('auth.wfh_exempt');
+            }
+            if ($mode !== 'field_access') {
+                $request->session()->forget('auth.field_duty_id');
             }
 
             User::query()

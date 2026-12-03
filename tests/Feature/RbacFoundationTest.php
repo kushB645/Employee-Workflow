@@ -140,6 +140,9 @@ class RbacFoundationTest extends TestCase
             'finance.policy.manage',
             'finance.project.view',
             'finance.revenue.manage',
+            'official-duty.requests.assign',
+            'official-duty.requests.decide',
+            'official-duty.requests.manage-own',
             'organization.chart.view',
             'organization.departments.archive',
             'organization.departments.manage',
@@ -170,7 +173,11 @@ class RbacFoundationTest extends TestCase
             'wfh.requests.manage-own',
         ], $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(165, DB::table('role_has_permissions')->count());
+        $this->assertSame(174, DB::table('role_has_permissions')->count());
+        $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('official-duty.requests.assign'));
+        $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('official-duty.requests.decide'));
+        $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('official-duty.requests.decide'));
+        $this->assertFalse(Role::findByName('Admin', 'web')->hasPermissionTo('official-duty.requests.assign'));
         $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('finance.project.view'));
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('finance.expenses.submit'));
         $this->assertFalse(Role::findByName('Manager', 'web')->hasPermissionTo('finance.revenue.manage'));

@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Services\Employees\AuthenticationSecurityAudit;
 use App\Services\Employees\LoginLocationPolicy;
 use App\Services\Employees\OfficeGeofenceService;
+use App\Services\Employees\OfficialDutyEligibilityResolver;
 use App\Services\Employees\SystemAccessSessionService;
 use App\Services\Employees\WfhEligibilityResolver;
 use Carbon\CarbonImmutable;
@@ -140,14 +141,29 @@ class AuthenticationServiceProvider extends ServiceProvider
             }
 
             if ($location !== null) {
+                $fieldDutyId = null;
                 $error = app(LoginLocationPolicy::class)->error($location, $now);
                 if ($error === null) {
                     try {
                         $geofence = app(OfficeGeofenceService::class);
                         $geofence->assertNotReplayed($user->employee, $location);
+                    } catch (ValidationException) {
+                        $error = 'location_replayed';
+                    }
+                }
+                if ($error === null) {
+                    try {
                         $geofence->verify($user->employee, $location, $now);
                     } catch (ValidationException) {
-                        $error = 'office_geofence';
+                        try {
+                            $fieldDutyId = $user->employee === null ? null
+                                : app(OfficialDutyEligibilityResolver::class)->approvedFieldAccessId($user->employee, $now);
+                        } catch (\Throwable) {
+                            $fieldDutyId = null;
+                        }
+                        if ($fieldDutyId === null) {
+                            $error = 'office_geofence';
+                        }
                     }
                 }
                 if ($error !== null) {
@@ -167,9 +183,14 @@ class AuthenticationServiceProvider extends ServiceProvider
                     'accuracy_meters' => (float) $location['accuracy_meters'],
                     'captured_at' => $location['captured_at'],
                 ]);
+                if ($fieldDutyId !== null) {
+                    $request->session()->put('auth.field_duty_pending', $fieldDutyId);
+                } else {
+                    $request->session()->forget('auth.field_duty_pending');
+                }
             }
 
-            $request->session()->put('auth.login_mode_pending', $location === null ? 'wfh_exempt' : 'location');
+            $request->session()->put('auth.login_mode_pending', $location === null ? 'wfh_exempt' : ($fieldDutyId === null ? 'location' : 'field_access'));
 
             return $user;
         });

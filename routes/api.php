@@ -20,6 +20,7 @@ use App\Http\Controllers\Api\V1\EmployeeWfhRequestController;
 use App\Http\Controllers\Api\V1\MeController;
 use App\Http\Controllers\Api\V1\MfaController;
 use App\Http\Controllers\Api\V1\NotificationController;
+use App\Http\Controllers\Api\V1\OfficialDutyController;
 use App\Http\Controllers\Api\V1\OrganizationCatalogController;
 use App\Http\Controllers\Api\V1\OrganizationStructureController;
 use App\Http\Controllers\Api\V1\OvertimeRequestController;
@@ -70,12 +71,29 @@ Route::prefix('v1')
         Route::post('/notifications/{id}/read', [NotificationController::class, 'markRead'])
             ->middleware('throttle:60,1')->name('api.v1.notifications.read');
 
+        Route::get('/official-duty-requests', [OfficialDutyController::class, 'index'])
+            ->middleware('permission:official-duty.requests.manage-own')->name('api.v1.official-duty.index');
+        Route::post('/official-duty-requests', [OfficialDutyController::class, 'store'])
+            ->middleware(['permission:official-duty.requests.manage-own', 'throttle:10,1'])->name('api.v1.official-duty.store');
+        Route::post('/employees/{employee}/official-duty-requests', [OfficialDutyController::class, 'assign'])
+            ->whereNumber('employee')->middleware(['permission:official-duty.requests.assign', 'throttle:10,1'])->name('api.v1.official-duty.assign');
+        Route::get('/reporting/official-duty-requests', [OfficialDutyController::class, 'review'])
+            ->middleware('permission:official-duty.requests.decide')->name('api.v1.official-duty.review');
+        Route::post('/official-duty-requests/{duty}/decision', [OfficialDutyController::class, 'decide'])
+            ->whereNumber('duty')->middleware(['permission:official-duty.requests.decide', 'throttle:20,1'])->name('api.v1.official-duty.decide');
+        Route::post('/official-duty-requests/{duty}/cancel', [OfficialDutyController::class, 'cancel'])
+            ->whereNumber('duty')->middleware(['permission:official-duty.requests.manage-own', 'throttle:10,1'])->name('api.v1.official-duty.cancel');
+        Route::post('/official-duty-requests/{duty}/revoke', [OfficialDutyController::class, 'revoke'])
+            ->whereNumber('duty')->middleware(['permission:official-duty.requests.decide', 'throttle:20,1'])->name('api.v1.official-duty.revoke');
+        Route::patch('/official-duty-requests/{duty}', [OfficialDutyController::class, 'correct'])
+            ->whereNumber('duty')->middleware(['permission:official-duty.requests.decide', 'throttle:10,1'])->name('api.v1.official-duty.correct');
+
         Route::get('/approvals', [CentralApprovalController::class, 'index'])->name('api.v1.approvals.index');
         Route::get('/approvals/counts', [CentralApprovalController::class, 'counts'])->name('api.v1.approvals.counts');
         Route::get('/approvals/{category}/{id}', [CentralApprovalController::class, 'show'])
-            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction', 'finance_expense', 'finance_invoice', 'finance_revenue'])->whereNumber('id')->name('api.v1.approvals.show');
+            ->whereIn('category', ['wfh', 'official_duty', 'overtime', 'attendance_correction', 'finance_expense', 'finance_invoice', 'finance_revenue'])->whereNumber('id')->name('api.v1.approvals.show');
         Route::post('/approvals/{category}/{id}/decision', [CentralApprovalController::class, 'decide'])
-            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction', 'finance_expense', 'finance_invoice', 'finance_revenue'])->whereNumber('id')
+            ->whereIn('category', ['wfh', 'official_duty', 'overtime', 'attendance_correction', 'finance_expense', 'finance_invoice', 'finance_revenue'])->whereNumber('id')
             ->middleware('throttle:20,1')->name('api.v1.approvals.decide');
 
         Route::get('/finance/reports', [ProjectFinanceController::class, 'organizationReport'])

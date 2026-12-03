@@ -27,6 +27,7 @@ class DatabaseSeeder extends Seeder
 
         $permissionsByRole = [
             'Employee' => [
+                'official-duty.requests.manage-own',
                 'overtime.requests.manage-own',
                 'wfh.requests.manage-own',
                 'employees.reporting.view',
@@ -39,6 +40,9 @@ class DatabaseSeeder extends Seeder
                 'desktop.presence.view-own',
             ],
             'Team Leader' => [
+                'official-duty.requests.manage-own',
+                'official-duty.requests.assign',
+                'official-duty.requests.decide',
                 'finance.project.view',
                 'overtime.requests.manage-own',
                 'overtime.requests.review.team',
@@ -64,6 +68,9 @@ class DatabaseSeeder extends Seeder
                 'desktop.presence.view.team',
             ],
             'Manager' => [
+                'official-duty.requests.manage-own',
+                'official-duty.requests.assign',
+                'official-duty.requests.decide',
                 'finance.project.view',
                 'finance.expenses.submit',
                 'overtime.requests.manage-own',
@@ -93,6 +100,7 @@ class DatabaseSeeder extends Seeder
                 'desktop.presence.view.department',
             ],
             'HR' => [
+                'official-duty.requests.manage-own',
                 'finance.project.view',
                 'finance.organization.view',
                 'finance.expenses.submit',
@@ -137,6 +145,7 @@ class DatabaseSeeder extends Seeder
                 'desktop.presence.view.all',
             ],
             'Admin' => [
+                'official-duty.requests.manage-own',
                 'finance.project.view',
                 'finance.organization.view',
                 'finance.organization.manage',

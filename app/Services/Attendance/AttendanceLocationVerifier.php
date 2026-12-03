@@ -6,6 +6,7 @@ use App\Models\AttendanceSession;
 use App\Models\Employee;
 use App\Services\Employees\LoginLocationPolicy;
 use App\Services\Employees\OfficeGeofenceService;
+use App\Services\Employees\OfficialDutyEligibilityResolver;
 use App\Services\Employees\SystemAccessSessionService;
 use App\Services\Employees\WfhEligibilityResolver;
 use Carbon\CarbonImmutable;
@@ -18,6 +19,7 @@ class AttendanceLocationVerifier
     public function __construct(
         private readonly LoginLocationPolicy $locationPolicy,
         private readonly OfficeGeofenceService $officeGeofences,
+        private readonly OfficialDutyEligibilityResolver $officialDuty,
         private readonly WfhEligibilityResolver $wfhEligibility,
         private readonly SystemAccessSessionService $systemAccessSessions,
     ) {}
@@ -54,6 +56,21 @@ class AttendanceLocationVerifier
             throw ValidationException::withMessages(['location' => 'The submitted location is invalid or stale.']);
         }
         $this->officeGeofences->assertNotReplayed($employee, $location);
+
+        if ($workMode === 'field') {
+            if ($this->officialDuty->approvedFieldAccessId($employee, $nowUtc) === null) {
+                throw ValidationException::withMessages(['location' => 'Approved official duty is required for field work.']);
+            }
+
+            return [
+                'latitude' => (float) $location['latitude'],
+                'longitude' => (float) $location['longitude'],
+                'accuracy_meters' => (float) $location['accuracy_meters'],
+                'captured_at_utc' => CarbonImmutable::parse($location['captured_at'])->utc(),
+                'verification_status' => 'pending',
+                'approved_work_location_id' => null,
+            ];
+        }
 
         if ($workMode === 'office') {
             $outcome = $this->officeGeofences->verify($employee, $location, $nowUtc, $officeId);
