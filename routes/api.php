@@ -21,6 +21,7 @@ use App\Http\Controllers\Api\V1\NotificationController;
 use App\Http\Controllers\Api\V1\OrganizationCatalogController;
 use App\Http\Controllers\Api\V1\OrganizationStructureController;
 use App\Http\Controllers\Api\V1\OvertimeRequestController;
+use App\Http\Controllers\Api\V1\ProjectFinanceController;
 use App\Http\Controllers\Api\V1\ShiftScheduleController;
 use App\Http\Controllers\Api\V1\WorkModeController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
@@ -63,10 +64,44 @@ Route::prefix('v1')
         Route::get('/approvals', [CentralApprovalController::class, 'index'])->name('api.v1.approvals.index');
         Route::get('/approvals/counts', [CentralApprovalController::class, 'counts'])->name('api.v1.approvals.counts');
         Route::get('/approvals/{category}/{id}', [CentralApprovalController::class, 'show'])
-            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction'])->whereNumber('id')->name('api.v1.approvals.show');
+            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction', 'finance_expense', 'finance_invoice', 'finance_revenue'])->whereNumber('id')->name('api.v1.approvals.show');
         Route::post('/approvals/{category}/{id}/decision', [CentralApprovalController::class, 'decide'])
-            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction'])->whereNumber('id')
+            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction', 'finance_expense', 'finance_invoice', 'finance_revenue'])->whereNumber('id')
             ->middleware('throttle:20,1')->name('api.v1.approvals.decide');
+
+        Route::get('/finance/reports', [ProjectFinanceController::class, 'organizationReport'])
+            ->middleware('permission:finance.organization.view')->name('api.v1.finance.reports.index');
+        Route::patch('/finance/policy/monthly-cost-basis-hours', [ProjectFinanceController::class, 'configureCostBasis'])
+            ->middleware('permission:finance.policy.manage')->name('api.v1.finance.policy.cost-basis.update');
+        Route::get('/finance/expense-categories', [ProjectFinanceController::class, 'expenseCategories'])
+            ->middleware('permission:finance.project.view')->name('api.v1.finance.expense-categories.index');
+        Route::patch('/finance/expense-categories/{category}/allocation-method', [ProjectFinanceController::class, 'updateExpenseAllocationMethod'])
+            ->whereNumber('category')->middleware('permission:finance.policy.manage')->name('api.v1.finance.expense-categories.allocation-method.update');
+        Route::post('/finance/expenses', [ProjectFinanceController::class, 'submitExpense'])
+            ->middleware(['permission:finance.expenses.submit', 'throttle:20,1'])->name('api.v1.finance.expenses.store');
+        Route::post('/finance/expenses/{expense}/documents', [ProjectFinanceController::class, 'uploadExpenseDocument'])
+            ->whereNumber('expense')->middleware(['permission:finance.expenses.submit', 'throttle:10,1'])->name('api.v1.finance.expenses.documents.store');
+        Route::get('/finance/expenses/{expense}/documents/{document}', [ProjectFinanceController::class, 'downloadExpenseDocument'])
+            ->whereNumber('expense')->whereNumber('document')->middleware('permission:finance.project.view')->name('api.v1.finance.expenses.documents.show');
+        Route::post('/finance/expenses/{expense}/allocations', [ProjectFinanceController::class, 'allocateExpense'])
+            ->whereNumber('expense')->middleware('permission:finance.expense-allocations.manage')->name('api.v1.finance.expenses.allocations.store');
+
+        Route::get('/projects/{project}/finance', [ProjectFinanceController::class, 'report'])
+            ->whereNumber('project')->middleware('permission:finance.project.view')->name('api.v1.projects.finance.show');
+        Route::patch('/projects/{project}/finance/budget', [ProjectFinanceController::class, 'updateBudget'])
+            ->whereNumber('project')->middleware('permission:finance.revenue.manage')->name('api.v1.projects.finance.budget.update');
+        Route::post('/projects/{project}/finance/revenue-records', [ProjectFinanceController::class, 'submitRevenue'])
+            ->whereNumber('project')->middleware(['permission:finance.revenue.manage', 'throttle:20,1'])->name('api.v1.projects.finance.revenue.store');
+        Route::post('/projects/{project}/finance/revenue-records/{record}/reversal', [ProjectFinanceController::class, 'reverseRevenue'])
+            ->whereNumber('project')->whereNumber('record')->middleware(['permission:finance.revenue.manage', 'throttle:10,1'])->name('api.v1.projects.finance.revenue.reverse');
+        Route::post('/projects/{project}/finance/invoices', [ProjectFinanceController::class, 'submitInvoice'])
+            ->whereNumber('project')->middleware(['permission:finance.invoices.manage', 'throttle:20,1'])->name('api.v1.projects.finance.invoices.store');
+        Route::post('/projects/{project}/finance/invoices/{invoice}/payments', [ProjectFinanceController::class, 'recordPayment'])
+            ->whereNumber('project')->whereNumber('invoice')->middleware(['permission:finance.revenue.manage', 'throttle:30,1'])->name('api.v1.projects.finance.invoice-payments.store');
+        Route::post('/projects/{project}/finance/invoices/{invoice}/payments/{payment}/reversal', [ProjectFinanceController::class, 'reversePayment'])
+            ->whereNumber('project')->whereNumber('invoice')->whereNumber('payment')->middleware(['permission:finance.revenue.manage', 'throttle:10,1'])->name('api.v1.projects.finance.invoice-payments.reverse');
+        Route::post('/projects/{project}/finance/employee-cost-allocations', [ProjectFinanceController::class, 'allocateEmployeeCosts'])
+            ->whereNumber('project')->middleware(['permission:finance.employee-costs.manage', 'throttle:10,1'])->name('api.v1.projects.finance.employee-costs.allocate');
 
         Route::get('/employees/{employee}/office-assignments', [EmployeeOfficeAssignmentController::class, 'index'])
             ->whereNumber('employee')->name('api.v1.employees.office-assignments.index');

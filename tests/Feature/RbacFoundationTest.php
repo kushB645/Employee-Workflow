@@ -127,6 +127,18 @@ class RbacFoundationTest extends TestCase
             'employees.reporting.view',
             'employees.team-members.manage',
             'employees.team-members.view',
+            'finance.approvals.review',
+            'finance.employee-costs.manage',
+            'finance.employee-costs.view',
+            'finance.expense-allocations.manage',
+            'finance.expenses.manage',
+            'finance.expenses.submit',
+            'finance.invoices.manage',
+            'finance.organization.manage',
+            'finance.organization.view',
+            'finance.policy.manage',
+            'finance.project.view',
+            'finance.revenue.manage',
             'organization.chart.view',
             'organization.departments.archive',
             'organization.departments.manage',
@@ -157,7 +169,13 @@ class RbacFoundationTest extends TestCase
             'wfh.requests.manage-own',
         ], $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(145, DB::table('role_has_permissions')->count());
+        $this->assertSame(163, DB::table('role_has_permissions')->count());
+        $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('finance.project.view'));
+        $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('finance.expenses.submit'));
+        $this->assertFalse(Role::findByName('Manager', 'web')->hasPermissionTo('finance.revenue.manage'));
+        $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('finance.organization.view'));
+        $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('finance.organization.manage'));
+        $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('finance.project.view'));
         $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('organization.employee-offices.manage'));
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('organization.employee-offices.manage'));
         $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('organization.offices.geofence.manage'));

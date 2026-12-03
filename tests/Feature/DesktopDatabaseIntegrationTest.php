@@ -55,7 +55,7 @@ class DesktopDatabaseIntegrationTest extends TestCase
         self::assertNotSame('', $cipher->Value);
 
         $tableCount = (int) $db->scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'");
-        self::assertSame(128, $tableCount);
+        self::assertSame(129, $tableCount);
         self::assertSame(1, (int) $db->table('migrations')
             ->where('migration', '2026_12_02_081915_create_desktop_devices_and_activity_intervals_tables')
             ->count());

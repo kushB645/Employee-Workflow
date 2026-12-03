@@ -41,7 +41,7 @@ class CentralApprovalController extends Controller
     private function filters(Request $request): array
     {
         $data = $request->validate([
-            'category' => ['sometimes', Rule::in(['wfh', 'overtime', 'attendance_correction'])],
+            'category' => ['sometimes', Rule::in(['wfh', 'overtime', 'attendance_correction', 'finance_expense', 'finance_invoice', 'finance_revenue'])],
             'status' => ['sometimes', Rule::in(['pending', 'approved', 'rejected', 'cancelled', 'withdrawn'])],
             'from' => ['sometimes', 'date_format:Y-m-d'],
             'to' => ['sometimes', 'date_format:Y-m-d', 'after_or_equal:from'],

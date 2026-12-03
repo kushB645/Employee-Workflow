@@ -2,7 +2,10 @@
 
 namespace Database\Seeders;
 
+use Carbon\CarbonImmutable;
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 
@@ -36,6 +39,7 @@ class DatabaseSeeder extends Seeder
                 'desktop.presence.view-own',
             ],
             'Team Leader' => [
+                'finance.project.view',
                 'overtime.requests.manage-own',
                 'overtime.requests.review.team',
                 'wfh.requests.manage-own',
@@ -60,6 +64,8 @@ class DatabaseSeeder extends Seeder
                 'desktop.presence.view.team',
             ],
             'Manager' => [
+                'finance.project.view',
+                'finance.expenses.submit',
                 'overtime.requests.manage-own',
                 'overtime.requests.review.direct',
                 'employees.invite',
@@ -87,6 +93,9 @@ class DatabaseSeeder extends Seeder
                 'desktop.presence.view.department',
             ],
             'HR' => [
+                'finance.project.view',
+                'finance.organization.view',
+                'finance.expenses.submit',
                 'wfh.requests.manage-own',
                 'employees.reporting.view',
                 'schedules.manage.all',
@@ -127,6 +136,18 @@ class DatabaseSeeder extends Seeder
                 'desktop.presence.view.all',
             ],
             'Admin' => [
+                'finance.project.view',
+                'finance.organization.view',
+                'finance.organization.manage',
+                'finance.revenue.manage',
+                'finance.invoices.manage',
+                'finance.expenses.manage',
+                'finance.expenses.submit',
+                'finance.approvals.review',
+                'finance.employee-costs.view',
+                'finance.employee-costs.manage',
+                'finance.expense-allocations.manage',
+                'finance.policy.manage',
                 'employees.invite',
                 'wfh.requests.manage-own',
                 'employees.reporting.view',
@@ -183,6 +204,22 @@ class DatabaseSeeder extends Seeder
                 ]);
 
                 $roles[$roleName]->givePermissionTo($permission);
+            }
+        }
+
+        if (Schema::hasTable('expense_categories')) {
+            $now = CarbonImmutable::now('UTC');
+            foreach ([
+                ['EMPLOYEE_COST', 'Employee costs', 'employee', 'direct'],
+                ['FIXED_OVERHEAD', 'Fixed expenses', 'fixed', 'manual'],
+                ['VENDOR_EXPENSE', 'Vendor expenses', 'vendor', 'direct'],
+                ['OTHER_PROJECT', 'Other project expenses', 'other', 'direct'],
+            ] as [$code, $name, $class, $method]) {
+                DB::table('expense_categories')->insertOrIgnore([
+                    'code' => $code, 'name' => $name, 'cost_class' => $class,
+                    'allocation_method' => $method, 'approval_required' => true, 'status' => 'active',
+                    'created_at' => $now, 'updated_at' => $now,
+                ]);
             }
         }
     }
