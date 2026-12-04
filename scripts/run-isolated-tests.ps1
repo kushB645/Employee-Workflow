@@ -22,7 +22,9 @@ $mutex = [Threading.Mutex]::new($false, 'Local\EEV-Workforce-MySQL-Integration-T
 $hasLock = $false
 $testExitCode = 1
 $environmentNames = @(
-    'APP_ENV', 'APP_KEY', 'DB_CONNECTION', 'DB_DATABASE', 'DB_URL', 'CACHE_STORE', 'SESSION_DRIVER',
+    'APP_ENV', 'APP_KEY', 'APP_MAINTENANCE_DRIVER', 'BCRYPT_ROUNDS', 'BROADCAST_CONNECTION',
+    'DB_CONNECTION', 'DB_DATABASE', 'DB_URL', 'CACHE_STORE', 'PULSE_ENABLED', 'TELESCOPE_ENABLED',
+    'NIGHTWATCH_ENABLED', 'SESSION_DRIVER',
     'QUEUE_CONNECTION', 'MAIL_MAILER', 'ORG_TEST_DB_HOST', 'ORG_TEST_DB_PORT', 'ORG_TEST_DB_DATABASE',
     'ORG_TEST_DB_USERNAME', 'ORG_TEST_DB_PASSWORD', 'ORG_TEST_DB_SSL_CA', 'EEV_TEST_ADMIN_PASSWORD'
 )
@@ -131,7 +133,9 @@ connect-timeout=3
     foreach ($name in $environmentNames) { $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
     $settings = @{
         APP_ENV='testing'; APP_KEY=('base64:'+[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)))
+        APP_MAINTENANCE_DRIVER='file'; BCRYPT_ROUNDS='4'; BROADCAST_CONNECTION='null'
         DB_CONNECTION='sqlite'; DB_DATABASE=':memory:'; DB_URL=''; CACHE_STORE='array'; SESSION_DRIVER='array'
+        PULSE_ENABLED='false'; TELESCOPE_ENABLED='false'; NIGHTWATCH_ENABLED='false'
         QUEUE_CONNECTION='sync'; MAIL_MAILER='array'; ORG_TEST_DB_HOST='127.0.0.1'; ORG_TEST_DB_PORT='13318'
         ORG_TEST_DB_DATABASE='eev_workforce_test'; ORG_TEST_DB_USERNAME='eev_test_runner'; ORG_TEST_DB_PASSWORD=$runnerPassword
         ORG_TEST_DB_SSL_CA=$caPath; EEV_TEST_ADMIN_PASSWORD=$adminPassword
@@ -156,7 +160,7 @@ connect-timeout=3
         }
         # The test process receives only the DML account, never the provisioning credential.
         [Environment]::SetEnvironmentVariable('EEV_TEST_ADMIN_PASSWORD', $null, 'Process')
-        $testArguments = @((Join-Path $repoRoot 'vendor/phpunit/phpunit/phpunit'), '--configuration', (Join-Path $repoRoot 'phpunit.xml'), '--no-progress')
+        $testArguments = @((Join-Path $repoRoot 'vendor/phpunit/phpunit/phpunit'), '--no-configuration', '--no-progress', 'tests')
         if ($TestFilter) { $testArguments += @('--filter', $TestFilter) }
         & $php @testArguments
         $testExitCode = $LASTEXITCODE

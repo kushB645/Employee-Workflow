@@ -44,7 +44,7 @@ class EmployeeOnboardingService
         }
         $now = CarbonImmutable::now('UTC');
         $policies = DB::table('policy_documents')->where('status', 'published')
-            ->where('mandatory', true)->where('effective_from_utc', '<=', $now)
+            ->where('effective_from_utc', '<=', $now)
             ->where(fn ($q) => $q->whereNull('retired_at_utc')->orWhere('retired_at_utc', '>', $now))
             ->pluck('id');
         // Missing published requirements fail closed until HR configures content.

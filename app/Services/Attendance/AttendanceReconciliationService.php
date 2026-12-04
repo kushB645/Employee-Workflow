@@ -99,6 +99,9 @@ class AttendanceReconciliationService
                 (int) $day->employee_id,
                 $day->work_date->toDateString(),
             );
+            $approvedTcr = $tcr['report_id'] !== null
+                && DB::table('daily_tcr_reports')->where('id', $tcr['report_id'])
+                    ->whereIn('status', ['approved', 'locked'])->exists();
 
             $reconciliationId = DB::table('attendance_reconciliations')
                 ->where('attendance_day_id', $day->getKey())
@@ -111,7 +114,7 @@ class AttendanceReconciliationService
                 'tcr_status' => $tcr['status'],
                 'result_status' => $biometricStatus !== 'present' || $systemStatus !== 'present' || $workSessionStatus !== 'present'
                     ? 'review_required'
-                    : 'tcr_pending',
+                    : ($approvedTcr ? 'verified' : 'tcr_pending'),
                 'rules_version' => 1,
                 'reconciled_at_utc' => CarbonImmutable::now('UTC'),
                 'updated_at' => CarbonImmutable::now('UTC'),

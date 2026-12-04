@@ -24,6 +24,7 @@ use App\Services\Attendance\AttendanceService;
 use App\Services\Attendance\AttendanceWorkSummaryService;
 use App\Services\Attendance\DailyTcrEvidenceReader;
 use App\Services\Attendance\OvertimeRequestService;
+use App\Services\Attendance\TcrDraftService;
 use App\Services\Attendance\WorkModeLifecycleService;
 use App\Services\Attendance\WorkModeService;
 use App\Services\Desktop\DesktopActivitySyncService;
@@ -1578,6 +1579,72 @@ class AttendanceFoundationTest extends TestCase
                 CarbonImmutable::parse($ended->ended_at_utc)->getTimestamp()
                 - CarbonImmutable::parse($ended->started_at_utc)->getTimestamp(),
             ));
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
+    }
+
+    public function test_tcr_draft_displays_declared_offline_work_and_unverified_attendance_evidence(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], [
+            'tcr.manage.own', 'tcr.view.own', 'attendance.sessions.manage-own', 'attendance.history.view-own',
+        ]);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id, 'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id, 'work_date' => '2026-12-02', 'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $session = AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id, 'employee_id' => $context['employee']->id, 'session_number' => 1,
+            'check_in_at_utc' => '2026-12-02 06:00:00', 'check_in_source' => 'manual_entry',
+            'work_mode' => 'office', 'office_id' => $context['office']->id,
+        ]);
+        $modes = app(WorkModeService::class);
+        $attendance = app(AttendanceService::class);
+        $request = Request::create('/api/v1/attendance/work-sessions/'.$session->id.'/end', 'POST');
+
+        try {
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:01:00', 'UTC'));
+            $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:06:00', 'UTC'));
+            $modes->switch($context['user'], $session->id, [
+                'mode' => 'NON_SYSTEM_WORK', 'non_system_category' => 'meeting',
+                'description' => 'Offline client planning meeting.',
+            ]);
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:10:00', 'UTC'));
+            $break = $attendance->startBreak($context['user'], $session->id, []);
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:15:00', 'UTC'));
+            $attendance->endBreak($context['user'], $session->id, $break->id);
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:16:00', 'UTC'));
+            $modes->switch($context['user'], $session->id, ['mode' => 'SYSTEM_WORK']);
+            CarbonImmutable::setTestNow(CarbonImmutable::parse('2026-12-02 06:20:00', 'UTC'));
+            $attendance->end($context['user'], $request, $session->id, ['location' => [
+                'latitude' => 12.9716, 'longitude' => 77.5946, 'accuracy_meters' => 10,
+                'captured_at' => '2026-12-02T06:20:00Z',
+            ]]);
+
+            try {
+                app(TcrDraftService::class)->save($context['user'], '2026-12-02', [[
+                    'work_description' => 'Must not overlap the recorded break', 'start_time' => '11:40',
+                    'hours' => 0, 'minutes' => 10,
+                ]]);
+                $this->fail('A timed TCR entry must not overlap a recorded break.');
+            } catch (ValidationException $exception) {
+                $this->assertArrayHasKey('entries.0.start_time', $exception->errors());
+            }
+            $draft = app(TcrDraftService::class)->save($context['user'], '2026-12-02', []);
+            $this->assertSame(1200, $draft['work_evidence']['computer_activity']['gross_recorded_seconds']);
+            $this->assertSame(300, $draft['work_evidence']['time_classification']['break_seconds']);
+            $this->assertSame(240, $draft['work_evidence']['time_classification']['declared_non_system_seconds']);
+            $this->assertSame(540, $draft['work_evidence']['time_classification']['system_work_seconds']);
+            $this->assertSame(660, $draft['work_evidence']['computer_activity']['unknown_or_unverified_seconds']);
+            $this->assertSame(0, $draft['work_evidence']['computer_activity']['system_idle_seconds']);
+            $this->assertSame('Offline client planning meeting.', $draft['work_evidence']['non_system_work'][0]['description']);
+            $this->assertSame(240, $draft['work_evidence']['non_system_work'][0]['recorded_seconds']);
+            $this->assertSame(0, $draft['work_evidence']['overtime']['requested_minutes']);
+            $this->assertFalse($draft['work_evidence']['overtime']['counted_again_in_tcr_total']);
+            $this->assertTrue($draft['work_evidence']['manual_review_flag']);
+            $this->assertFalse($draft['work_evidence']['productivity_certified']);
         } finally {
             CarbonImmutable::setTestNow();
         }

@@ -6,6 +6,7 @@ use App\Models\Employee;
 use App\Models\EmployeeDocument;
 use App\Models\User;
 use Carbon\CarbonImmutable;
+use Closure;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Http\UploadedFile;
@@ -32,16 +33,23 @@ class EmployeeDocumentService
     public function upload(
         User $actor, Employee $employee, string $type, UploadedFile $file,
         ?int $employmentHistoryId = null, ?int $expectedDocumentId = null, ?string $employmentEvidencePeriod = null,
+        bool $managedSalaryDocument = false, ?Closure $onStored = null,
     ): EmployeeDocument {
         Gate::forUser($actor)->authorize('upload', [EmployeeDocument::class, $employee]);
         if (! in_array($type, config('employee-documents.types'), true)) {
             throw ValidationException::withMessages(['document_type' => 'Select a supported document type.']);
         }
+        $currentSalaryDocument = in_array($type, ['salary_slip', 'form16'], true);
+        if ($currentSalaryDocument) {
+            abort_unless($managedSalaryDocument, 403);
+            Gate::forUser($actor)->authorize('uploadCurrentSalary', [EmployeeDocument::class, $employee]);
+        }
         $salarySlip = $type === config('employee-documents.salary_slip_type');
+        $salarySlipDocument = $salarySlip || $type === config('employee-documents.current_salary_slip_type');
         if (in_array($type, config('employee-documents.salary_evidence_types', []), true)) {
             Gate::forUser($actor)->authorize('uploadSalary', [EmployeeDocument::class, $employee]);
         }
-        if ($salarySlip) {
+        if ($salarySlipDocument) {
             $periodParts = $employmentEvidencePeriod === null ? [] : array_map('intval', explode('-', $employmentEvidencePeriod));
             if ($employmentEvidencePeriod === null || ! preg_match('/^\d{4}-(0[1-9]|1[0-2])-01$/D', $employmentEvidencePeriod)
                 || count($periodParts) !== 3 || ! checkdate($periodParts[1], $periodParts[2], $periodParts[0])) {
@@ -97,10 +105,13 @@ class EmployeeDocumentService
             if (! hash_equals($info['hash'], hash_file('sha256', $disk->path($key)))) {
                 throw new ServiceUnavailableHttpException(null, 'Document storage is unavailable.');
             }
-            $document = DB::transaction(function () use ($actor, $employee, $type, $key, $info, $employment, $employmentHistoryId, $expectedDocumentId, $employmentEvidencePeriod, $salarySlip, $context): EmployeeDocument {
+            $document = DB::transaction(function () use ($actor, $employee, $type, $key, $info, $employment, $employmentHistoryId, $expectedDocumentId, $employmentEvidencePeriod, $salarySlip, $context, $currentSalaryDocument, $onStored): EmployeeDocument {
                 $locked = Employee::query()->lockForUpdate()->findOrFail($employee->id);
                 $lockedActor = User::query()->lockForUpdate()->findOrFail($actor->id);
                 Gate::forUser($lockedActor)->authorize('upload', [EmployeeDocument::class, $locked]);
+                if ($currentSalaryDocument) {
+                    Gate::forUser($lockedActor)->authorize('uploadCurrentSalary', [EmployeeDocument::class, $locked]);
+                }
                 if (in_array($type, config('employee-documents.salary_evidence_types', []), true)) {
                     Gate::forUser($lockedActor)->authorize('uploadSalary', [EmployeeDocument::class, $locked]);
                 }
@@ -171,6 +182,7 @@ class EmployeeDocumentService
                     'employment_history_id' => $employmentHistoryId,
                     'employment_evidence_period' => $employmentEvidencePeriod,
                 ]);
+                $onStored?->__invoke($document, $locked, $lockedActor);
 
                 return $document;
             });
