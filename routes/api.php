@@ -23,6 +23,10 @@ use App\Http\Controllers\Api\V1\NotificationController;
 use App\Http\Controllers\Api\V1\OrganizationCatalogController;
 use App\Http\Controllers\Api\V1\OrganizationStructureController;
 use App\Http\Controllers\Api\V1\OvertimeRequestController;
+use App\Http\Controllers\Api\V1\ProjectCatalogController;
+use App\Http\Controllers\Api\V1\ProjectDashboardController;
+use App\Http\Controllers\Api\V1\ProjectMembershipController;
+use App\Http\Controllers\Api\V1\ProjectWorkController;
 use App\Http\Controllers\Api\V1\ShiftScheduleController;
 use App\Http\Controllers\Api\V1\WorkModeController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
@@ -353,6 +357,67 @@ Route::prefix('v1')
             ->whereNumber('employee')->name('api.v1.organization.employees.reporting-history');
         Route::get('/organization/chart', [OrganizationStructureController::class, 'organizationChart'])
             ->name('api.v1.organization.chart');
+
+        Route::get('/projects', [ProjectCatalogController::class, 'index'])->name('api.v1.projects.index');
+        Route::post('/projects', [ProjectCatalogController::class, 'store'])->middleware('throttle:20,1')->name('api.v1.projects.store');
+        Route::get('/projects/{project}', [ProjectCatalogController::class, 'show'])->whereNumber('project')->name('api.v1.projects.show');
+        Route::patch('/projects/{project}', [ProjectCatalogController::class, 'update'])->whereNumber('project')
+            ->middleware('throttle:30,1')->name('api.v1.projects.update');
+        Route::post('/projects/{project}/status', [ProjectCatalogController::class, 'transition'])->whereNumber('project')
+            ->middleware('throttle:20,1')->name('api.v1.projects.status');
+        Route::post('/projects/{project}/archive', [ProjectCatalogController::class, 'archive'])->whereNumber('project')
+            ->middleware('throttle:10,1')->name('api.v1.projects.archive');
+        Route::get('/projects/{project}/history', [ProjectCatalogController::class, 'history'])->whereNumber('project')
+            ->name('api.v1.projects.history');
+        Route::get('/projects/{project}/members', [ProjectMembershipController::class, 'index'])->whereNumber('project')
+            ->name('api.v1.projects.members.index');
+        Route::get('/projects/{project}/eligible-employees', [ProjectMembershipController::class, 'eligible'])
+            ->whereNumber('project')->name('api.v1.projects.eligible-employees.index');
+        Route::post('/projects/{project}/members', [ProjectMembershipController::class, 'store'])->whereNumber('project')
+            ->middleware('throttle:20,1')->name('api.v1.projects.members.store');
+        Route::post('/projects/{project}/members/{membership}/reassign', [ProjectMembershipController::class, 'reassign'])
+            ->whereNumber(['project', 'membership'])->middleware('throttle:20,1')->name('api.v1.projects.members.reassign');
+        Route::post('/projects/{project}/members/{membership}/end', [ProjectMembershipController::class, 'end'])
+            ->whereNumber(['project', 'membership'])->middleware('throttle:20,1')->name('api.v1.projects.members.end');
+        Route::get('/projects/{project}/milestones', [ProjectWorkController::class, 'milestones'])->whereNumber('project')
+            ->name('api.v1.projects.milestones.index');
+        Route::post('/projects/{project}/milestones', [ProjectWorkController::class, 'addMilestone'])->whereNumber('project')
+            ->middleware('throttle:20,1')->name('api.v1.projects.milestones.store');
+        Route::post('/projects/{project}/milestones/{milestone}/status', [ProjectWorkController::class, 'milestoneStatus'])
+            ->whereNumber(['project', 'milestone'])->middleware('throttle:20,1')->name('api.v1.projects.milestones.status');
+        Route::get('/projects/{project}/tasks', [ProjectWorkController::class, 'tasks'])->whereNumber('project')
+            ->name('api.v1.projects.tasks.index');
+        Route::post('/projects/{project}/tasks', [ProjectWorkController::class, 'addTask'])->whereNumber('project')
+            ->middleware('throttle:30,1')->name('api.v1.projects.tasks.store');
+        Route::patch('/projects/{project}/tasks/{task}', [ProjectWorkController::class, 'updateTask'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:30,1')->name('api.v1.projects.tasks.update');
+        Route::get('/projects/{project}/tasks/{task}', [ProjectWorkController::class, 'task'])->whereNumber(['project', 'task'])
+            ->name('api.v1.projects.tasks.show');
+        Route::post('/projects/{project}/tasks/{task}/status', [ProjectWorkController::class, 'status'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:30,1')->name('api.v1.projects.tasks.status');
+        Route::patch('/projects/{project}/tasks/{task}/progress', [ProjectWorkController::class, 'progress'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:30,1')->name('api.v1.projects.tasks.progress');
+        Route::post('/projects/{project}/tasks/{task}/reassign', [ProjectWorkController::class, 'reassign'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.reassign');
+        Route::get('/projects/{project}/tasks/{task}/history', [ProjectWorkController::class, 'history'])
+            ->whereNumber(['project', 'task'])->name('api.v1.projects.tasks.history');
+        Route::get('/projects/{project}/tasks/{task}/assignments', [ProjectWorkController::class, 'assignmentHistory'])
+            ->whereNumber(['project', 'task'])->name('api.v1.projects.tasks.assignments.index');
+        Route::get('/projects/{project}/tasks/{task}/comments', [ProjectWorkController::class, 'comments'])
+            ->whereNumber(['project', 'task'])->name('api.v1.projects.tasks.comments.index');
+        Route::post('/projects/{project}/tasks/{task}/comments', [ProjectWorkController::class, 'addComment'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:30,1')->name('api.v1.projects.tasks.comments.store');
+        Route::get('/projects/{project}/tasks/{task}/attachments', [ProjectWorkController::class, 'attachments'])
+            ->whereNumber(['project', 'task'])->name('api.v1.projects.tasks.attachments.index');
+        Route::post('/projects/{project}/tasks/{task}/attachments', [ProjectWorkController::class, 'uploadAttachment'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:10,1')->name('api.v1.projects.tasks.attachments.store');
+        Route::get('/projects/{project}/tasks/{task}/attachments/{attachment}/download', [ProjectWorkController::class, 'downloadAttachment'])
+            ->whereNumber(['project', 'task', 'attachment'])->middleware('throttle:30,1')
+            ->name('api.v1.projects.tasks.attachments.download');
+        Route::get('/project-dashboard/employee', [ProjectDashboardController::class, 'employee'])
+            ->name('api.v1.project-dashboard.employee');
+        Route::get('/project-dashboard/team', [ProjectDashboardController::class, 'team'])
+            ->name('api.v1.project-dashboard.team');
 
         require __DIR__.'/employee-profile.php';
     });
