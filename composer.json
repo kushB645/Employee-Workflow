@@ -12,6 +12,7 @@
         "laravel/framework": "^13.0",
         "laravel/sanctum": "4.*",
         "laravel/tinker": "^3.0",
+        "smalot/pdfparser": "^2.14",
         "spatie/laravel-permission": "8.*"
     },
     "require-dev": {

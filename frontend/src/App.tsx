@@ -8,6 +8,7 @@ import {
 } from './api';
 import { captureLoginLocation, LocationCaptureError } from './auth';
 import { OnboardingWorkflow } from './OnboardingWorkflow';
+import { AiAssistantPage } from './AiAssistantPage';
 import { onboardingDashboardAllowed } from './onboarding';
 import { backgrounds, defaultTheme, glass, loadTheme, saveTheme, type ThemeChoice } from './theme';
 import { roleFromWorkspace, type Role } from './workspace';
@@ -22,6 +23,7 @@ const navigation: Record<Role, NavItem[]> = {
     { label: 'On Duty', path: '/on-duty', icon: '▣' }, { label: 'Work Summary', path: '/work-summary', icon: '▥' },
     { label: 'TCR', path: '/tcr', icon: '▤' }, { label: 'Notifications', path: '/notifications', icon: '♢', endpoint: '/api/v1/notifications' },
     { label: 'Policies', path: '/policies', icon: '▧' },
+    { label: 'AI Assistant', path: '/assistant', icon: '✧' },
   ],
   'Team Leader': [
     { label: 'Dashboard', path: '/', icon: '⌂' }, { label: 'My Team', path: '/team', icon: '♧' },
@@ -29,6 +31,7 @@ const navigation: Record<Role, NavItem[]> = {
     { label: 'Tasks', path: '/tasks', icon: '◇' }, { label: 'Work Summaries', path: '/work-summary', icon: '▥' },
     { label: 'TCR Review', path: '/tcr', icon: '▤' }, { label: 'Approvals', path: '/approvals', icon: '✓', endpoint: '/api/v1/approvals' },
     { label: 'Meetings', path: '/meetings', icon: '♧' }, { label: 'Performance', path: '/performance', icon: '◈' },
+    { label: 'AI Assistant', path: '/assistant', icon: '✧' },
   ],
   Manager: [
     { label: 'Dashboard', path: '/', icon: '⌂' }, { label: 'My Team', path: '/team', icon: '♧' },
@@ -37,6 +40,7 @@ const navigation: Record<Role, NavItem[]> = {
     { label: 'Finance', path: '/finance', icon: '◉' }, { label: 'Approvals', path: '/approvals', icon: '✓', endpoint: '/api/v1/approvals' },
     { label: 'Leave', path: '/leave', icon: '◒' }, { label: 'Meetings', path: '/meetings', icon: '♧' },
     { label: 'Performance', path: '/performance', icon: '◈' },
+    { label: 'AI Assistant', path: '/assistant', icon: '✧' },
   ],
   HR: [
     { label: 'Dashboard', path: '/', icon: '⌂' }, { label: 'Employees', path: '/employees', icon: '♧' },
@@ -46,12 +50,14 @@ const navigation: Record<Role, NavItem[]> = {
     { label: 'Employee Exit', path: '/exit', icon: '↗' }, { label: 'Bulk Import', path: '/import', icon: '⇧' },
     { label: 'Directory', path: '/directory', icon: '▧' }, { label: 'Policies', path: '/policies', icon: '▥' },
     { label: 'Reports', path: '/reports', icon: '▤' },
+    { label: 'AI Assistant', path: '/assistant', icon: '✧' },
   ],
   Admin: [
     { label: 'Dashboard', path: '/', icon: '⌂' }, { label: 'Employees', path: '/employees', icon: '♧' },
     { label: 'Organization', path: '/organization', icon: '▣' }, { label: 'Offices', path: '/offices', icon: '▥' },
     { label: 'Devices', path: '/devices', icon: '▤' }, { label: 'Permissions', path: '/permissions', icon: '◇' },
     { label: 'Reports', path: '/reports', icon: '◈' }, { label: 'Settings', path: '/settings', icon: '⚙' },
+    { label: 'AI Assistant', path: '/assistant', icon: '✧' },
   ],
 };
 
@@ -135,6 +141,7 @@ function Dashboard({ user, role, unread, unavailable }: { user: CurrentUser; rol
 }
 
 function ResourcePage({ item }: { item: NavItem }) {
+  if (item.path === '/assistant') return <AiAssistantPage />;
   const query = useQuery({ queryKey: ['resource', item.endpoint], enabled: Boolean(item.endpoint), queryFn: () => api<{ data: unknown[] }>(item.endpoint!) });
   return <div className="resource-page"><div className="hero compact"><div><div className="hero-kicker">Workspace</div><h1>{item.label}</h1></div></div>
     <Card title={item.label}>{!item.endpoint ? <Empty label="This module's frontend integration is pending. No action has been simulated." />

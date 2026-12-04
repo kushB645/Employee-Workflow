@@ -60,7 +60,7 @@ return [
     'types' => array_merge([
         'identity', 'pan_card', 'masked_aadhaar', 'passport_identity', 'voter_identity', 'driving_licence',
         'address_proof', 'education_certificate', 'education_marksheet', 'passport_photo', 'bank_account_proof',
-        'salary_slip', 'form16',
+        'salary_slip', 'form16', 'resume',
     ], array_keys($employmentEvidence)),
     'employment_evidence' => $employmentEvidence,
     'latest_employer_evidence_types' => $latestEmployerEvidenceTypes,

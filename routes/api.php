@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\V1\AdminConfigurationController;
+use App\Http\Controllers\Api\V1\AiAssistantController;
 use App\Http\Controllers\Api\V1\AssetController;
 use App\Http\Controllers\Api\V1\AttendanceCorrectionController;
 use App\Http\Controllers\Api\V1\AttendanceDiscrepancyController;
@@ -110,6 +111,11 @@ Route::prefix('v1/desktop')
 Route::prefix('v1')
     ->middleware(['auth:sanctum', 'account.eligible', 'workspace.context'])
     ->group(function (): void {
+        Route::get('/ai/capabilities', [AiAssistantController::class, 'capabilities'])
+            ->name('api.v1.ai.capabilities');
+        Route::post('/ai/assist', [AiAssistantController::class, 'assist'])
+            ->middleware('throttle:5,1')->name('api.v1.ai.assist');
+
         Route::get('/admin/system-settings', [AdminConfigurationController::class, 'settings'])
             ->name('api.v1.admin.system-settings.index');
         Route::get('/admin/notification-rules', [AdminConfigurationController::class, 'rules'])
