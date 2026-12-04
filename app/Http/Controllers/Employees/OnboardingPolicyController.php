@@ -7,28 +7,51 @@ use App\Services\Employees\OnboardingPolicyService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\ServiceUnavailableHttpException;
 
 class OnboardingPolicyController extends Controller
 {
     public function index(Request $request, OnboardingPolicyService $service): JsonResponse
     {
-        return response()->json(['data' => $service->current($request->user())])->header('Cache-Control', 'no-store');
+        return response()->json(['data' => $service->current($request->user(), $request)])->header('Cache-Control', 'no-store');
     }
 
     public function content(Request $request, int $policy, OnboardingPolicyService $service)
     {
         $path = $service->content($request->user(), $policy);
+        $stream = @fopen($path, 'rb');
+        if ($stream === false) {
+            throw new ServiceUnavailableHttpException(null, 'Policy document storage is unavailable.');
+        }
+        try {
+            $service->rememberContentOpened($request->user(), $policy, $request);
+        } catch (\Throwable $exception) {
+            fclose($stream);
+            throw $exception;
+        }
 
-        return response()->file($path, [
+        return response()->stream(static function () use ($stream): void {
+            try {
+                fpassthru($stream);
+            } finally {
+                fclose($stream);
+            }
+        }, 200, [
             'Content-Type' => 'application/pdf', 'Content-Disposition' => 'inline; filename="onboarding-policy.pdf"',
             'Cache-Control' => 'private, no-store, max-age=0', 'X-Content-Type-Options' => 'nosniff',
             'Content-Security-Policy' => "default-src 'none'; sandbox",
         ]);
     }
 
+    public function read(Request $request, int $policy, OnboardingPolicyService $service): JsonResponse
+    {
+        return response()->json(['data' => $service->recordRead($request->user(), $policy, $request->all(), $request)])
+            ->header('Cache-Control', 'no-store');
+    }
+
     public function accept(Request $request, int $policy, OnboardingPolicyService $service): JsonResponse
     {
-        return response()->json(['data' => $service->accept($request->user(), $policy, $request->all())])
+        return response()->json(['data' => $service->accept($request->user(), $policy, $request->all(), $request)])
             ->header('Cache-Control', 'no-store');
     }
 

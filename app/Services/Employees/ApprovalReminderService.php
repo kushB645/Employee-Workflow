@@ -57,6 +57,28 @@ class ApprovalReminderService
             }
         }
 
+        $tcrReports = DB::table('daily_tcr_reports')->whereIn('status', ['submitted', 'pending_review'])
+            ->whereNotNull('submitted_at_utc')->where('submitted_at_utc', '<=', $cutoff)
+            ->orderBy('submitted_at_utc')->orderBy('id')->limit(100)
+            ->get(['id', 'employee_id', 'submitted_at_utc']);
+        foreach ($tcrReports as $report) {
+            $permission = 'tcr.review.direct';
+            $reviewer = $this->notifications->assignedReviewer((int) $report->employee_id, $permission);
+            if ($reviewer === null) {
+                $permission = 'tcr.review.team';
+                $reviewer = $this->notifications->assignedTeamReviewer((int) $report->employee_id, $permission);
+            }
+            if ($reviewer === null) {
+                continue;
+            }
+            $minutes = CarbonImmutable::parse($report->submitted_at_utc, 'UTC')->diffInMinutes($now);
+            $occurrence = (int) floor(($minutes - $after) / $repeat);
+            $created = $this->notifications->publish($reviewer, 'approval.reminder', 'tcr', 'daily_tcr_report',
+                (int) $report->id, 'TCR review reminder', 'A submitted daily time report needs review.',
+                'approval.reminder.'.$occurrence, $permission);
+            $sent += (int) $created;
+        }
+
         $corrections = DB::table('attendance_correction_requests')->where('status', 'pending')
             ->where('created_at', '<=', $cutoff)->orderBy('created_at')->limit(100)
             ->get(['id', 'employee_id', 'created_at']);

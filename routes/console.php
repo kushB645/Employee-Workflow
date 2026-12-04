@@ -2,6 +2,9 @@
 
 use App\Jobs\DeliverNotificationEmail;
 use App\Services\Employees\ApprovalReminderService;
+use App\Services\Employees\LeaveBalanceService;
+use App\Services\Employees\NoticeManagementService;
+use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -33,3 +36,17 @@ Artisan::command('notifications:remind', function (ApprovalReminderService $remi
 })->purpose('Publish configured pending approval reminders');
 
 Schedule::command('notifications:remind')->everyFiveMinutes()->withoutOverlapping();
+
+Artisan::command('notices:dispatch', function (NoticeManagementService $notices): void {
+    $this->info($notices->dispatchDueNotices().' scheduled notice(s) published.');
+})->purpose('Publish scheduled company notices and notify eligible employees');
+
+Schedule::command('notices:dispatch')->everyMinute()->withoutOverlapping();
+
+Artisan::command('leave:accrue {month?}', function (LeaveBalanceService $balances): void {
+    $month = $this->argument('month')
+        ?? CarbonImmutable::now('UTC')->startOfMonth()->subMonth()->format('Y-m');
+    $this->info($balances->accrueMonth((string) $month).' leave balances accrued for '.$month.'.');
+})->purpose('Accrue monthly leave using active, approved, effective-dated leave policies');
+
+Schedule::command('leave:accrue')->monthlyOn(1, '02:00')->timezone('UTC')->withoutOverlapping();

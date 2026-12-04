@@ -88,7 +88,10 @@ class RbacFoundationTest extends TestCase
 
         $this->assertSame(5, Role::query()->where('guard_name', 'web')->count());
         $permissions = Permission::query()->where('guard_name', 'web')->orderBy('name')->pluck('name')->all();
-        $this->assertSame([
+        $expectedPermissions = [
+            'assets.manage',
+            'assets.view.all',
+            'assets.view.own',
             'attendance.corrections.manage-own',
             'attendance.corrections.review.all',
             'attendance.corrections.review.department',
@@ -112,6 +115,10 @@ class RbacFoundationTest extends TestCase
             'biometric.mappings.manage.all',
             'biometric.mappings.manage.department',
             'biometric.mappings.manage.team',
+            'calendar.events.manage',
+            'calendar.view.organization',
+            'calendar.view.own',
+            'calendar.view.team',
             'desktop.devices.manage-own',
             'desktop.devices.manage.all',
             'desktop.devices.manage.department',
@@ -127,7 +134,12 @@ class RbacFoundationTest extends TestCase
             'employees.documents.review.all',
             'employees.documents.salary.manage',
             'employees.documents.upload-own',
+            'employee-exits.manage',
+            'employees.directory.view',
+            'employees.import.confirm',
             'employees.documents.upload.all',
+            'hr.configuration.manage',
+            'hr.notices.manage',
             'employees.invite',
             'employees.lifecycle.manage',
             'employees.profile.manage-own',
@@ -136,6 +148,21 @@ class RbacFoundationTest extends TestCase
             'employees.reporting.view',
             'employees.team-members.manage',
             'employees.team-members.view',
+            'incentives.approve',
+            'incentives.request.team',
+            'incentives.review',
+            'leave.applications.apply',
+            'leave.applications.cancel.own',
+            'leave.applications.review.all',
+            'leave.applications.review.direct',
+            'leave.applications.view.own',
+            'leave.balances.adjust',
+            'leave.balances.view.all',
+            'leave.balances.view.own',
+            'leave.policies.manage',
+            'meetings.manage.all',
+            'meetings.manage.team',
+            'meetings.view.own',
             'finance.approvals.review',
             'finance.employee-costs.manage',
             'finance.employee-costs.view',
@@ -174,6 +201,18 @@ class RbacFoundationTest extends TestCase
             'overtime.requests.manage-own',
             'overtime.requests.review.direct',
             'overtime.requests.review.team',
+            'performance.appraisals.manage',
+            'performance.kpi.manage',
+            'performance.kpi.update-own',
+            'performance.manage.all',
+            'performance.manage.team',
+            'performance.records.acknowledge-own',
+            'performance.records.manage.all',
+            'performance.records.manage.team',
+            'performance.records.view.own',
+            'performance.review.all',
+            'performance.review.team',
+            'performance.view.own',
             'projects.archive.all',
             'projects.create',
             'projects.dashboard.team',
@@ -191,12 +230,21 @@ class RbacFoundationTest extends TestCase
             'schedules.manage.all',
             'schedules.manage.department',
             'schedules.manage.team',
+            'salary.records.manage',
+            'salary.records.view.all',
+            'salary.records.view.own',
             'system.configuration.manage',
+            'tcr.manage.own',
+            'tcr.review.direct',
+            'tcr.review.team',
+            'tcr.view.own',
             'wfh.requests.decide',
             'wfh.requests.manage-own',
-        ], $permissions);
+        ];
+        sort($expectedPermissions, SORT_STRING);
+        $this->assertSame($expectedPermissions, $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(231, DB::table('role_has_permissions')->count());
+        $this->assertSame(361, DB::table('role_has_permissions')->count());
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('system.configuration.manage'));
         foreach (['Employee', 'Team Leader', 'Manager', 'HR'] as $roleName) {
             $this->assertFalse(Role::findByName($roleName, 'web')->hasPermissionTo('system.configuration.manage'));
@@ -231,8 +279,26 @@ class RbacFoundationTest extends TestCase
             $this->assertSame(in_array($roleName, ['HR', 'Admin'], true), Role::findByName($roleName, 'web')->hasPermissionTo('employees.documents.review.all'));
             $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('employees.profile.view-own'));
             $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('employees.profile.manage-own'));
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('tcr.manage.own'));
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('tcr.view.own'));
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('performance.view.own'));
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('performance.kpi.update-own'));
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('salary.records.view.own'));
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('assets.view.own'));
         }
+        foreach (['HR', 'Admin'] as $roleName) {
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('assets.manage'));
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('employee-exits.manage'));
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('employees.import.confirm'));
+            $this->assertTrue(Role::findByName($roleName, 'web')->hasPermissionTo('hr.configuration.manage'));
+        }
+        $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('performance.kpi.manage'));
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('performance.review.all'));
+        $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('performance.review.all'));
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('overtime.requests.review.direct'));
+        $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('tcr.review.direct'));
+        $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('tcr.review.team'));
+        $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('tcr.review.team'));
         $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('overtime.requests.review.team'));
         $this->assertFalse(Role::findByName('Admin', 'web')->hasPermissionTo('overtime.requests.review.direct'));
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('employees.invite'));

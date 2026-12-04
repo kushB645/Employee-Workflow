@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Mail\WorkflowNotificationMail;
 use App\Models\User;
+use App\Services\Employees\NoticeManagementService;
 use App\Services\Employees\NotificationPublisher;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -98,6 +99,13 @@ class DeliverNotificationEmail implements ShouldQueue
     private function stillRelevant(object $row, array $data, NotificationPublisher $publisher): bool
     {
         $eventKey = $data['event_key'] ?? '';
+        if ($eventKey === 'notice.published') {
+            $employeeId = $row->reference_type === 'notice'
+                ? DB::table('employees')->where('user_id', $row->notifiable_id)->value('id') : null;
+
+            return $employeeId !== null && app(NoticeManagementService::class)
+                ->isVisibleToEmployee((int) $employeeId, (int) $row->reference_id);
+        }
         if (in_array($eventKey, ['work_summary.reminder', 'attendance_exception.reminder'], true)) {
             $ownerDomain = $eventKey === 'work_summary.reminder'
                 ? ['table' => 'attendance_work_summaries', 'status' => 'pending']

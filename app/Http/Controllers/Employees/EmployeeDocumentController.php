@@ -32,7 +32,9 @@ class EmployeeDocumentController extends Controller
         }
         $requestedType = $request->input('document_type');
         $employment = is_string($requestedType) && array_key_exists($requestedType, config('employee-documents.employment_evidence'));
-        $salarySlip = $requestedType === config('employee-documents.salary_slip_type');
+        $salarySlip = in_array($requestedType, [
+            config('employee-documents.salary_slip_type'), config('employee-documents.current_salary_slip_type'),
+        ], true);
         $data = $request->validate([
             'document_type' => ['required', 'string', 'max:64'],
             'file' => ['required', 'file', 'max:5120'],

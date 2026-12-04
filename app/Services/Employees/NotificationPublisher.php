@@ -81,6 +81,34 @@ class NotificationPublisher
             ->exists() ? (int) $managerId : null;
     }
 
+    public function assignedTeamReviewer(int $employeeId, string $permission): ?int
+    {
+        $at = CarbonImmutable::now('UTC');
+        $reviewerIds = DB::table('team_members as members')
+            ->join('teams', 'teams.id', '=', 'members.team_id')
+            ->join('team_lead_assignments as leadership', 'leadership.team_id', '=', 'members.team_id')
+            ->join('employees as leaders', 'leaders.id', '=', 'leadership.employee_id')
+            ->where('members.employee_id', $employeeId)->where('members.status', 'active')
+            ->where('members.effective_from', '<=', $at)
+            ->where(fn ($query) => $query->whereNull('members.effective_to')->orWhere('members.effective_to', '>', $at))
+            ->where('teams.status', 'active')->whereNull('teams.deleted_at')
+            ->where('leadership.status', 'active')->where('leadership.effective_from', '<=', $at)
+            ->where(fn ($query) => $query->whereNull('leadership.effective_to')->orWhere('leadership.effective_to', '>', $at))
+            ->where('leaders.status', 'active')->whereNull('leaders.archived_at')
+            ->whereNull('leaders.employment_ended_at')->whereNotNull('leaders.user_id')
+            ->orderBy('members.team_id')->orderBy('leadership.id')->pluck('leaders.user_id')->unique();
+
+        foreach ($reviewerIds as $reviewerId) {
+            $reviewer = User::query()->find($reviewerId);
+            if ($reviewer?->canCompleteAuthentication()
+                && $reviewer->roles()->whereHas('permissions', fn ($query) => $query->where('name', $permission))->exists()) {
+                return (int) $reviewerId;
+            }
+        }
+
+        return null;
+    }
+
     public function smtpConfigured(): bool
     {
         return config('mail.default') === 'smtp'

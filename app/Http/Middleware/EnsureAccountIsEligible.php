@@ -124,7 +124,7 @@ class EnsureAccountIsEligible
             'api.v1.onboarding.employment-history.documents.assign',
             'api.v1.onboarding.employment-history.document-requirements',
             'api.v1.onboarding.employment-history.document-requirements.exception',
-            'api.v1.onboarding.policies.index', 'api.v1.onboarding.policies.content', 'api.v1.onboarding.policies.accept',
+            'api.v1.onboarding.policies.index', 'api.v1.onboarding.policies.content', 'api.v1.onboarding.policies.read', 'api.v1.onboarding.policies.accept',
             'api.v1.onboarding.orientation.show', 'api.v1.onboarding.orientation.content', 'api.v1.onboarding.orientation.progress',
             'api.v1.onboarding.payroll-bank-details.show', 'api.v1.onboarding.payroll-bank-details.save',
             'api.v1.me', 'api.v1.onboarding.show', 'api.v1.onboarding.profile', 'api.v1.onboarding.submit',

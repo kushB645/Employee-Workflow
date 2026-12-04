@@ -9,8 +9,11 @@ use App\Models\User;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Laravel\Fortify\Contracts\TwoFactorAuthenticationProvider;
+use Laravel\Fortify\Fortify;
 use Laravel\Sanctum\Sanctum;
 use PDO;
+use PragmaRX\Google2FA\Google2FA;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
 use Tests\TestCase;
@@ -116,6 +119,32 @@ class AdminConfigurationTest extends TestCase
         $this->assertSame(0, DB::table('notification_rules')->where('event_key', 'approval.reminder')->count());
         $this->getJson('/api/v1/admin/system-settings')->assertOk()
             ->assertJsonMissingPath('data.security.secret');
+    }
+
+    public function test_mfa_enabled_admin_requires_valid_fresh_code(): void
+    {
+        $admin = $this->actor('Admin');
+        $secret = app(TwoFactorAuthenticationProvider::class)->generateSecretKey();
+        $admin->forceFill([
+            'two_factor_secret' => Fortify::currentEncrypter()->encrypt($secret),
+            'two_factor_confirmed_at' => now('UTC'),
+        ])->save();
+        $this->authenticate($admin->fresh(), 'Admin');
+        $admin = $admin->fresh();
+        $this->withSession(['auth.mfa_verified' => [
+            'user_id' => $admin->getKey(),
+            'secret_digest' => hash('sha256', (string) $admin->two_factor_secret),
+            'confirmed_at' => $admin->two_factor_confirmed_at->format('Y-m-d H:i:s.u'),
+        ]]);
+        $endpoint = '/api/v1/admin/notification-rules/approval.reminder';
+        $this->putJson($endpoint, $this->payload())->assertStatus(422)->assertJsonValidationErrors('mfa_code');
+        $this->putJson($endpoint, [...$this->payload(), 'mfa_code' => '000000'])
+            ->assertStatus(422)->assertJsonValidationErrors('mfa_code');
+        $code = app(Google2FA::class)->getCurrentOtp($secret);
+        $this->putJson($endpoint, [...$this->payload(), 'mfa_code' => $code])
+            ->assertOk()->assertJsonPath('data.version', 1);
+        $this->putJson($endpoint, [...$this->payload(), 'expected_version' => 1, 'mfa_code' => $code])
+            ->assertStatus(422)->assertJsonValidationErrors('mfa_code');
     }
 
     private function payload(): array

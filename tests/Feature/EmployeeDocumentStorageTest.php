@@ -93,6 +93,8 @@ class EmployeeDocumentStorageTest extends TestCase
             DB::table('employee_onboarding_records')->whereIn('employee_id', $this->created['employees'])->delete();
             DB::table('educational_records')->whereIn('employee_id', $this->created['employees'])->delete();
             DB::table('employee_employment_document_requirements')->whereIn('employee_id', $this->created['employees'])->delete();
+            DB::table('salary_slips')->whereIn('employee_id', $this->created['employees'])->delete();
+            DB::table('form16_documents')->whereIn('employee_id', $this->created['employees'])->delete();
             foreach (DB::table('employee_documents')->whereIn('employee_id', $this->created['employees'])->orderByDesc('id')->pluck('id') as $documentId) {
                 DB::table('employee_documents')->where('id', $documentId)->delete();
             }
@@ -149,6 +151,52 @@ class EmployeeDocumentStorageTest extends TestCase
             'document_type' => $type, 'employment_history_id' => $historyId, 'expected_document_id' => $expectedId,
             'file' => $this->file('synthetic-employment.pdf', "%PDF-1.4\n1 0 obj<</Type /Catalog>>endobj\n% ".$marker."\n%%EOF\n"),
         ], ['Accept' => 'application/json']);
+    }
+
+    public function test_salary_documents_commit_private_file_and_metadata_together(): void
+    {
+        $hr = $this->owner('HR');
+        $employee = $this->owner();
+        $this->cleanScanner();
+        $this->authenticate($hr, 'HR');
+
+        $this->post('/api/v1/employees/'.$employee->id.'/salary-slips', [
+            'period_year' => 2026, 'period_month' => 11, 'file' => $this->file(),
+        ], ['Accept' => 'application/json'])->assertCreated();
+        $this->post('/api/v1/employees/'.$employee->id.'/form16-documents', [
+            'assessment_year' => '2025-2026', 'file' => $this->file(),
+        ], ['Accept' => 'application/json'])->assertCreated();
+
+        $this->assertSame(2, DB::table('employee_documents')->where('employee_id', $employee->id)->count());
+        $this->assertSame(1, DB::table('salary_slips')->where('employee_id', $employee->id)->count());
+        $this->assertSame(1, DB::table('form16_documents')->where('employee_id', $employee->id)->count());
+        $this->assertCount(2, Storage::disk('private')->allFiles('employees/'.$employee->id));
+        $this->post('/api/v1/employees/'.$employee->id.'/salary-slips', [
+            'period_year' => 2026, 'period_month' => 11, 'file' => $this->file(),
+        ], ['Accept' => 'application/json'])->assertStatus(409);
+        $this->assertCount(2, Storage::disk('private')->allFiles('employees/'.$employee->id));
+    }
+
+    public function test_salary_metadata_failure_rolls_back_document_and_private_file(): void
+    {
+        $hr = $this->owner('HR');
+        $employee = $this->owner();
+        $this->cleanScanner();
+        $this->authenticate($hr, 'HR');
+        $this->mock(OrganizationAudit::class)->shouldReceive('record')->andReturnUsing(
+            static function (User $actor, string $action): void {
+                if ($action === 'salary.slip.uploaded') {
+                    throw new \RuntimeException('Synthetic salary metadata audit failure.');
+                }
+            },
+        );
+
+        $this->post('/api/v1/employees/'.$employee->id.'/salary-slips', [
+            'period_year' => 2026, 'period_month' => 11, 'file' => $this->file(),
+        ], ['Accept' => 'application/json'])->assertStatus(503);
+        $this->assertSame(0, DB::table('employee_documents')->where('employee_id', $employee->id)->count());
+        $this->assertSame(0, DB::table('salary_slips')->where('employee_id', $employee->id)->count());
+        $this->assertSame([], Storage::disk('private')->allFiles('employees/'.$employee->id));
     }
 
     public function test_employer_documents_keep_exact_version_chains_and_combined_coverage_without_duplicate_files(): void
@@ -2047,6 +2095,7 @@ class EmployeeDocumentStorageTest extends TestCase
         $this->draft($employee);
         DB::table('employee_onboarding_records')->where('employee_id', $employee->id)->update(['status' => 'in_progress']);
         $this->authenticate($employee);
+        $this->withHeader('Origin', 'http://localhost');
         $list = $this->getJson('/api/v1/onboarding/policies')->assertOk()
             ->assertJsonPath('data.policies.0.id', $first)
             ->assertJsonPath('data.policies.0.accepted', false);
@@ -2055,6 +2104,8 @@ class EmployeeDocumentStorageTest extends TestCase
             ->assertHeader('Content-Type', 'application/pdf')
             ->assertHeader('X-Content-Type-Options', 'nosniff');
         $this->assertStringContainsString('%PDF-1.4', $content->streamedContent());
+        $this->postJson('/api/v1/onboarding/policies/'.$first.'/read', ['scroll_acknowledged' => true])
+            ->assertOk()->assertJsonPath('data.read_completed', true);
         $this->postJson('/api/v1/onboarding/policies/'.$first.'/accept', ['scroll_acknowledged' => true])
             ->assertOk()->assertJsonPath('data.accepted', true);
         $this->postJson('/api/v1/onboarding/policies/'.$first.'/accept', ['scroll_acknowledged' => true])
@@ -2062,6 +2113,7 @@ class EmployeeDocumentStorageTest extends TestCase
         $this->assertDatabaseHas('employee_policy_acceptances', ['employee_id' => $employee->id, 'policy_document_id' => $first]);
         $this->assertSame('orientation_pending', app(EmployeeOnboardingService::class)->stage($employee->user->fresh()));
 
+        $this->withoutHeader('Origin');
         $this->authenticate($hr, 'HR');
         $second = $upload('v2')->assertCreated()->json('data.id');
         $this->created['policy_documents'][] = $second;
@@ -2093,6 +2145,7 @@ class EmployeeDocumentStorageTest extends TestCase
         $video = pack('N', 24).'ftypmp42synthetic-video';
         Storage::disk('private')->put('orientation/synthetic-v1.mp4', $video);
         config([
+            'onboarding.orientation_provider' => 'private_file',
             'onboarding.orientation_version' => 'synthetic-v1', 'onboarding.orientation_duration_seconds' => 10,
             'onboarding.orientation_storage_disk' => 'private', 'onboarding.orientation_storage_key' => 'orientation/synthetic-v1.mp4',
             'onboarding.orientation_sha256' => hash('sha256', $video),
@@ -2132,6 +2185,40 @@ class EmployeeDocumentStorageTest extends TestCase
         $this->assertDatabaseHas('employee_orientation_video_progress', [
             'employee_id' => $employee->id, 'tracking_state' => 'server_tracked', 'watched_seconds' => 10,
         ]);
+    }
+
+    public function test_configured_youtube_orientation_uses_the_supplied_video_and_duration(): void
+    {
+        $employee = $this->owner();
+        $this->draft($employee);
+        DB::table('employee_onboarding_records')->where('employee_id', $employee->id)->update(['status' => 'in_progress']);
+        $policyId = DB::table('policy_documents')->insertGetId([
+            'policy_type' => 'employee_handbook', 'version' => 'test-video-v1', 'title' => 'Synthetic handbook',
+            'storage_key' => 'onboarding/policies/synthetic-video.pdf', 'sha256' => str_repeat('b', 64),
+            'status' => 'published', 'mandatory' => true, 'effective_from_utc' => now('UTC'),
+        ]);
+        $this->created['policy_documents'][] = $policyId;
+        DB::table('employee_policy_acceptances')->insert([
+            'employee_id' => $employee->id, 'policy_document_id' => $policyId,
+            'scrolled_to_end_at_utc' => now('UTC'), 'accepted_at_utc' => now('UTC'),
+        ]);
+        config([
+            'app.url' => 'https://hr.example.test',
+            'onboarding.orientation_provider' => 'youtube',
+            'onboarding.orientation_youtube_video_id' => '5F9Ys0z9i0Q',
+            'onboarding.orientation_duration_seconds' => 1507,
+        ]);
+        $this->authenticate($employee);
+
+        $response = $this->getJson('/api/v1/onboarding/orientation')->assertOk()
+            ->assertJsonPath('data.player_provider', 'youtube')
+            ->assertJsonPath('data.duration_seconds', 1507)
+            ->assertJsonPath('data.max_playback_rate', 2);
+        parse_str((string) parse_url($response->json('data.content_url'), PHP_URL_QUERY), $parameters);
+        $this->assertSame('/embed/5F9Ys0z9i0Q', parse_url($response->json('data.content_url'), PHP_URL_PATH));
+        $this->assertSame('0', $parameters['controls']);
+        $this->assertSame('1', $parameters['disablekb']);
+        $this->assertSame('https://hr.example.test', $parameters['origin']);
     }
 
     public function test_payroll_bank_account_is_encrypted_masked_and_reviewed_with_scoped_hr_access(): void

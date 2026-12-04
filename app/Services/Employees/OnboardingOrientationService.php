@@ -26,10 +26,11 @@ class OnboardingOrientationService
     {
         $employee = Employee::query()->where('user_id', $actor->id)->firstOrFail();
         Gate::forUser($actor)->authorize('viewProfile', $employee);
+        $this->assertSequenceReady($employee);
         if (! $this->isMediaAvailable()) {
             return [
                 'configured' => false, 'content_version' => null, 'duration_seconds' => null,
-                'max_playback_rate' => (float) config('onboarding.orientation_max_playback_rate', 1.5),
+                'max_playback_rate' => (float) config('onboarding.orientation_max_playback_rate', 2.0),
                 'position_seconds' => 0, 'verified_position_seconds' => 0,
                 'completed_at_utc' => null, 'content_url' => null,
             ];
@@ -40,13 +41,16 @@ class OnboardingOrientationService
 
         return [
             'configured' => true, 'content_version' => $config['version'],
+            'player_provider' => $config['provider'],
             'duration_seconds' => $config['duration'], 'max_playback_rate' => $config['max_rate'],
             'playback_session_id' => $progress?->tracking_state === 'server_tracked' ? $progress->playback_session_id : null,
             'next_event_sequence' => $progress?->tracking_state === 'server_tracked' ? (int) $progress->last_event_sequence + 1 : 1,
             'position_seconds' => $progress?->tracking_state === 'server_tracked' ? (int) $progress->last_position_seconds : 0,
             'verified_position_seconds' => $progress?->tracking_state === 'server_tracked' ? (int) $progress->watched_seconds : 0,
             'completed_at_utc' => $progress?->tracking_state === 'server_tracked' ? $progress->completed_at_utc : null,
-            'content_url' => route('api.v1.onboarding.orientation.content'),
+            'content_url' => $config['provider'] === 'youtube'
+                ? $this->youtubeEmbedUrl((string) $config['youtube_id'])
+                : route('api.v1.onboarding.orientation.content'),
         ];
     }
 
@@ -58,6 +62,9 @@ class OnboardingOrientationService
         $config = $this->configuration();
         if (! $this->mediaAvailable()) {
             throw new ServiceUnavailableHttpException(null, 'Orientation content is not configured.');
+        }
+        if ($config['provider'] === 'youtube') {
+            throw new ServiceUnavailableHttpException(null, 'Use the configured orientation player URL.');
         }
         $disk = Storage::disk('private');
         $path = $disk->path($config['key']);
@@ -216,6 +223,9 @@ class OnboardingOrientationService
     private function mediaAvailable(): bool
     {
         $config = $this->configuration();
+        if ($config['provider'] === 'youtube') {
+            return true;
+        }
         if (! is_string($config['key']) || $config['key'] === '' || ! is_string($config['sha256'])
             || preg_match('/^[a-f0-9]{64}$/D', $config['sha256']) !== 1) {
             return false;
@@ -246,13 +256,13 @@ class OnboardingOrientationService
             throw ValidationException::withMessages(['stage' => 'Submit the employee profile and policy acknowledgements before orientation.']);
         }
         $now = CarbonImmutable::now('UTC');
-        $mandatory = DB::table('policy_documents')->where('status', 'published')->where('mandatory', true)
+        $policies = DB::table('policy_documents')->where('status', 'published')
             ->where('effective_from_utc', '<=', $now)
             ->where(fn ($query) => $query->whereNull('retired_at_utc')->orWhere('retired_at_utc', '>', $now))
             ->pluck('id');
-        if ($mandatory->isEmpty() || DB::table('employee_policy_acceptances')->where('employee_id', $employee->id)
-            ->whereIn('policy_document_id', $mandatory)->count() !== $mandatory->count()) {
-            throw ValidationException::withMessages(['stage' => 'Accept the currently required policies before orientation.']);
+        if ($policies->isEmpty() || DB::table('employee_policy_acceptances')->where('employee_id', $employee->id)
+            ->whereIn('policy_document_id', $policies)->count() !== $policies->count()) {
+            throw ValidationException::withMessages(['stage' => 'Read and accept every current policy before orientation.']);
         }
     }
 
@@ -273,24 +283,51 @@ class OnboardingOrientationService
             : is_string($header) && str_starts_with($header, "\x1A\x45\xDF\xA3");
     }
 
-    /** @return array{version: string, duration: int, max_rate: float, max_heartbeat: int, key: ?string, sha256: ?string} */
+    /** @return array{provider: string, version: string, duration: int, max_rate: float, max_heartbeat: int, key: ?string, sha256: ?string, youtube_id: ?string} */
     private function configuration(): array
     {
+        $provider = config('onboarding.orientation_provider', 'private_file');
         $version = config('onboarding.orientation_version');
         $duration = (int) config('onboarding.orientation_duration_seconds', 0);
         $key = config('onboarding.orientation_storage_key');
         $sha = config('onboarding.orientation_sha256');
+        $youtubeId = config('onboarding.orientation_youtube_video_id');
+        $maxRate = (float) config('onboarding.orientation_max_playback_rate', 2.0);
         if (! is_string($version) || $version === '' || strlen($version) > 64 || $duration < 1
-            || config('onboarding.orientation_storage_disk') !== 'private'
-            || ! is_string($key) || preg_match('#^orientation/[A-Za-z0-9_-]+\.(mp4|webm)$#D', $key) !== 1) {
+            || ! is_finite($maxRate) || $maxRate < 1.0 || $maxRate > 2.0
+            || ! in_array($provider, ['private_file', 'youtube'], true)) {
+            throw new ServiceUnavailableHttpException(null, 'Orientation content is not configured.');
+        }
+
+        if ($provider === 'youtube' && (! is_string($youtubeId) || preg_match('/^[A-Za-z0-9_-]{11}$/D', $youtubeId) !== 1)) {
+            throw new ServiceUnavailableHttpException(null, 'Orientation content is not configured.');
+        }
+        if ($provider === 'private_file' && (config('onboarding.orientation_storage_disk') !== 'private'
+            || ! is_string($key) || preg_match('#^orientation/[A-Za-z0-9_-]+\.(mp4|webm)$#D', $key) !== 1)) {
             throw new ServiceUnavailableHttpException(null, 'Orientation content is not configured.');
         }
 
         return [
-            'version' => $version, 'duration' => $duration,
-            'max_rate' => (float) config('onboarding.orientation_max_playback_rate', 1.5),
+            'provider' => $provider, 'version' => $version, 'duration' => $duration,
+            'max_rate' => $maxRate,
             'max_heartbeat' => (int) config('onboarding.orientation_max_heartbeat_seconds', 30),
-            'key' => $key, 'sha256' => is_string($sha) ? strtolower($sha) : null,
+            'key' => is_string($key) ? $key : null, 'sha256' => is_string($sha) ? strtolower($sha) : null,
+            'youtube_id' => is_string($youtubeId) ? $youtubeId : null,
         ];
+    }
+
+    private function youtubeEmbedUrl(string $videoId): string
+    {
+        $parameters = [
+            'rel' => '0', 'modestbranding' => '1', 'enablejsapi' => '1',
+            'controls' => '0', 'disablekb' => '1', 'fs' => '0', 'playsinline' => '1',
+        ];
+        $origin = config('app.url');
+        if (is_string($origin) && filter_var($origin, FILTER_VALIDATE_URL) !== false
+            && in_array(strtolower((string) parse_url($origin, PHP_URL_SCHEME)), ['http', 'https'], true)) {
+            $parameters['origin'] = rtrim($origin, '/');
+        }
+
+        return 'https://www.youtube.com/embed/'.$videoId.'?'.http_build_query($parameters, '', '&', PHP_QUERY_RFC3986);
     }
 }
