@@ -116,6 +116,10 @@ class ProjectMembershipService
 
         return DB::transaction(function () use ($actor, $projectId, $membershipId): array {
             $project = Project::query()->whereKey($projectId)->lockForUpdate()->firstOrFail();
+            $identity = DB::table('project_members')->where('id', $membershipId)->where('project_id', $projectId)
+                ->first(['employee_id']);
+            abort_if($identity === null, 404);
+            Employee::query()->whereKey((int) $identity->employee_id)->lockForUpdate()->firstOrFail();
             $member = DB::table('project_members')->where('id', $membershipId)
                 ->where('project_id', $projectId)->lockForUpdate()->first();
             abort_if($member === null, 404);
@@ -126,6 +130,12 @@ class ProjectMembershipService
             $now = CarbonImmutable::now('UTC');
             $status = $member->status === 'scheduled'
                 && CarbonImmutable::parse($member->effective_from_utc, 'UTC')->greaterThan($now) ? 'cancelled' : 'ended';
+            if ($status === 'ended') {
+                app(EmployeeTaskTimeTrackingService::class)->closeEmployeeWithinTransaction(
+                    (int) $member->employee_id, $now, 'membership_ended', (int) $actor->getKey(),
+                    projectId: $projectId,
+                );
+            }
             DB::table('project_members')->where('id', $membershipId)->update([
                 'status' => $status, 'effective_to_utc' => $status === 'ended' ? $now : null,
                 'updated_at' => $now,

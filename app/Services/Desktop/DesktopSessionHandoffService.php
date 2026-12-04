@@ -1,0 +1,471 @@
+<?php
+
+namespace App\Services\Desktop;
+
+use App\Models\DesktopDevice;
+use App\Models\Employee;
+use App\Models\User;
+use App\Services\Employees\MfaSessionVerifier;
+use App\Services\Employees\OrganizationAudit;
+use App\Services\Employees\SystemAccessSessionService;
+use App\Services\Employees\WorkspaceContext;
+use Carbon\CarbonImmutable;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
+
+class DesktopSessionHandoffService
+{
+    public function __construct(
+        private readonly SystemAccessSessionService $accessSessions,
+        private readonly OrganizationAudit $audit,
+    ) {}
+
+    /** @return array<string, mixed>|null */
+    public function issueForAuthenticatedSession(User $actor, Request $request): ?array
+    {
+        $employee = Employee::query()
+            ->where('user_id', $actor->getKey())
+            ->where('status', 'active')
+            ->whereNull('archived_at')
+            ->whereNull('employment_ended_at')
+            ->first();
+        if ($employee === null) {
+            return null;
+        }
+
+        $hasPairedDevice = DesktopDevice::query()
+            ->where('employee_id', $employee->getKey())
+            ->where('status', 'active')
+            ->whereNotNull('access_token_id')
+            ->where('credential_expires_at_utc', '>', CarbonImmutable::now('UTC')->format('Y-m-d H:i:s.u'))
+            ->exists();
+
+        return $hasPairedDevice ? $this->issue($actor, $request) : null;
+    }
+
+    /** @return array<string, mixed> */
+    public function issue(User $actor, Request $request, ?int $deviceId = null): array
+    {
+        abort_unless($actor->canCompleteAuthentication(), 401);
+        $mfaConfirmedAt = $actor->two_factor_confirmed_at?->utc()->format('Y-m-d H:i:s.u');
+        if ($mfaConfirmedAt !== null && (! $request->hasSession()
+            || ! app(MfaSessionVerifier::class)->matches($actor, $request->session()->get('auth.mfa_verified')))) {
+            abort(401);
+        }
+        $workspaces = app(WorkspaceContext::class);
+        $workspace = $workspaces->activeWorkspace($request, $actor);
+        if ($workspace === null && ! $workspaces->hasInvalidatedWorkspace($request, $actor)) {
+            $workspaces->initialize($request, $actor);
+            $workspace = $workspaces->activeWorkspace($request, $actor);
+        }
+        $workspaceRoleId = $workspace['id'] ?? null;
+        abort_if($workspaceRoleId === null || ! $actor->roles()->whereKey($workspaceRoleId)
+            ->where('roles.guard_name', 'web')->exists(), 409, 'Select an active workspace before connecting the desktop app.');
+        $employee = Employee::query()
+            ->where('user_id', $actor->getKey())
+            ->where('status', 'active')
+            ->whereNull('archived_at')
+            ->whereNull('employment_ended_at')
+            ->first();
+        abort_if($employee === null, 403);
+
+        $accessSession = $this->accessSessions->touchActiveSession($actor, $request);
+        if ($accessSession === null) {
+            throw new ConflictHttpException('The authenticated browser session is no longer active. Sign in again.');
+        }
+
+        $now = CarbonImmutable::now('UTC');
+        $devices = DesktopDevice::query()
+            ->where('employee_id', $employee->getKey())
+            ->where('status', 'active')
+            ->whereNotNull('access_token_id')
+            ->where('credential_expires_at_utc', '>', $now->format('Y-m-d H:i:s.u'))
+            ->orderBy('id')
+            ->get(['id', 'device_name']);
+
+        if ($deviceId === null && $devices->isEmpty()) {
+            return ['status' => 'not_paired', 'devices' => []];
+        }
+        if ($deviceId === null && $devices->count() > 1) {
+            return [
+                'status' => 'device_selection_required',
+                'devices' => $devices->map(static fn (DesktopDevice $device): array => [
+                    'id' => (int) $device->getKey(),
+                    'name' => $device->device_name,
+                ])->all(),
+            ];
+        }
+
+        $device = $deviceId === null
+            ? $devices->first()
+            : $devices->firstWhere('id', $deviceId);
+        abort_if($device === null, 404);
+
+        $ttl = max(30, (int) config('desktop.session_handoff_ttl_seconds', 90));
+        $now = CarbonImmutable::now('UTC');
+        $expiresAt = $now->addSeconds($ttl);
+        $handoffCode = bin2hex(random_bytes(32));
+        $handoffHash = hash('sha256', $handoffCode);
+        $sessionRef = $this->accessSessions->sessionReference((int) $employee->getKey(), $accessSession['system_access_session_id']);
+        $systemSession = DB::table('system_access_sessions')
+            ->where('id', $accessSession['system_access_session_id'])
+            ->where('employee_id', $employee->getKey())
+            ->where('status', 'active')
+            ->whereNull('logged_out_at_utc')
+            ->first(['logged_in_at_utc']);
+        if ($systemSession === null || ! $this->withinMaximumSessionDuration($systemSession->logged_in_at_utc, $now)) {
+            throw new ConflictHttpException('The authenticated browser session has expired. Sign in again.');
+        }
+
+        $mfaProof = $request->session()->get('auth.mfa_verified');
+        $mfaSecretDigest = $mfaConfirmedAt !== null && is_array($mfaProof) && is_string($mfaProof['secret_digest'] ?? null)
+            ? $mfaProof['secret_digest']
+            : null;
+        $cache = Cache::store('database');
+
+        $cache->lock($this->deviceLockKey((int) $device->getKey()), 5)->block(3, function () use (
+            $cache,
+            $device,
+            $employee,
+            $accessSession,
+            $handoffHash,
+            $sessionRef,
+            $workspaceRoleId,
+            $mfaConfirmedAt,
+            $mfaSecretDigest,
+            $systemSession,
+            $expiresAt,
+            $ttl,
+        ): void {
+            $cache->put($this->handoffKey($handoffHash), [
+                'device_id' => (int) $device->getKey(),
+                'employee_id' => (int) $employee->getKey(),
+                'system_access_session_id' => $accessSession['system_access_session_id'],
+                'session_ref' => $sessionRef,
+                'workspace_role_id' => (int) $workspaceRoleId,
+                'mfa_confirmed_at_utc' => $mfaConfirmedAt,
+                'mfa_secret_digest' => $mfaSecretDigest,
+                'expires_at_utc' => $expiresAt->format('Y-m-d\TH:i:s.u\Z'),
+            ], $ttl);
+            $cache->put($this->currentHandoffKey((int) $device->getKey()), $handoffHash, $ttl);
+            $cache->put(
+                $this->activeSessionKey((int) $device->getKey()),
+                [
+                    'system_access_session_id' => $accessSession['system_access_session_id'],
+                    'employee_id' => (int) $employee->getKey(),
+                    'user_id' => (int) $employee->user_id,
+                    'workspace_role_id' => (int) $workspaceRoleId,
+                    'mfa_confirmed_at_utc' => $mfaConfirmedAt,
+                    'mfa_secret_digest' => $mfaSecretDigest,
+                ],
+                $this->sessionBindingTtl($systemSession->logged_in_at_utc),
+            );
+        });
+
+        try {
+            $this->audit->record($actor, 'desktop.session_handoff.issued', 'desktop_device', (int) $device->getKey(), null, [
+                'employee_id' => (int) $employee->getKey(),
+                'expires_at_utc' => $expiresAt->format('Y-m-d\TH:i:s.u\Z'),
+            ]);
+        } catch (\Throwable) {
+            // Handoff security does not depend on audit storage availability.
+        }
+
+        return [
+            'status' => 'launch_ready',
+            'device_id' => (int) $device->getKey(),
+            'launch_url' => 'eevworkforce://session/start?handoff='.$handoffCode,
+            'session_ref' => $sessionRef,
+            'expires_at_utc' => $expiresAt->format('Y-m-d\TH:i:s.u\Z'),
+        ];
+    }
+
+    /** @param array{handoff_code: string} $data
+     * @return array{device_id: int, employee_id: int, system_access_session_id: int, session_ref: string, workspace_role_id: int, server_now_utc: string}
+     */
+    public function consume(User $actor, DesktopDevice $device, array $data, int $accessTokenId): array
+    {
+        $handoffCode = strtolower($data['handoff_code']);
+        $handoffHash = hash('sha256', $handoffCode);
+        $cache = Cache::store('database');
+        $result = $cache->lock($this->deviceLockKey((int) $device->getKey()), 5)->block(3, function () use (
+            $cache,
+            $actor,
+            $device,
+            $accessTokenId,
+            $handoffHash,
+        ): ?array {
+            $handoff = $cache->get($this->handoffKey($handoffHash));
+            $currentHash = $cache->get($this->currentHandoffKey((int) $device->getKey()));
+
+            if (! is_array($handoff)
+                || ! is_string($currentHash)
+                || ! hash_equals($currentHash, $handoffHash)
+                || (int) ($handoff['device_id'] ?? 0) !== (int) $device->getKey()
+                || (int) ($handoff['employee_id'] ?? 0) !== (int) $device->employee_id
+                || (int) ($handoff['employee_id'] ?? 0) !== (int) $device->employee?->getKey()
+                || (int) ($device->employee?->user_id ?? 0) !== (int) $actor->getKey()
+                || (int) $device->access_token_id !== $accessTokenId
+                || $device->status !== 'active'
+                || ! $actor->canCompleteAuthentication()
+                || CarbonImmutable::parse((string) ($handoff['expires_at_utc'] ?? ''), 'UTC')->lessThanOrEqualTo(CarbonImmutable::now('UTC'))
+            ) {
+                return null;
+            }
+
+            $employee = Employee::query()
+                ->whereKey((int) $handoff['employee_id'])
+                ->where('status', 'active')
+                ->whereNull('archived_at')
+                ->whereNull('employment_ended_at')
+                ->first();
+            $currentUser = User::query()->find((int) $actor->getKey());
+            $accessSessionId = (int) ($handoff['system_access_session_id'] ?? 0);
+            $accessSession = DB::table('system_access_sessions')
+                ->where('id', $accessSessionId)
+                ->where('employee_id', (int) $handoff['employee_id'])
+                ->where('status', 'active')
+                ->whereNull('logged_out_at_utc')
+                ->first(['logged_in_at_utc', 'session_fingerprint']);
+
+            $currentMfaConfirmedAt = $currentUser?->two_factor_confirmed_at?->utc()->format('Y-m-d H:i:s.u');
+            $workspaceRoleId = (int) ($handoff['workspace_role_id'] ?? 0);
+            $activeBinding = $cache->get($this->activeSessionKey((int) $device->getKey()));
+            if ($employee === null || $currentUser === null || ! $currentUser->canCompleteAuthentication()
+                || $currentMfaConfirmedAt !== ($handoff['mfa_confirmed_at_utc'] ?? null)
+                || ! $this->mfaSnapshotMatches($currentUser, $handoff['mfa_secret_digest'] ?? null)
+                || $accessSession === null
+                || ! is_array($activeBinding)
+                || (int) ($activeBinding['system_access_session_id'] ?? 0) !== $accessSessionId
+                || (int) ($activeBinding['employee_id'] ?? 0) !== (int) $employee->getKey()
+                || (int) ($activeBinding['user_id'] ?? 0) !== (int) $currentUser->getKey()
+                || (int) ($activeBinding['workspace_role_id'] ?? 0) !== $workspaceRoleId
+                || ! $currentUser->roles()->whereKey($workspaceRoleId)->where('roles.guard_name', 'web')->exists()
+                || ($activeBinding['mfa_confirmed_at_utc'] ?? null) !== $currentMfaConfirmedAt
+                || ($activeBinding['mfa_secret_digest'] ?? null) !== ($handoff['mfa_secret_digest'] ?? null)
+                || ! $this->isLiveBrowserSession((int) $currentUser->getKey(), (string) $accessSession->session_fingerprint, CarbonImmutable::now('UTC'))
+                || ! $this->withinMaximumSessionDuration($accessSession->logged_in_at_utc, CarbonImmutable::now('UTC'))
+                || ! is_string($handoff['session_ref'] ?? null)
+                || ! hash_equals(
+                    $this->accessSessions->sessionReference((int) $employee->getKey(), $accessSessionId),
+                    $handoff['session_ref'],
+                )) {
+                return null;
+            }
+
+            $cache->forget($this->handoffKey($handoffHash));
+            $cache->forget($this->currentHandoffKey((int) $device->getKey()));
+
+            return [
+                'device_id' => (int) $device->getKey(),
+                'employee_id' => (int) $employee->getKey(),
+                'system_access_session_id' => $accessSessionId,
+                'session_ref' => $handoff['session_ref'],
+                'workspace_role_id' => $workspaceRoleId,
+                'server_now_utc' => CarbonImmutable::now('UTC')->format('Y-m-d\TH:i:s.u\Z'),
+            ];
+        });
+
+        if ($result === null) {
+            throw ValidationException::withMessages(['handoff_code' => 'The desktop session handoff is invalid, expired or already used.']);
+        }
+
+        try {
+            $this->audit->record($actor, 'desktop.session_handoff.consumed', 'desktop_device', (int) $device->getKey(), null, [
+                'employee_id' => $result['employee_id'],
+            ]);
+        } catch (\Throwable) {
+            // Handoff security does not depend on audit storage availability.
+        }
+
+        return $result;
+    }
+
+    public function isBoundSessionActive(int $deviceId, int $employeeId, int $accessSessionId, CarbonImmutable $now): bool
+    {
+        $cache = Cache::store('database');
+        $binding = $cache->get($this->activeSessionKey($deviceId));
+        if (! is_array($binding)
+            || (int) ($binding['system_access_session_id'] ?? 0) !== $accessSessionId
+            || (int) ($binding['employee_id'] ?? 0) !== $employeeId) {
+            return false;
+        }
+
+        $accessSession = DB::table('system_access_sessions')
+            ->where('id', $accessSessionId)
+            ->where('employee_id', $employeeId)
+            ->where('status', 'active')
+            ->whereNull('logged_out_at_utc')
+            ->first(['logged_in_at_utc', 'session_fingerprint']);
+        $employee = Employee::query()->whereKey($employeeId)->where('status', 'active')
+            ->whereNull('archived_at')->whereNull('employment_ended_at')->first(['id', 'user_id']);
+        $user = $employee === null ? null : User::query()->find((int) $employee->user_id);
+        if ($accessSession === null || $employee === null || $user === null
+            || ! $user->canCompleteAuthentication()
+            || (int) ($binding['user_id'] ?? 0) !== (int) $user->getKey()
+            || ! $this->mfaSnapshotMatches($user, $binding['mfa_secret_digest'] ?? null)
+            || ($binding['mfa_confirmed_at_utc'] ?? null) !== $user->two_factor_confirmed_at?->utc()->format('Y-m-d H:i:s.u')
+            || ! $this->withinMaximumSessionDuration($accessSession->logged_in_at_utc, $now)
+            || ! $user->roles()->whereKey((int) ($binding['workspace_role_id'] ?? 0))
+                ->where('roles.guard_name', 'web')->exists()
+            || ! $this->isLiveBrowserSession((int) $user->getKey(), (string) $accessSession->session_fingerprint, $now)) {
+            $cache->forget($this->activeSessionKey($deviceId));
+
+            return false;
+        }
+
+        return true;
+    }
+
+    public function activeSystemAccessSessionId(DesktopDevice $device, User $actor, CarbonImmutable $now): ?int
+    {
+        $binding = Cache::store('database')->get($this->activeSessionKey((int) $device->getKey()));
+        if (! is_array($binding)
+            || (int) ($binding['employee_id'] ?? 0) !== (int) $device->employee_id
+            || (int) ($binding['user_id'] ?? 0) !== (int) $actor->getKey()
+            || (int) ($binding['workspace_role_id'] ?? 0) !== (int) request()->attributes->get('workspace.role_id', 0)) {
+            return null;
+        }
+        $sessionId = (int) ($binding['system_access_session_id'] ?? 0);
+
+        return $sessionId > 0 && $this->isBoundSessionActive(
+            (int) $device->getKey(), (int) $device->employee_id, $sessionId, $now,
+        ) ? $sessionId : null;
+    }
+
+    public function activeWorkspaceRoleIdForDevice(DesktopDevice $device, User $actor, CarbonImmutable $now): ?int
+    {
+        $binding = Cache::store('database')->get($this->activeSessionKey((int) $device->getKey()));
+        if (! is_array($binding)
+            || (int) ($binding['employee_id'] ?? 0) !== (int) $device->employee_id
+            || (int) ($binding['user_id'] ?? 0) !== (int) $actor->getKey()) {
+            return null;
+        }
+        $roleId = (int) ($binding['workspace_role_id'] ?? 0);
+        $sessionId = (int) ($binding['system_access_session_id'] ?? 0);
+
+        return $roleId > 0 && $sessionId > 0 && $this->isBoundSessionActive(
+            (int) $device->getKey(), (int) $device->employee_id, $sessionId, $now,
+        ) ? $roleId : null;
+    }
+
+    public function clearBindingsForAccessSession(int $employeeId, int $accessSessionId): void
+    {
+        DesktopDevice::query()->where('employee_id', $employeeId)->orderBy('id')->pluck('id')
+            ->each(fn ($deviceId) => $this->clearDeviceBinding((int) $deviceId, $accessSessionId));
+    }
+
+    public function revokeEmployeeHandoffs(int $employeeId): void
+    {
+        $cache = Cache::store('database');
+        DesktopDevice::query()->where('employee_id', $employeeId)->orderBy('id')->pluck('id')
+            ->each(function ($deviceId) use ($cache): void {
+                $deviceId = (int) $deviceId;
+                $cache->lock($this->deviceLockKey($deviceId), 5)->block(3, function () use ($cache, $deviceId): void {
+                    $currentKey = $this->currentHandoffKey($deviceId);
+                    $currentHash = $cache->get($currentKey);
+                    if (is_string($currentHash) && preg_match('/\A[a-f0-9]{64}\z/D', $currentHash) === 1) {
+                        $cache->forget($this->handoffKey($currentHash));
+                    }
+                    $cache->forget($currentKey);
+                    $cache->forget($this->activeSessionKey($deviceId));
+                });
+            });
+    }
+
+    public function clearDeviceBinding(int $deviceId, int $accessSessionId): void
+    {
+        $cache = Cache::store('database');
+        $key = $this->activeSessionKey($deviceId);
+        $binding = $cache->get($key);
+        if (is_array($binding) && (int) ($binding['system_access_session_id'] ?? 0) === $accessSessionId) {
+            $cache->forget($key);
+        }
+    }
+
+    private function isLiveBrowserSession(int $userId, string $fingerprint, CarbonImmutable $now): bool
+    {
+        if (! preg_match('/\A[a-f0-9]{64}\z/', $fingerprint)) {
+            return false;
+        }
+
+        $lifetimeSeconds = max(60, (int) config('session.lifetime', 120) * 60);
+        $nowSeconds = $now->getTimestamp();
+        $minimumActivity = $nowSeconds - $lifetimeSeconds;
+        $maximumActivity = $nowSeconds + max(0, (int) config('desktop.maximum_future_skew_seconds', 30));
+
+        try {
+            $connectionName = config('session.connection') ?: config('database.default');
+            $rows = DB::connection($connectionName)
+                ->table((string) config('session.table', 'sessions'))
+                ->where('user_id', $userId)
+                ->where('last_activity', '>=', $minimumActivity)
+                ->where('last_activity', '<=', $maximumActivity)
+                ->get(['id']);
+        } catch (\Throwable) {
+            return false;
+        }
+
+        foreach ($rows as $row) {
+            if (hash_equals($fingerprint, hash('sha256', (string) $row->id))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function withinMaximumSessionDuration(mixed $loggedInAt, CarbonImmutable $now): bool
+    {
+        try {
+            $startedAt = CarbonImmutable::parse($loggedInAt, 'UTC')->utc();
+        } catch (\Throwable) {
+            return false;
+        }
+
+        $maximumSeconds = max(3600, min(86400, (int) config('desktop.maximum_browser_session_hours', 12) * 3600));
+
+        return ! $startedAt->greaterThan($now) && $now->getTimestamp() - $startedAt->getTimestamp() < $maximumSeconds;
+    }
+
+    private function mfaSnapshotMatches(User $user, ?string $secretDigest): bool
+    {
+        if ($user->two_factor_confirmed_at === null) {
+            return $secretDigest === null;
+        }
+
+        return is_string($secretDigest)
+            && hash_equals($secretDigest, hash('sha256', (string) $user->two_factor_secret));
+    }
+
+    private function sessionBindingTtl(mixed $loggedInAt): int
+    {
+        $startedAt = CarbonImmutable::parse($loggedInAt, 'UTC');
+        $maximumSeconds = max(3600, min(86400, (int) config('desktop.maximum_browser_session_hours', 12) * 3600));
+
+        return max(1, $startedAt->getTimestamp() + $maximumSeconds - CarbonImmutable::now('UTC')->getTimestamp());
+    }
+
+    private function deviceLockKey(int $deviceId): string
+    {
+        return 'desktop:session-handoff:device-lock:'.$deviceId;
+    }
+
+    private function handoffKey(string $handoffHash): string
+    {
+        return 'desktop:session-handoff:code:'.$handoffHash;
+    }
+
+    private function currentHandoffKey(int $deviceId): string
+    {
+        return 'desktop:session-handoff:current:'.$deviceId;
+    }
+
+    private function activeSessionKey(int $deviceId): string
+    {
+        return 'desktop:session-handoff:active-session:'.$deviceId;
+    }
+}

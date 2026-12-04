@@ -150,6 +150,11 @@ class Employee extends Model
         return $this->hasMany(BiometricAttendancePunch::class);
     }
 
+    public function taskTimeIntervals(): HasMany
+    {
+        return $this->hasMany(EmployeeTaskTimeInterval::class);
+    }
+
     public function attendanceDays(): HasMany
     {
         return $this->hasMany(AttendanceDay::class);

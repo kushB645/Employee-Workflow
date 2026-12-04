@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Services\Employees\EmployeeOfficeAssignmentResolver;
 use App\Services\Employees\EmployeeScopedAuthorization;
 use App\Services\Employees\OrganizationAudit;
+use App\Services\Projects\EmployeeTaskTimeTrackingService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -174,6 +175,11 @@ class AttendanceService
             );
 
             $this->workModes->closeActiveForSession($session, $actor, 'session_ended', $now);
+            app(EmployeeTaskTimeTrackingService::class)
+                ->closeEmployeeWithinTransaction(
+                    (int) $employee->getKey(), $now, 'attendance_session_ended', (int) $actor->getKey(),
+                    attendanceSessionId: (int) $session->getKey(),
+                );
             $session->check_out_at_utc = $now;
             $session->check_out_source = 'manual_entry';
             $session->save();
@@ -232,6 +238,11 @@ class AttendanceService
             }
 
             $this->workModes->closeActiveForSession($session, $actor, 'break_started', $now);
+            app(EmployeeTaskTimeTrackingService::class)
+                ->closeEmployeeWithinTransaction(
+                    (int) $employee->getKey(), $now, 'break_started', (int) $actor->getKey(),
+                    attendanceSessionId: (int) $session->getKey(),
+                );
             $break = AttendanceBreakSession::query()->create([
                 'attendance_day_id' => $day->getKey(),
                 'attendance_session_id' => $session->getKey(),

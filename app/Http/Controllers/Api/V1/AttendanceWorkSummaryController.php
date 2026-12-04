@@ -43,6 +43,51 @@ class AttendanceWorkSummaryController extends Controller
         return response()->json(['data' => $summaries->submitOwn($this->actor($request), $date, $data)]);
     }
 
+    public function ownSession(Request $request, string $session, AttendanceWorkSummaryService $summaries): JsonResponse
+    {
+        return response()->json(['data' => $summaries->ownSession($this->actor($request), (int) $session)]);
+    }
+
+    public function saveSession(Request $request, string $session, AttendanceWorkSummaryService $summaries): JsonResponse
+    {
+        $data = $request->validate([
+            'version' => ['required', 'integer', 'min:0'],
+            'completed_work' => ['nullable', 'string', 'max:2000'],
+            'pending_work' => ['nullable', 'string', 'max:2000'],
+            'progress_outcome' => ['nullable', 'string', 'max:2000'],
+            'challenges' => ['nullable', 'string', 'max:2000'],
+            'remarks' => ['nullable', 'string', 'max:1000'],
+            'regular_minutes' => ['required', 'integer', 'min:0', 'max:1440'],
+            'after_hours_minutes' => ['required', 'integer', 'min:0', 'max:1440'],
+            'employee_id' => ['prohibited'],
+            'attendance_day_id' => ['prohibited'],
+            'status' => ['prohibited'],
+            'submitted_at_utc' => ['prohibited'],
+        ]);
+
+        return response()->json(['data' => $summaries->saveOwnSession($this->actor($request), (int) $session, $data, false)]);
+    }
+
+    public function submitSession(Request $request, string $session, AttendanceWorkSummaryService $summaries): JsonResponse
+    {
+        $data = $request->validate([
+            'version' => ['required', 'integer', 'min:0'],
+            'completed_work' => ['required', 'string', 'min:3', 'max:2000'],
+            'pending_work' => ['nullable', 'string', 'max:2000'],
+            'progress_outcome' => ['nullable', 'string', 'max:2000'],
+            'challenges' => ['nullable', 'string', 'max:2000'],
+            'remarks' => ['nullable', 'string', 'max:1000'],
+            'regular_minutes' => ['required', 'integer', 'min:0', 'max:1440'],
+            'after_hours_minutes' => ['required', 'integer', 'min:0', 'max:1440'],
+            'employee_id' => ['prohibited'],
+            'attendance_day_id' => ['prohibited'],
+            'status' => ['prohibited'],
+            'submitted_at_utc' => ['prohibited'],
+        ]);
+
+        return response()->json(['data' => $summaries->saveOwnSession($this->actor($request), (int) $session, $data, true)]);
+    }
+
     private function actor(Request $request): User
     {
         $actor = $request->user();

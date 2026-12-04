@@ -39,6 +39,7 @@ class DesktopActivitySyncService
         if (
             (int) ($lease['device_id'] ?? 0) !== (int) $device->getKey()
             || (int) ($lease['employee_id'] ?? 0) !== (int) $device->employee_id
+            || (int) ($lease['system_access_session_id'] ?? 0) < 1
             || (int) ($lease['attendance_session_id'] ?? 0) !== (int) $data['attendance_session_id']
             || $leaseExpiresAt->lessThanOrEqualTo($leaseIssuedAt)
             || ($leaseExpiresAt->getPreciseTimestamp(6) - $leaseIssuedAt->getPreciseTimestamp(6)) > $maximumLeaseSeconds * 1_000_000
@@ -66,6 +67,23 @@ class DesktopActivitySyncService
                     && (int) $lockedDevice->access_token_id === $accessTokenId,
                 401,
             );
+
+            $systemAccessSession = DB::table('system_access_sessions')
+                ->where('id', (int) $lease['system_access_session_id'])
+                ->where('employee_id', $employee->getKey())
+                ->first(['logged_in_at_utc', 'logged_out_at_utc']);
+            if ($systemAccessSession === null
+                || $leaseIssuedAt->lessThan(CarbonImmutable::parse($systemAccessSession->logged_in_at_utc)->utc())) {
+                throw ValidationException::withMessages(['offline_lease' => 'The offline authorization is not linked to this employee browser session.']);
+            }
+            if ($systemAccessSession->logged_out_at_utc !== null) {
+                $loggedOutAt = CarbonImmutable::parse($systemAccessSession->logged_out_at_utc)->utc();
+                foreach ($intervals as $interval) {
+                    if ($interval['ended_at_utc']->greaterThan($loggedOutAt)) {
+                        throw ValidationException::withMessages(['intervals' => 'Activity cannot be recorded after the linked browser session ended.']);
+                    }
+                }
+            }
 
             $day = AttendanceDay::query()->whereKey((int) $lease['attendance_day_id'])->lockForUpdate()->firstOrFail();
             $session = AttendanceSession::query()
@@ -103,7 +121,9 @@ class DesktopActivitySyncService
             foreach ($intervals as $interval) {
                 $prior = $existing->get($interval['client_event_uuid']);
                 if ($prior !== null) {
-                    if (! hash_equals((string) $prior->payload_hash, $interval['payload_hash'])) {
+                    if (! hash_equals((string) $prior->payload_hash, $interval['payload_hash'])
+                        && ($interval['legacy_payload_hash'] === null
+                            || ! hash_equals((string) $prior->payload_hash, $interval['legacy_payload_hash']))) {
                         throw new ConflictHttpException('A previously used event identifier has different content.');
                     }
                     $duplicates[] = $interval['client_event_uuid'];
@@ -174,6 +194,7 @@ class DesktopActivitySyncService
                     'offline_lease_id' => $lease['lease_id'],
                     'client_event_uuid' => $interval['client_event_uuid'],
                     'activity_state' => $interval['activity_state'],
+                    'connectivity_state' => $interval['connectivity_state'],
                     'started_at_utc' => $start->format('Y-m-d H:i:s.u'),
                     'ended_at_utc' => $end->format('Y-m-d H:i:s.u'),
                     'payload_hash' => $interval['payload_hash'],
@@ -191,7 +212,7 @@ class DesktopActivitySyncService
 
     /** @param list<array<string, mixed>> $rawIntervals
      * @param  array<string, mixed>  $lease
-     * @return list<array{client_event_uuid: string, activity_state: string, started_at_utc: CarbonImmutable, ended_at_utc: CarbonImmutable, payload_hash: string}>
+     * @return list<array{client_event_uuid: string, activity_state: string, connectivity_state: string, started_at_utc: CarbonImmutable, ended_at_utc: CarbonImmutable, payload_hash: string, legacy_payload_hash: string|null}>
      */
     private function normalizeIntervals(array $rawIntervals, array $lease, CarbonImmutable $leaseIssuedAt, CarbonImmutable $leaseExpiresAt, CarbonImmutable $now, int $maximumAge, int $maximumSkew): array
     {
@@ -207,6 +228,7 @@ class DesktopActivitySyncService
             $seen[$eventId] = true;
             $start = $this->parseUtc($raw['started_at_utc'], 'intervals');
             $end = $this->parseUtc($raw['ended_at_utc'], 'intervals');
+            $connectivityState = (string) ($raw['connection_state'] ?? 'unknown');
             $duration = $end->getPreciseTimestamp(6) - $start->getPreciseTimestamp(6);
 
             if (
@@ -226,15 +248,22 @@ class DesktopActivitySyncService
                 'attendance_session_id' => (int) $lease['attendance_session_id'],
                 'client_event_uuid' => $eventId,
                 'activity_state' => (string) $raw['activity_state'],
+                'connectivity_state' => $connectivityState,
                 'started_at_utc' => $start->format('Y-m-d H:i:s.u'),
                 'ended_at_utc' => $end->format('Y-m-d H:i:s.u'),
             ];
+            $legacyCanonical = $canonical;
+            unset($legacyCanonical['connectivity_state']);
             $normalized[] = [
                 'client_event_uuid' => $eventId,
                 'activity_state' => (string) $raw['activity_state'],
+                'connectivity_state' => $connectivityState,
                 'started_at_utc' => $start,
                 'ended_at_utc' => $end,
                 'payload_hash' => hash('sha256', json_encode($canonical, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)),
+                'legacy_payload_hash' => array_key_exists('connection_state', $raw)
+                    ? null
+                    : hash('sha256', json_encode($legacyCanonical, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)),
             ];
         }
 

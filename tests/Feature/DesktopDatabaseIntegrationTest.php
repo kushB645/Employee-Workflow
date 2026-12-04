@@ -55,10 +55,16 @@ class DesktopDatabaseIntegrationTest extends TestCase
         self::assertNotSame('', $cipher->Value);
 
         $tableCount = (int) $db->scalar("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'");
-        self::assertSame(130, $tableCount);
+        self::assertSame(135, $tableCount);
         self::assertSame(1, (int) $db->table('migrations')
             ->where('migration', '2026_12_02_081915_create_desktop_devices_and_activity_intervals_tables')
             ->count());
+        self::assertSame(1, (int) $db->table('migrations')
+            ->where('migration', '2026_12_03_165509_add_connectivity_state_to_desktop_activity_intervals_table')
+            ->count());
+        self::assertSame(1, (int) $db->scalar(
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'desktop_activity_intervals' AND column_name = 'connectivity_state' AND column_type LIKE '%connected%offline%unknown%' AND column_default = 'unknown'",
+        ));
 
         $tables = $db->select(
             "SELECT table_name AS table_name, engine AS engine_name, table_collation AS table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('desktop_devices', 'desktop_activity_intervals') ORDER BY table_name",

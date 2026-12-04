@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
+const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { ActivityEngine } = require('../src/activity-engine.cjs');
 const { ActivityStore } = require('../src/activity-store.cjs');
@@ -12,12 +13,20 @@ function fixture() {
   const store = new ActivityStore(path.join(directory, 'activity.sqlite'));
   let clock = time(0);
   let monotonic = 0;
-  const engine = new ActivityEngine({ store, now: () => clock, monotonicNow: () => monotonic });
+  let connectivity = 'connected';
+  const engine = new ActivityEngine({
+    store, now: () => clock, monotonicNow: () => monotonic,
+    connectivityState: () => connectivity,
+  });
   const cleanup = () => {
     store.close();
     fs.rmSync(directory, { recursive: true, force: true });
   };
-  return { directory, store, engine, cleanup, setNow: (second) => { clock = time(second); monotonic = second * 1000; } };
+  return {
+    directory, store, engine, cleanup,
+    setNow: (second) => { clock = time(second); monotonic = second * 1000; },
+    setConnectivity: (state) => { connectivity = state; },
+  };
 }
 
 function time(second) { return new Date(Date.UTC(2026, 0, 1, 9, 0, second)); }
@@ -65,10 +74,35 @@ test('only authorized System Work intervals persist active and idle classificati
     authorize(engine, 'session-a', 'NON_SYSTEM_WORK');
     const [idle, active] = store.recent();
     assert.equal(active.state, 'active');
+    assert.equal(active.connectivity_state, 'connected');
     assert.equal(active.end_reason, 'classification_changed');
     assert.equal(idle.state, 'idle');
+    assert.equal(idle.connectivity_state, 'connected');
     assert.equal(idle.end_reason, 'eligibility_ended');
     assert.equal(store.recent().some((row) => 'productivity_score' in row || 'keystrokes' in row), false);
+  } finally { cleanup(); }
+});
+
+test('connectivity changes split intervals and offline telemetry stays separately labelled', () => {
+  const { engine, store, cleanup, setNow, setConnectivity } = fixture();
+  try {
+    authorize(engine, 'session-network');
+    engine.sample('active', time(0), 0);
+    engine.sample('active', time(5), 5000);
+    engine.checkpoint('network_checkpoint');
+    setConnectivity('offline');
+    setNow(6);
+    engine.sample('idle', time(6), 6000);
+    setNow(8);
+    engine.sample('idle', time(8), 8000);
+    engine.checkpoint('network_restored');
+
+    const rows = store.recent();
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].connectivity_state, 'offline');
+    assert.equal(rows[1].connectivity_state, 'connected');
+    const batch = store.pendingBatches();
+    assert.deepEqual(batch.flat().map((row) => row.connectivity_state).sort(), ['connected', 'offline']);
   } finally { cleanup(); }
 });
 
@@ -150,6 +184,23 @@ test('SQLite restart recovery closes at the last sample and rejects duplicate op
   }
 });
 
+test('SQLite uses durable WAL commits and atomically closes each interval once', () => {
+  const { store, cleanup } = fixture();
+  try {
+    assert.equal(store.database.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+    assert.equal(store.database.prepare('PRAGMA synchronous').get().synchronous, 2);
+    const syncId = store.start({ sessionRef: 'atomic-close', state: 'active', startedAt: time(0).toISOString() });
+    store.touch('atomic-close', time(5).toISOString());
+    assert.equal(store.end('atomic-close', time(6).toISOString(), 'checkpoint'), 1);
+    assert.equal(store.end('atomic-close', time(7).toISOString(), 'duplicate_checkpoint'), 0);
+    const [row] = store.recent();
+    assert.equal(Number(store.database.prepare('SELECT id FROM activity_intervals WHERE sync_id = ?').get(row.sync_id).id), Number(syncId));
+    assert.equal(row.ended_at_utc, time(6).toISOString());
+    assert.equal(row.duration_seconds, 6);
+    assert.equal(row.end_reason, 'checkpoint');
+  } finally { cleanup(); }
+});
+
 test('switching authorized sessions ends the prior interval exactly once', () => {
   const { engine, store, cleanup, setNow } = fixture();
   try {
@@ -215,4 +266,39 @@ test('older local demo evidence is preserved and excluded from synchronization b
     assert.equal(store.recent()[0].sync_state, 'pending');
     assert.equal(store.pendingBatches().length, 0);
   } finally { cleanup(); }
+});
+
+test('existing local activity rows upgrade with unknown connectivity without rewriting history', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'eev-work-mode-legacy-'));
+  const databasePath = path.join(directory, 'activity.sqlite');
+  const legacy = new DatabaseSync(databasePath);
+  legacy.exec(`
+    CREATE TABLE activity_intervals (
+      id INTEGER PRIMARY KEY, sync_id TEXT NOT NULL UNIQUE, session_ref TEXT NOT NULL,
+      server_session_id TEXT, work_mode_interval_id TEXT, offline_lease_id TEXT,
+      offline_lease_json TEXT, offline_lease_expires_at_utc TEXT,
+      state TEXT NOT NULL CHECK (state IN ('active', 'idle')),
+      started_at_utc TEXT NOT NULL, last_sampled_at_utc TEXT NOT NULL,
+      ended_at_utc TEXT, duration_seconds INTEGER, end_reason TEXT,
+      sync_state TEXT NOT NULL DEFAULT 'pending' CHECK (sync_state IN ('pending', 'synced'))
+    );
+    INSERT INTO activity_intervals (
+      sync_id, session_ref, state, started_at_utc, last_sampled_at_utc,
+      ended_at_utc, duration_seconds, end_reason, sync_state
+    ) VALUES ('legacy-event', 'legacy-session', 'active', '2026-01-01T09:00:00.000Z',
+      '2026-01-01T09:00:05.000Z', '2026-01-01T09:00:05.000Z', 5, 'segment_limit', 'synced');
+  `);
+  legacy.close();
+
+  const store = new ActivityStore(databasePath);
+  try {
+    const [row] = store.recent();
+    assert.equal(row.sync_id, 'legacy-event');
+    assert.equal(row.connectivity_state, 'unknown');
+    assert.equal(row.sync_state, 'synced');
+    assert.equal(row.duration_seconds, 5);
+  } finally {
+    store.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });

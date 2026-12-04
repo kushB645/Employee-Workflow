@@ -1167,12 +1167,18 @@ class AuthenticationApiTest extends TestCase
         ])->assertOk();
         $this->postJson('/logout')->assertOk();
 
-        $second = $this->postJson('/login', ['email' => $user->email, 'password' => $password])->assertAccepted();
-        $this->postJson('/two-factor-challenge', [
-            'challenge_id' => $second->json('challenge_id'),
-            'recovery_code' => $recoveryCode,
-        ])->assertUnprocessable()->assertJsonPath('code', 'mfa_invalid_code');
-        $this->assertGuest('web');
+        CarbonImmutable::setTestNow(CarbonImmutable::now('UTC')->addSeconds(2));
+        try {
+            $second = $this->postJson('/login', ['email' => $user->email, 'password' => $password]);
+            $this->assertSame(202, $second->status(), $second->getContent());
+            $this->postJson('/two-factor-challenge', [
+                'challenge_id' => $second->json('challenge_id'),
+                'recovery_code' => $recoveryCode,
+            ])->assertUnprocessable()->assertJsonPath('code', 'mfa_invalid_code');
+            $this->assertGuest('web');
+        } finally {
+            CarbonImmutable::setTestNow();
+        }
     }
 
     public function test_expired_or_changed_account_challenge_cannot_authenticate(): void

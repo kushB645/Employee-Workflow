@@ -24,4 +24,9 @@ class ProjectTask extends Model
     {
         return $this->hasMany(ProjectTaskAssignment::class);
     }
+
+    public function timeIntervals(): HasMany
+    {
+        return $this->hasMany(EmployeeTaskTimeInterval::class, 'project_task_id');
+    }
 }

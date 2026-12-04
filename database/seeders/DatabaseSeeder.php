@@ -2,7 +2,10 @@
 
 namespace Database\Seeders;
 
+use Carbon\CarbonImmutable;
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 
@@ -24,6 +27,7 @@ class DatabaseSeeder extends Seeder
 
         $permissionsByRole = [
             'Employee' => [
+                'official-duty.requests.manage-own',
                 'projects.view.own',
                 'projects.tasks.progress.own',
                 'overtime.requests.manage-own',
@@ -46,6 +50,10 @@ class DatabaseSeeder extends Seeder
                 'performance.records.manage.team',
                 'incentives.request.team',
                 'tcr.review.team',
+                'official-duty.requests.manage-own',
+                'official-duty.requests.assign',
+                'official-duty.requests.decide',
+                'finance.project.view',
                 'projects.view.own',
                 'projects.view.team',
                 'projects.manage.team',
@@ -86,6 +94,11 @@ class DatabaseSeeder extends Seeder
                 'performance.records.manage.team',
                 'incentives.request.team',
                 'tcr.review.direct',
+                'official-duty.requests.manage-own',
+                'official-duty.requests.assign',
+                'official-duty.requests.decide',
+                'finance.project.view',
+                'finance.expenses.submit',
                 'projects.view.own',
                 'projects.view.assigned',
                 'projects.create',
@@ -144,6 +157,10 @@ class DatabaseSeeder extends Seeder
                 'leave.policies.manage',
                 'leave.balances.view.all',
                 'leave.balances.adjust',
+                'official-duty.requests.manage-own',
+                'finance.project.view',
+                'finance.organization.view',
+                'finance.expenses.submit',
                 'projects.view.all',
                 'projects.create',
                 'projects.manage.all',
@@ -220,6 +237,19 @@ class DatabaseSeeder extends Seeder
                 'leave.policies.manage',
                 'leave.balances.view.all',
                 'leave.balances.adjust',
+                'official-duty.requests.manage-own',
+                'finance.project.view',
+                'finance.organization.view',
+                'finance.organization.manage',
+                'finance.revenue.manage',
+                'finance.invoices.manage',
+                'finance.expenses.manage',
+                'finance.expenses.submit',
+                'finance.approvals.review',
+                'finance.employee-costs.view',
+                'finance.employee-costs.manage',
+                'finance.expense-allocations.manage',
+                'finance.policy.manage',
                 'projects.view.all',
                 'projects.create',
                 'projects.manage.all',
@@ -230,6 +260,7 @@ class DatabaseSeeder extends Seeder
                 'projects.dashboard.team',
                 'employees.invite',
                 'employees.provision',
+                'employees.lifecycle.manage',
                 'employees.documents.upload.all',
                 'employees.documents.download.all',
                 'employees.documents.salary.manage',
@@ -306,6 +337,22 @@ class DatabaseSeeder extends Seeder
                 ]);
 
                 $roles[$roleName]->givePermissionTo($permission);
+            }
+        }
+
+        if (Schema::hasTable('expense_categories')) {
+            $now = CarbonImmutable::now('UTC');
+            foreach ([
+                ['EMPLOYEE_COST', 'Employee costs', 'employee', 'direct'],
+                ['FIXED_OVERHEAD', 'Fixed expenses', 'fixed', 'manual'],
+                ['VENDOR_EXPENSE', 'Vendor expenses', 'vendor', 'direct'],
+                ['OTHER_PROJECT', 'Other project expenses', 'other', 'direct'],
+            ] as [$code, $name, $class, $method]) {
+                DB::table('expense_categories')->insertOrIgnore([
+                    'code' => $code, 'name' => $name, 'cost_class' => $class,
+                    'allocation_method' => $method, 'approval_required' => true, 'status' => 'active',
+                    'created_at' => $now, 'updated_at' => $now,
+                ]);
             }
         }
     }

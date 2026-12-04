@@ -1,8 +1,9 @@
 class ActivityEngine {
-  constructor({ store, now = () => new Date(), monotonicNow = () => Number(process.hrtime.bigint() / 1_000_000n), uuid = () => crypto.randomUUID(), maxClockDriftMs = 120_000, maxSegmentMs = 240_000 }) {
+  constructor({ store, now = () => new Date(), monotonicNow = () => Number(process.hrtime.bigint() / 1_000_000n), uuid = () => crypto.randomUUID(), connectivityState = () => 'unknown', maxClockDriftMs = 120_000, maxSegmentMs = 240_000 }) {
     this.store = store;
     this.now = now;
     this.uuid = uuid;
+    this.connectivityState = connectivityState;
     this.maxClockDriftMs = maxClockDriftMs;
     this.monotonicNow = monotonicNow;
     this.maxSegmentMs = maxSegmentMs;
@@ -80,7 +81,10 @@ class ActivityEngine {
       this.activeInterval = false;
     }
     if (!this.activeInterval) {
-      this.store.start({ sessionRef, state, startedAt: wall.toISOString(), authorization: this.eligibility.authorization });
+      this.store.start({
+        sessionRef, state, connectivityState: this.connectivityState(),
+        startedAt: wall.toISOString(), authorization: this.eligibility.authorization,
+      });
       this.activeInterval = { sessionRef, state, startedAtMs: wall.getTime() };
     }
     this.store.touch(sessionRef, wall.toISOString());

@@ -160,6 +160,7 @@ class EmployeeFoundationTest extends TestCase
                     ->orWhereIn('reports_to_employee_id', $employeeIds)
                     ->delete();
                 $this->testConnection->table('team_members')->whereIn('employee_id', $employeeIds)->delete();
+                $this->testConnection->table('employee_office_assignments')->whereIn('employee_id', $employeeIds)->delete();
                 $this->testConnection->table('attendance_location_records')->whereIn('employee_id', $employeeIds)->delete();
                 $sessionIds = $this->testConnection->table('attendance_sessions')->whereIn('employee_id', $employeeIds)->pluck('id');
                 if ($sessionIds->isNotEmpty()) {
@@ -240,6 +241,11 @@ class EmployeeFoundationTest extends TestCase
         $this->assertSame($payload['mobile_number'], $employee->personalDetails->mobile_number);
         $this->assertSame($payload['employment_type'], $employee->employment_type);
         $this->assertSame($payload['pre_onboarding_date'], $employee->pre_onboarding_date->toDateString());
+        $officeAssignment = DB::table('employee_office_assignments')->where('employee_id', $employee->getKey())->first();
+        $this->assertNotNull($officeAssignment);
+        $this->assertSame('scheduled', $officeAssignment->status);
+        $this->assertSame((int) $organization['office']->getKey(), (int) $officeAssignment->office_id);
+        $this->assertSame($payload['joining_date'], substr((string) $officeAssignment->effective_from_utc, 0, 10));
 
         $reporting = ReportingRelationship::query()
             ->where('employee_id', $employee->getKey())
@@ -307,6 +313,7 @@ class EmployeeFoundationTest extends TestCase
         Sanctum::actingAs($newUser, [], 'web');
         $this->getJson('/api/v1/onboarding')->assertOk()->assertJsonPath('data.stage', 'profile_pending');
         $this->postJson('/api/v1/attendance/work-sessions', [])->assertForbidden()->assertJsonPath('code', 'onboarding_required');
+        $this->getJson('/api/v1/finance/expense-categories')->assertForbidden()->assertJsonPath('code', 'onboarding_required');
         $this->getJson('/api/v1/employees/'.$manager->id.'/profile')->assertForbidden();
         $this->patchJson('/api/v1/onboarding/employment-classification', ['employment_category' => 'fresher'])->assertOk();
         $this->postJson('/api/v1/onboarding/submit')->assertUnprocessable();
@@ -347,6 +354,20 @@ class EmployeeFoundationTest extends TestCase
             $this->selectWorkspaceForTest($hrUser->fresh(), 'HR');
             Sanctum::actingAs($hrUser->fresh(), [], 'web');
             $this->postJson('/api/v1/employees/'.$employee->id.'/onboarding/review', ['decision' => 'approved'])->assertOk();
+            Auth::forgetGuards();
+            $this->selectWorkspaceForTest($newUser->fresh(), 'Employee');
+            Sanctum::actingAs($newUser->fresh(), [], 'web');
+            $this->getJson('/api/v1/onboarding')->assertOk();
+            $this->postJson('/api/v1/attendance/work-sessions', [])->assertForbidden()->assertJsonPath('code', 'employment_not_started');
+            $this->getJson('/api/v1/finance/expense-categories')->assertForbidden()->assertJsonPath('code', 'employment_not_started');
+            CarbonImmutable::setTestNow(CarbonImmutable::parse($payload['joining_date'].' 12:00:00', config('app.business_timezone')));
+            try {
+                $response = $this->postJson('/api/v1/attendance/work-sessions', []);
+                $this->assertNotSame('employment_not_started', $response->json('code'));
+                $this->assertLessThan(500, $response->status());
+            } finally {
+                CarbonImmutable::setTestNow();
+            }
         } finally {
             DB::table('employee_orientation_video_progress')->where('employee_id', $employee->id)->delete();
             DB::table('employee_policy_acceptances')->where('employee_id', $employee->id)->delete();
@@ -1045,7 +1066,7 @@ class EmployeeFoundationTest extends TestCase
         $tableCount = $this->testConnection->selectOne(
             "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
         );
-        $this->assertSame(130, (int) $tableCount->table_count);
+        $this->assertSame(135, (int) $tableCount->table_count);
         $organization = $this->createOrganization();
         $manager = $this->createEmployee($organization['designation'], $organization['office']);
         $directReport = $this->createEmployee($organization['designation'], $organization['office']);

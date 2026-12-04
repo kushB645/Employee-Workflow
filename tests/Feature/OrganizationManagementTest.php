@@ -20,8 +20,16 @@ use Database\Seeders\DatabaseSeeder;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+use Laravel\Fortify\Contracts\TwoFactorAuthenticationProvider;
+use Laravel\Fortify\Fortify;
 use Laravel\Sanctum\Sanctum;
 use PDO;
+use PragmaRX\Google2FA\Google2FA;
+use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Symfony\Component\Process\Process;
 use Tests\TestCase;
@@ -83,7 +91,7 @@ class OrganizationManagementTest extends TestCase
         $this->assertSame('eev_test_runner', explode('@', $identity->account_name)[0]);
         $cipher = $this->connection->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'");
         $this->assertNotEmpty($cipher->Value ?? null, 'Organization integration tests require verified TLS.');
-        $this->assertSame(130, (int) $this->connection->table('information_schema.tables')
+        $this->assertSame(135, (int) $this->connection->table('information_schema.tables')
             ->where('table_schema', $settings['database'])->where('table_type', 'BASE TABLE')->count());
 
         $this->seed(DatabaseSeeder::class);
@@ -92,6 +100,29 @@ class OrganizationManagementTest extends TestCase
     protected function tearDown(): void
     {
         if ($this->connection !== null) {
+            if ($this->created['users'] !== [] || $this->created['employees'] !== []) {
+                $this->connection->table('audit_logs')
+                    ->whereIn('actor_user_id', $this->created['users'] === [] ? [0] : $this->created['users'])
+                    ->orWhere(function ($query): void {
+                        $query->where('entity_type', 'employee')
+                            ->whereIn('entity_id', $this->created['employees'] === [] ? [0] : $this->created['employees']);
+                    })->delete();
+            }
+            if ($this->created['employees'] !== []) {
+                $this->connection->table('employee_invitations')->whereIn('employee_id', $this->created['employees'])->delete();
+                $this->connection->table('employee_wfh_requests')->whereIn('employee_id', $this->created['employees'])->delete();
+                $this->connection->table('official_duty_intervals')->whereIn('employee_id', $this->created['employees'])->delete();
+                $this->connection->table('official_duty_requests')->whereIn('employee_id', $this->created['employees'])->delete();
+                $this->connection->table('system_access_sessions')->whereIn('employee_id', $this->created['employees'])->delete();
+                $this->connection->table('desktop_devices')->whereIn('employee_id', $this->created['employees'])->delete();
+            }
+            if ($this->created['users'] !== []) {
+                $this->connection->table('notifications')->where('notifiable_type', User::class)
+                    ->whereIn('notifiable_id', $this->created['users'])->delete();
+                $this->connection->table('sessions')->whereIn('user_id', $this->created['users'])->delete();
+                $this->connection->table('personal_access_tokens')->where('tokenable_type', User::class)
+                    ->whereIn('tokenable_id', $this->created['users'])->delete();
+            }
             if ($this->created['users'] !== []) {
                 $this->connection->table('audit_logs')->whereIn('actor_user_id', $this->created['users'])->delete();
             }
@@ -268,7 +299,7 @@ class OrganizationManagementTest extends TestCase
         ])->assertOk();
         $this->deleteJson('/api/v1/organization/departments/'.$department['id'])->assertOk();
 
-        $this->assertSame(130, (int) $this->connection->table('information_schema.tables')
+        $this->assertSame(135, (int) $this->connection->table('information_schema.tables')
             ->where('table_schema', 'eev_workforce_test')->where('table_type', 'BASE TABLE')->count());
     }
 
@@ -1001,6 +1032,306 @@ class OrganizationManagementTest extends TestCase
         sort($outcomes);
         $this->assertSame(['CONFLICT', 'CREATED'], $outcomes);
         $this->assertSame(1, TeamLeadAssignment::query()->where('team_id', $organization['team']->id)->count());
+    }
+
+    public function test_admin_archive_revokes_access_and_restore_keeps_account_disabled(): void
+    {
+        $base = $this->createOrganization();
+        $admin = $this->createEmployee($base['designation'], $base['office'], 'Admin');
+        $target = $this->createEmployee($base['designation'], $base['office'], 'Employee');
+        $admin['user']->forceFill(['password' => 'lifecycle-test-password'])->save();
+        $now = CarbonImmutable::now('UTC');
+        $this->connection->table('system_access_sessions')->insert([
+            'employee_id' => $target['employee']->id,
+            'session_fingerprint' => hash('sha256', bin2hex(random_bytes(16))),
+            'logged_in_at_utc' => $now->subMinute(), 'status' => 'active',
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        $this->connection->table('sessions')->insert([
+            'id' => bin2hex(random_bytes(20)), 'user_id' => $target['user']->id,
+            'payload' => '', 'last_activity' => $now->timestamp,
+        ]);
+        $tokenId = $target['user']->createToken('lifecycle-test')->accessToken->getKey();
+        $deviceId = $this->connection->table('desktop_devices')->insertGetId([
+            'employee_id' => $target['employee']->id,
+            'registered_by_user_id' => $target['user']->id,
+            'client_device_uuid' => (string) Str::uuid(),
+            'device_name' => 'Lifecycle synthetic device', 'platform' => 'windows',
+            'status' => 'pending', 'enrollment_token_hash' => hash('sha256', bin2hex(random_bytes(32))),
+            'enrollment_expires_at_utc' => $now->addMinutes(5),
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        $wfhId = $this->connection->table('employee_wfh_requests')->insertGetId([
+            'employee_id' => $target['employee']->id, 'requested_by_user_id' => $target['user']->id,
+            'period_type' => 'partial_day', 'reason' => 'Synthetic WFH lifecycle test',
+            'work_timezone' => 'Asia/Kolkata', 'starts_at_utc' => $now->subMinutes(30),
+            'ends_at_utc' => $now->addMinutes(30), 'status' => 'approved',
+            'requested_at_utc' => $now->subHour(), 'decided_by_user_id' => $admin['user']->id,
+            'decided_at_utc' => $now->subMinutes(45), 'created_at' => $now->subHour(), 'updated_at' => $now,
+        ]);
+        $dutyId = $this->connection->table('official_duty_requests')->insertGetId([
+            'employee_id' => $target['employee']->id, 'employee_user_id' => $target['user']->id,
+            'requested_by_user_id' => $target['user']->id, 'origin' => 'employee',
+            'duty_date' => $now->addDay()->toDateString(), 'work_timezone' => 'Asia/Kolkata',
+            'purpose' => 'Synthetic official duty lifecycle test', 'status' => 'approved',
+            'field_access_approved' => true, 'requested_at_utc' => $now->subDay(),
+            'decided_by_user_id' => $admin['user']->id, 'decided_at_utc' => $now->subHours(20),
+            'created_at' => $now->subDay(), 'updated_at' => $now,
+        ]);
+        $this->connection->table('official_duty_intervals')->insert([
+            'official_duty_request_id' => $dutyId, 'employee_id' => $target['employee']->id,
+            'starts_at_utc' => $now->addDay(), 'ends_at_utc' => $now->addDay()->addHours(2),
+            'visit_location' => 'Synthetic location', 'created_at' => $now, 'updated_at' => $now,
+        ]);
+        $this->authenticate($admin['user'], 'Admin');
+        $url = '/api/v1/employees/'.$target['employee']->id.'/archive';
+        $proof = [
+            'current_password' => 'lifecycle-test-password',
+            'reason' => 'Authorized employee lifecycle test',
+            'confirmation' => $target['employee']->employee_number,
+        ];
+        $this->postJson($url, array_diff_key($proof, ['current_password' => true]))->assertUnprocessable();
+        $this->postJson($url, $proof)->assertOk()->assertJsonPath('data.status', 'archived');
+        $this->assertSame('disabled', $target['user']->fresh()->account_status);
+        $this->assertSame('revoked', $this->connection->table('system_access_sessions')
+            ->where('employee_id', $target['employee']->id)->value('status'));
+        $this->assertSame(0, $this->connection->table('sessions')->where('user_id', $target['user']->id)->count());
+        $this->assertNotNull($this->connection->table('personal_access_tokens')->where('id', $tokenId)->value('expires_at'));
+        $this->assertSame('revoked', $this->connection->table('desktop_devices')->where('id', $deviceId)->value('status'));
+        $this->assertNotNull($this->connection->table('system_access_sessions')
+            ->where('employee_id', $target['employee']->id)->value('logged_out_at_utc'));
+        $this->getJson('/api/v1/employees/archived')->assertOk()
+            ->assertJsonFragment(['employee_number' => $target['employee']->employee_number]);
+        $this->getJson('/api/v1/employees/archived/'.$target['employee']->id)->assertOk()
+            ->assertJsonPath('data.archive.reason', $proof['reason']);
+        $this->postJson('/api/v1/employees/archived/'.$target['employee']->id.'/restore', $proof)
+            ->assertOk()->assertJsonPath('data.status', 'active')
+            ->assertJsonPath('data.account_status', 'disabled');
+        $this->assertNull($target['employee']->fresh()->archived_at);
+        $this->assertNull($target['employee']->fresh()->employment_ended_at);
+        $this->assertSame(1, $this->connection->table('audit_logs')->where('action', 'employee.restored')
+            ->where('entity_id', $target['employee']->id)->count());
+        $this->assertSame('revoked', $this->connection->table('employee_wfh_requests')->where('id', $wfhId)->value('status'));
+        $this->assertSame('revoked', $this->connection->table('official_duty_requests')->where('id', $dutyId)->value('status'));
+    }
+
+    public function test_concurrent_archive_requests_are_serialized_and_audited_once(): void
+    {
+        $base = $this->createOrganization();
+        $admin = $this->createEmployee($base['designation'], $base['office'], 'Admin');
+        $target = $this->createEmployee($base['designation'], $base['office'], 'Employee');
+        $admin['user']->forceFill(['password' => 'lifecycle-test-password'])->save();
+
+        $script = <<<'PHP'
+            $root = $argv[1];
+            require $root.'/vendor/autoload.php';
+            $app = require $root.'/bootstrap/app.php';
+            $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+            $host = getenv('ORG_TEST_DB_HOST');
+            $port = getenv('ORG_TEST_DB_PORT');
+            $database = getenv('ORG_TEST_DB_DATABASE');
+            if (getenv('APP_ENV') !== 'testing' || getenv('DB_CONNECTION') !== 'sqlite' || getenv('DB_DATABASE') !== ':memory:'
+                || getenv('DB_URL') !== '' || $host !== '127.0.0.1' || $port !== '13318'
+                || $database !== 'eev_workforce_test' || getenv('ORG_TEST_DB_USERNAME') !== 'eev_test_runner') {
+                fwrite(STDERR, 'isolation guard rejected configuration');
+                exit(10);
+            }
+            config(['database.connections.employee_lifecycle_concurrency_test' => [
+                'driver' => 'mysql', 'host' => $host, 'port' => $port, 'database' => $database,
+                'username' => getenv('ORG_TEST_DB_USERNAME'), 'password' => getenv('ORG_TEST_DB_PASSWORD'),
+                'charset' => 'utf8mb4', 'collation' => 'utf8mb4_unicode_ci', 'prefix' => '', 'strict' => true,
+                'engine' => 'InnoDB', 'timezone' => '+00:00',
+                'options' => [PDO::MYSQL_ATTR_SSL_CA => getenv('ORG_TEST_DB_SSL_CA'), PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true],
+            ]]);
+            Illuminate\Support\Facades\DB::purge('employee_lifecycle_concurrency_test');
+            Illuminate\Support\Facades\DB::setDefaultConnection('employee_lifecycle_concurrency_test');
+            try {
+                $actor = App\Models\User::query()->findOrFail((int) $argv[2]);
+                $role = $actor->roles()->where('roles.name', 'Admin')->where('roles.guard_name', 'web')->firstOrFail();
+                $request = app('request');
+                $request->attributes->set('workspace.user_id', (int) $actor->getKey());
+                $request->attributes->set('workspace.role_id', (int) $role->getKey());
+                $request->attributes->set('workspace.role_name', 'Admin');
+                $request->attributes->set('workspace.invalidated', false);
+                $proof = json_decode((string) getenv('EMPLOYEE_LIFECYCLE_PROOF'), true, 512, JSON_THROW_ON_ERROR);
+                app(App\Services\Employees\EmployeeArchiveService::class)
+                    ->archiveForAdmin($actor, (int) $argv[3], $proof);
+                echo 'ARCHIVED';
+            } catch (Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $exception) {
+                if ($exception->getStatusCode() === 409) {
+                    echo 'CONFLICT';
+                } else {
+                    fwrite(STDERR, get_class($exception));
+                    exit(1);
+                }
+            } catch (Throwable $exception) {
+                fwrite(STDERR, get_class($exception));
+                exit(1);
+            }
+            PHP;
+
+        $proof = [
+            'current_password' => 'lifecycle-test-password',
+            'reason' => 'Concurrent employee archive verification',
+            'confirmation' => $target['employee']->employee_number,
+        ];
+        $environment = [
+            'APP_ENV' => 'testing', 'DB_CONNECTION' => 'sqlite', 'DB_DATABASE' => ':memory:', 'DB_URL' => '',
+            'ORG_TEST_DB_HOST' => (string) getenv('ORG_TEST_DB_HOST'),
+            'ORG_TEST_DB_PORT' => (string) getenv('ORG_TEST_DB_PORT'),
+            'ORG_TEST_DB_DATABASE' => (string) getenv('ORG_TEST_DB_DATABASE'),
+            'ORG_TEST_DB_USERNAME' => (string) getenv('ORG_TEST_DB_USERNAME'),
+            'ORG_TEST_DB_PASSWORD' => (string) getenv('ORG_TEST_DB_PASSWORD'),
+            'ORG_TEST_DB_SSL_CA' => (string) getenv('ORG_TEST_DB_SSL_CA'),
+            'EMPLOYEE_LIFECYCLE_PROOF' => json_encode($proof, JSON_THROW_ON_ERROR),
+        ];
+        $arguments = [PHP_BINARY, '-r', $script, base_path(), (string) $admin['user']->id,
+            (string) $target['employee']->id];
+        $first = new Process($arguments, base_path(), $environment, timeout: 45);
+        $second = new Process($arguments, base_path(), $environment, timeout: 45);
+        $lockName = 'eev_workforce_employee_structure_v1';
+        $lock = $this->connection->selectOne('SELECT GET_LOCK(?, 0) AS acquired', [$lockName]);
+        $this->assertSame(1, (int) $lock->acquired);
+        try {
+            $first->start();
+            $second->start();
+            usleep(700_000);
+            $this->assertTrue($first->isRunning() && $second->isRunning(), 'Both requests must contend on the structure lock.');
+        } finally {
+            $this->connection->selectOne('SELECT RELEASE_LOCK(?) AS released', [$lockName]);
+        }
+        $first->wait();
+        $second->wait();
+        $this->assertSame(0, $first->getExitCode(), $first->getErrorOutput());
+        $this->assertSame(0, $second->getExitCode(), $second->getErrorOutput());
+        $outcomes = [$first->getOutput(), $second->getOutput()];
+        sort($outcomes);
+        $this->assertSame(['ARCHIVED', 'CONFLICT'], $outcomes);
+        $this->assertSame('archived', $target['employee']->fresh()->status);
+        $this->assertSame(1, $this->connection->table('audit_logs')->where('action', 'employee.archived')
+            ->where('entity_id', $target['employee']->id)->count());
+    }
+
+    public function test_non_admin_and_self_archive_are_denied(): void
+    {
+        $base = $this->createOrganization();
+        $admin = $this->createEmployee($base['designation'], $base['office'], 'Admin');
+        $nonAdmins = [];
+        foreach (['HR', 'Manager', 'Team Leader', 'Employee'] as $role) {
+            $nonAdmins[$role] = $this->createEmployee($base['designation'], $base['office'], $role);
+        }
+        $admin['user']->forceFill(['password' => 'lifecycle-test-password'])->save();
+        $proof = [
+            'current_password' => 'lifecycle-test-password',
+            'reason' => 'Authorized employee lifecycle test',
+            'confirmation' => $admin['employee']->employee_number,
+        ];
+        foreach ($nonAdmins as $role => $identity) {
+            $this->authenticate($identity['user'], $role);
+            $this->postJson('/api/v1/employees/'.$admin['employee']->id.'/archive', $proof)->assertForbidden();
+            $this->getJson('/api/v1/employees/archived')->assertForbidden();
+        }
+        $permission = Permission::findByName('employees.lifecycle.manage', 'web');
+        foreach ($nonAdmins as $roleName => $identity) {
+            $role = Role::findByName($roleName, 'web');
+            $role->givePermissionTo($permission);
+            try {
+                $this->authenticate($identity['user'], $roleName);
+                $this->postJson('/api/v1/employees/'.$admin['employee']->id.'/archive', $proof)->assertForbidden();
+                $this->getJson('/api/v1/employees/archived')->assertForbidden();
+            } finally {
+                $role->revokePermissionTo($permission);
+            }
+        }
+        $admin['user']->assignRole(Role::findByName('Employee', 'web'));
+        $this->authenticate($admin['user']->fresh(), 'Employee');
+        $this->postJson('/api/v1/employees/'.$admin['employee']->id.'/archive', $proof)->assertForbidden();
+        $this->authenticate($admin['user'], 'Admin');
+        $this->postJson('/api/v1/employees/'.$admin['employee']->id.'/archive', $proof)->assertForbidden();
+        $this->assertSame('active', $admin['employee']->fresh()->status);
+    }
+
+    public function test_active_reporting_responsibility_blocks_archive_until_reassigned(): void
+    {
+        $base = $this->createOrganization();
+        $admin = $this->createEmployee($base['designation'], $base['office'], 'Admin');
+        $manager = $this->createEmployee($base['designation'], $base['office'], 'Manager');
+        $report = $this->createEmployee($base['designation'], $base['office'], 'Employee');
+        $admin['user']->forceFill(['password' => 'lifecycle-test-password'])->save();
+        app(ReportingRelationshipService::class)->assign(
+            $report['employee']->id, $manager['employee']->id, 'primary', CarbonImmutable::now('UTC')->subDay(),
+        );
+        $this->authenticate($admin['user'], 'Admin');
+        $this->postJson('/api/v1/employees/'.$manager['employee']->id.'/archive', [
+            'current_password' => 'lifecycle-test-password',
+            'reason' => 'Manager responsibilities need reassignment',
+            'confirmation' => $manager['employee']->employee_number,
+        ])->assertStatus(409)->assertJsonFragment(['message' => 'Resolve employee dependencies before archive: {"direct_reports":1}']);
+        $this->assertSame('active', $manager['employee']->fresh()->status);
+    }
+
+    public function test_reactivation_requires_new_invitation_and_never_revives_old_password(): void
+    {
+        $base = $this->createOrganization();
+        $admin = $this->createEmployee($base['designation'], $base['office'], 'Admin');
+        $target = $this->createEmployee($base['designation'], $base['office'], 'Employee');
+        $admin['user']->forceFill(['password' => 'lifecycle-test-password'])->save();
+        $target['user']->forceFill(['password' => 'old-employee-password'])->save();
+        config(['app.invitation_url' => 'https://portal.example.test/activate', 'mail.default' => 'array']);
+        Mail::fake();
+        $this->authenticate($admin['user'], 'Admin');
+        $proof = [
+            'current_password' => 'lifecycle-test-password',
+            'reason' => 'Employee reactivation requires new credentials',
+            'confirmation' => $target['employee']->employee_number,
+        ];
+        $this->postJson('/api/v1/employees/'.$target['employee']->id.'/archive', $proof)->assertOk();
+        $this->postJson('/api/v1/employees/archived/'.$target['employee']->id.'/restore', $proof)->assertOk();
+        $this->postJson('/api/v1/employees/'.$target['employee']->id.'/reactivate', $proof)
+            ->assertOk()->assertJsonPath('data.account_status', 'pending')
+            ->assertJsonMissingPath('data.token');
+        $user = $target['user']->fresh();
+        $this->assertFalse(Hash::check('old-employee-password', $user->password));
+        $this->assertFalse($user->canAuthenticate());
+        $this->assertSame('pending', $this->connection->table('employee_invitations')
+            ->where('employee_id', $target['employee']->id)->value('status'));
+        $this->assertFalse($user->hasRole('Admin'));
+    }
+
+    public function test_archive_requires_fresh_mfa_proof_when_admin_has_mfa_enabled(): void
+    {
+        $base = $this->createOrganization();
+        $admin = $this->createEmployee($base['designation'], $base['office'], 'Admin');
+        $target = $this->createEmployee($base['designation'], $base['office'], 'Employee');
+        $secret = app(TwoFactorAuthenticationProvider::class)->generateSecretKey();
+        $admin['user']->forceFill([
+            'password' => 'lifecycle-test-password',
+            'two_factor_secret' => Fortify::currentEncrypter()->encrypt($secret),
+            'two_factor_confirmed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+        $this->selectWorkspaceForTest($admin['user']->fresh(), 'Admin');
+        $proof = [
+            'current_password' => 'lifecycle-test-password',
+            'reason' => 'MFA protected employee archive action',
+            'confirmation' => $target['employee']->employee_number,
+        ];
+        try {
+            app(EmployeeArchiveService::class)->archiveForAdmin($admin['user']->fresh(), $target['employee']->id, $proof);
+            $this->fail('MFA proof must be required.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('mfa_code', $exception->errors());
+        }
+        $proof['mfa_code'] = app(Google2FA::class)->getCurrentOtp($secret);
+        $archived = app(EmployeeArchiveService::class)->archiveForAdmin(
+            $admin['user']->fresh(), $target['employee']->id, $proof,
+        );
+        $this->assertSame('archived', $archived->status);
+        try {
+            app(EmployeeArchiveService::class)->restoreForAdmin($admin['user']->fresh(), $target['employee']->id, $proof);
+            $this->fail('An MFA code cannot be reused for a second sensitive action.');
+        } catch (ValidationException $exception) {
+            $this->assertArrayHasKey('mfa_code', $exception->errors());
+        }
     }
 
     private function createOrganization(): array

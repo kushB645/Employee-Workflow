@@ -13,19 +13,23 @@ use App\Services\Attendance\TcrWorkflowService;
 use App\Services\Employees\ApprovalReminderService;
 use App\Services\Employees\LeaveBalanceService;
 use App\Services\Employees\NotificationPublisher;
+use App\Services\Projects\EmployeeTaskTimeTrackingService;
 use App\Services\Projects\ProjectMembershipService;
 use Carbon\CarbonImmutable;
 use Database\Seeders\DatabaseSeeder;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use PDO;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Tests\TestCase;
 
 class ProjectManagementTest extends TestCase
@@ -225,6 +229,7 @@ class ProjectManagementTest extends TestCase
             'employee_id' => $worker['employee']->id, 'team_id' => $org['team']->id,
             'project_role' => 'Developer', 'effective_from_utc' => now('UTC')->format('Y-m-d\TH:i:sP'),
         ])->assertCreated();
+        $this->travel(6)->seconds();
         $this->postJson('/api/v1/projects/'.$project['id'].'/status', ['status' => 'active'])->assertOk();
         $this->postJson('/api/v1/projects/'.$project['id'].'/tasks', [
             'title' => 'Outside project', 'due_on' => now()->addYear()->toDateString(),
@@ -1077,6 +1082,180 @@ class ProjectManagementTest extends TestCase
             ->where('request_id', $incentive['id'])->count());
     }
 
+    public function test_task_time_tracking_serializes_employee_starts_and_preserves_scoped_idempotent_history(): void
+    {
+        $org = $this->organization();
+        $manager = $this->employee($org, 'Manager');
+        $worker = $this->employee($org, 'Employee');
+        $outsider = $this->employee($org, 'Employee');
+        foreach ([$manager, $worker, $outsider] as $person) {
+            $this->teamMember($org['team']->id, $person['employee']->id);
+        }
+
+        $this->authenticate($manager['user'], 'Manager');
+        $project = $this->project((int) $manager['employee']->id);
+        $this->postJson('/api/v1/projects/'.$project['id'].'/members', [
+            'employee_id' => $worker['employee']->id,
+            'team_id' => $org['team']->id,
+            'project_role' => 'Developer',
+            'effective_from_utc' => now('UTC')->addSeconds(5)->format('Y-m-d\TH:i:sP'),
+        ])->assertCreated();
+        sleep(6);
+        $this->postJson('/api/v1/projects/'.$project['id'].'/status', ['status' => 'active'])->assertOk();
+        $task = $this->postJson('/api/v1/projects/'.$project['id'].'/tasks', [
+            'title' => 'Task timer integration fixture',
+            'assigned_employee_id' => $worker['employee']->id,
+            'assigned_team_id' => $org['team']->id,
+        ])->assertCreated()->json('data');
+        $assignmentId = (int) DB::table('project_task_assignments')
+            ->where('project_task_id', $task['id'])->where('employee_id', $worker['employee']->id)
+            ->where('status', 'active')->value('id');
+
+        $this->authenticate($worker['user'], 'Employee');
+        $accessSessionId = $this->createTaskTimerAccessSession((int) $worker['employee']->id, true);
+        $attendance = $this->createTaskTimerAttendance((int) $worker['employee']->id, (int) $worker['employee']->office_id);
+        $outsiderAccessSessionId = $this->createTaskTimerAccessSession((int) $outsider['employee']->id);
+        $outsiderAttendance = $this->createTaskTimerAttendance((int) $outsider['employee']->id, (int) $outsider['employee']->office_id);
+        $client = ['source' => 'browser', 'system_access_session_id' => $accessSessionId, 'desktop_device_id' => null];
+        $firstEvent = (string) Str::uuid();
+        $started = false;
+        try {
+            // Commit only these synthetic fixtures so the independent MySQL connection can contend on the employee lock.
+            DB::commit();
+            $started = true;
+            config(['database.connections.project_test_contender' => config('database.connections.project_test')]);
+            DB::purge('project_test_contender');
+
+            DB::connection('project_test')->beginTransaction();
+            DB::connection('project_test')->table('employees')->where('id', $worker['employee']->id)
+                ->lockForUpdate()->firstOrFail();
+            DB::connection('project_test_contender')->statement('SET SESSION innodb_lock_wait_timeout = 1');
+            DB::setDefaultConnection('project_test_contender');
+            try {
+                app(EmployeeTaskTimeTrackingService::class)->start(
+                    $worker['user'], (int) $project['id'], (int) $task['id'], $firstEvent, $client,
+                );
+                $this->fail('A simultaneous task start must wait for the employee serialization lock.');
+            } catch (QueryException $error) {
+                $this->assertSame(1205, (int) ($error->errorInfo[1] ?? 0));
+            } finally {
+                DB::setDefaultConnection('project_test');
+            }
+            DB::connection('project_test')->commit();
+
+            $tracking = app(EmployeeTaskTimeTrackingService::class);
+            $first = $tracking->start($worker['user'], (int) $project['id'], (int) $task['id'], $firstEvent, $client);
+            $startReplay = $tracking->start($worker['user'], (int) $project['id'], (int) $task['id'], $firstEvent, $client);
+            $this->assertSame($first->id, $startReplay->id);
+            $this->assertSame(1, DB::table('employee_task_time_intervals')
+                ->where('employee_id', $worker['employee']->id)->whereNull('ended_at_utc')->count());
+            try {
+                $tracking->start($worker['user'], (int) $project['id'], (int) $task['id'], (string) Str::uuid(), $client);
+                $this->fail('A second active timer must be rejected.');
+            } catch (ConflictHttpException) {
+                $this->assertSame(1, DB::table('employee_task_time_intervals')
+                    ->where('employee_id', $worker['employee']->id)->whereNull('ended_at_utc')->count());
+            }
+
+            $this->authenticate($outsider['user'], 'Employee');
+            $this->getJson('/api/v1/attendance/me/task-time/current')->assertOk()->assertJsonPath('data', null);
+            try {
+                app(EmployeeTaskTimeTrackingService::class)->start(
+                    $outsider['user'], (int) $project['id'], (int) $task['id'], (string) Str::uuid(),
+                    ['source' => 'browser', 'system_access_session_id' => $outsiderAccessSessionId, 'desktop_device_id' => null],
+                );
+                $this->fail('An unrelated employee must not start the task timer.');
+            } catch (AuthorizationException) {
+                $this->assertTrue(true);
+            }
+
+            // A valid attendance context for another employee cannot be paired with the worker's task assignment.
+            $invalidStart = CarbonImmutable::now('UTC');
+            $invalidEnd = $invalidStart->addSecond();
+            $this->assertThrows(fn () => DB::table('employee_task_time_intervals')->insert([
+                'employee_id' => $outsider['employee']->id,
+                'project_id' => $project['id'],
+                'project_task_id' => $task['id'],
+                'project_task_assignment_id' => $assignmentId,
+                'attendance_day_id' => $outsiderAttendance['day_id'],
+                'attendance_session_id' => $outsiderAttendance['session_id'],
+                'official_duty_request_id' => null,
+                'system_access_session_id' => $outsiderAccessSessionId,
+                'desktop_device_id' => null,
+                'started_by_user_id' => $outsider['user']->id,
+                'ended_by_user_id' => $outsider['user']->id,
+                'source' => 'browser',
+                'started_at_utc' => $invalidStart->format('Y-m-d H:i:s.u'),
+                'ended_at_utc' => $invalidEnd->format('Y-m-d H:i:s.u'),
+                'end_reason' => 'stopped',
+                'started_event_id' => (string) Str::uuid(),
+                'started_event_hash' => hash('sha256', 'invalid cross-employee assignment'),
+                'ended_event_id' => (string) Str::uuid(),
+                'ended_event_hash' => hash('sha256', 'invalid cross-employee close'),
+                'created_at' => $invalidStart->format('Y-m-d H:i:s.u'),
+                'updated_at' => $invalidStart->format('Y-m-d H:i:s.u'),
+            ]), QueryException::class);
+
+            $this->authenticate($worker['user'], 'Employee');
+            $stopEvent = (string) Str::uuid();
+            usleep(100000);
+            $stopped = $tracking->stop($worker['user'], (int) $project['id'], (int) $task['id'], $stopEvent, $client);
+            $stopReplay = $tracking->stop($worker['user'], (int) $project['id'], (int) $task['id'], $stopEvent, $client);
+            $this->assertSame($stopped->id, $stopReplay->id);
+            $this->assertSame('stopped', DB::table('employee_task_time_intervals')->where('id', $first->id)->value('end_reason'));
+            $this->assertNotNull(DB::table('employee_task_time_intervals')->where('id', $first->id)->value('ended_at_utc'));
+            $this->assertNull($tracking->current($worker['user']));
+            $this->postJson('/api/v1/projects/'.$project['id'].'/tasks/'.$task['id'].'/task-time/start',
+                ['event_id' => (string) Str::uuid(), 'employee_id' => $worker['employee']->id])
+                ->assertUnprocessable()->assertJsonValidationErrors('employee_id');
+        } finally {
+            DB::setDefaultConnection('project_test');
+            foreach (['project_test_contender', 'project_test'] as $connection) {
+                if (DB::connection($connection)->transactionLevel() > 0) {
+                    DB::connection($connection)->rollBack();
+                }
+            }
+
+            if ($started) {
+                DB::connection('project_test')->beginTransaction();
+                DB::connection('project_test')->table('employee_task_time_intervals')
+                    ->where('employee_id', $worker['employee']->id)->delete();
+                DB::connection('project_test')->table('attendance_sessions')
+                    ->whereIn('employee_id', [$worker['employee']->id, $outsider['employee']->id])->delete();
+                DB::connection('project_test')->table('attendance_days')
+                    ->whereIn('employee_id', [$worker['employee']->id, $outsider['employee']->id])->delete();
+                DB::connection('project_test')->table('system_access_sessions')
+                    ->whereIn('employee_id', [$worker['employee']->id, $outsider['employee']->id])->delete();
+                DB::connection('project_test')->table('project_task_status_history')
+                    ->where('project_task_id', $task['id'])->delete();
+                DB::connection('project_test')->table('project_task_assignments')
+                    ->where('project_task_id', $task['id'])->delete();
+                DB::connection('project_test')->table('project_tasks')->where('project_id', $project['id'])->delete();
+                DB::connection('project_test')->table('notifications')->whereIn('notifiable_id', [
+                    $manager['user']->id, $worker['user']->id, $outsider['user']->id,
+                ])->delete();
+                DB::connection('project_test')->table('audit_logs')->where('actor_user_id', $manager['user']->id)->delete();
+                DB::connection('project_test')->table('project_members')->where('project_id', $project['id'])->delete();
+                DB::connection('project_test')->table('projects')->where('id', $project['id'])->delete();
+                DB::connection('project_test')->table('team_members')->where('team_id', $org['team']->id)->delete();
+                DB::connection('project_test')->table('model_has_roles')->where('model_type', $manager['user']->getMorphClass())
+                    ->whereIn('model_id', [$manager['user']->id, $worker['user']->id, $outsider['user']->id])->delete();
+                DB::connection('project_test')->table('employees')
+                    ->whereIn('id', [$manager['employee']->id, $worker['employee']->id, $outsider['employee']->id])->delete();
+                DB::connection('project_test')->table('users')
+                    ->whereIn('id', [$manager['user']->id, $worker['user']->id, $outsider['user']->id])->delete();
+                DB::connection('project_test')->table('teams')->where('id', $org['team']->id)->delete();
+                DB::connection('project_test')->table('offices')->where('id', $org['office']->id)->delete();
+                DB::connection('project_test')->table('designations')->where('id', $org['designation']->id)->delete();
+                DB::connection('project_test')->table('departments')->where('id', $org['designation']->department_id)->delete();
+                DB::connection('project_test')->commit();
+                DB::connection('project_test')->beginTransaction();
+            }
+
+            DB::purge('project_test_contender');
+        }
+    }
+
     private function organization(): array
     {
         $suffix = strtoupper(bin2hex(random_bytes(5)));
@@ -1110,6 +1289,53 @@ class ProjectManagementTest extends TestCase
             'membership_type' => 'primary', 'status' => 'active',
             'effective_from' => CarbonImmutable::now('UTC')->subDay(),
             'created_at' => now('UTC'), 'updated_at' => now('UTC')]);
+    }
+
+    private function createTaskTimerAccessSession(int $employeeId, bool $currentSession = false): int
+    {
+        $session = app('session')->driver();
+        $session->start();
+        $fingerprint = $currentSession ? hash('sha256', $session->getId()) : hash('sha256', Str::random(48));
+        $now = CarbonImmutable::now('UTC');
+
+        return DB::table('system_access_sessions')->insertGetId([
+            'employee_id' => $employeeId,
+            'session_fingerprint' => $fingerprint,
+            'logged_in_at_utc' => $now->subMinute()->format('Y-m-d H:i:s.u'),
+            'status' => 'active',
+            'created_at' => $now->format('Y-m-d H:i:s.u'),
+            'updated_at' => $now->format('Y-m-d H:i:s.u'),
+        ]);
+    }
+
+    /** @return array{day_id:int,session_id:int} */
+    private function createTaskTimerAttendance(int $employeeId, int $officeId): array
+    {
+        $now = CarbonImmutable::now('UTC');
+        $dayId = DB::table('attendance_days')->insertGetId([
+            'employee_id' => $employeeId,
+            'shift_id' => null,
+            'office_id' => $officeId,
+            'work_date' => $now->setTimezone('Asia/Kolkata')->toDateString(),
+            'work_timezone' => 'Asia/Kolkata',
+            'status' => 'open',
+            'created_at' => $now->format('Y-m-d H:i:s.u'),
+            'updated_at' => $now->format('Y-m-d H:i:s.u'),
+        ]);
+        $sessionId = DB::table('attendance_sessions')->insertGetId([
+            'attendance_day_id' => $dayId,
+            'employee_id' => $employeeId,
+            'session_number' => 1,
+            'check_in_at_utc' => $now->subHour()->format('Y-m-d H:i:s.u'),
+            'check_in_source' => 'manual_entry',
+            'work_mode' => 'office',
+            'office_id' => $officeId,
+            'status' => 'active',
+            'created_at' => $now->format('Y-m-d H:i:s.u'),
+            'updated_at' => $now->format('Y-m-d H:i:s.u'),
+        ]);
+
+        return ['day_id' => $dayId, 'session_id' => $sessionId];
     }
 
     private function project(int $managerId): array

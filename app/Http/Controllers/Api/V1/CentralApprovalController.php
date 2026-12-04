@@ -39,17 +39,24 @@ class CentralApprovalController extends Controller
             'entry_adjustments.*.entry_id' => ['required', 'integer', 'min:1'],
             'entry_adjustments.*.hours' => ['required', 'integer', 'min:0', 'max:24'],
             'entry_adjustments.*.minutes' => ['required', 'integer', 'min:0', 'max:59'],
+            'field_access_approved' => [$category === 'official_duty' ? 'sometimes' : 'prohibited', 'boolean'],
         ]);
 
         return response()->json(['data' => $approvals->decide($this->actor($request), $category, (int) $id,
-            $data['decision'], $data['reason'] ?? null, $data['approved_minutes'] ?? null, $data['entry_adjustments'] ?? [])]);
+            $data['decision'], $data['reason'] ?? null, $data['approved_minutes'] ?? null,
+            $data['entry_adjustments'] ?? [], (bool) ($data['field_access_approved'] ?? false))]);
     }
 
     private function filters(Request $request): array
     {
         $data = $request->validate([
-            'category' => ['sometimes', Rule::in(['wfh', 'overtime', 'attendance_correction', 'tcr', 'incentive', 'leave'])],
-            'status' => ['sometimes', Rule::in(['pending', 'approved', 'rejected', 'cancelled', 'withdrawn', 'clarification_requested', 'locked'])],
+            'category' => ['sometimes', Rule::in([
+                'wfh', 'official_duty', 'overtime', 'attendance_correction', 'tcr', 'incentive', 'leave',
+                'finance_expense', 'finance_invoice', 'finance_revenue',
+            ])],
+            'status' => ['sometimes', Rule::in([
+                'pending', 'approved', 'rejected', 'cancelled', 'withdrawn', 'clarification_requested', 'locked',
+            ])],
             'from' => ['sometimes', 'date_format:Y-m-d'],
             'to' => ['sometimes', 'date_format:Y-m-d', 'after_or_equal:from'],
             'per_page' => ['sometimes', 'integer', 'min:1', 'max:100'],

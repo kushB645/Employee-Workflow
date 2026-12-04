@@ -15,7 +15,10 @@ class AuthenticatedSessionController extends FortifyAuthenticatedSessionControll
         $user = $this->guard->user();
         if ($user instanceof User) {
             try {
-                app(SystemAccessSessionService::class)->recordLogout($user, $request);
+                $sessionReference = app(SystemAccessSessionService::class)->recordLogout($user, $request);
+                if ($sessionReference !== null) {
+                    $request->attributes->set('desktop.logout_session_ref', $sessionReference);
+                }
             } catch (\Throwable) {
                 // Logout proceeds even if location evidence storage is unavailable.
             }

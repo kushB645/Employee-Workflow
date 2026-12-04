@@ -141,6 +141,7 @@ class RbacFoundationTest extends TestCase
             'hr.configuration.manage',
             'hr.notices.manage',
             'employees.invite',
+            'employees.lifecycle.manage',
             'employees.profile.manage-own',
             'employees.profile.view-own',
             'employees.provision',
@@ -162,6 +163,21 @@ class RbacFoundationTest extends TestCase
             'meetings.manage.all',
             'meetings.manage.team',
             'meetings.view.own',
+            'finance.approvals.review',
+            'finance.employee-costs.manage',
+            'finance.employee-costs.view',
+            'finance.expense-allocations.manage',
+            'finance.expenses.manage',
+            'finance.expenses.submit',
+            'finance.invoices.manage',
+            'finance.organization.manage',
+            'finance.organization.view',
+            'finance.policy.manage',
+            'finance.project.view',
+            'finance.revenue.manage',
+            'official-duty.requests.assign',
+            'official-duty.requests.decide',
+            'official-duty.requests.manage-own',
             'organization.chart.view',
             'organization.departments.archive',
             'organization.departments.manage',
@@ -227,7 +243,17 @@ class RbacFoundationTest extends TestCase
         sort($expectedPermissions, SORT_STRING);
         $this->assertSame($expectedPermissions, $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(332, DB::table('role_has_permissions')->count());
+        $this->assertSame(360, DB::table('role_has_permissions')->count());
+        $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('official-duty.requests.assign'));
+        $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('official-duty.requests.decide'));
+        $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('official-duty.requests.decide'));
+        $this->assertFalse(Role::findByName('Admin', 'web')->hasPermissionTo('official-duty.requests.assign'));
+        $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('finance.project.view'));
+        $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('finance.expenses.submit'));
+        $this->assertFalse(Role::findByName('Manager', 'web')->hasPermissionTo('finance.revenue.manage'));
+        $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('finance.organization.view'));
+        $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('finance.organization.manage'));
+        $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('finance.project.view'));
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('projects.archive.all'));
         $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('projects.archive.all'));
         $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('organization.employee-offices.manage'));
@@ -274,6 +300,10 @@ class RbacFoundationTest extends TestCase
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('employees.invite'));
         $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('employees.invite'));
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('employees.provision'));
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('employees.lifecycle.manage'));
+        foreach (['HR', 'Manager', 'Team Leader', 'Employee'] as $roleName) {
+            $this->assertFalse(Role::findByName($roleName, 'web')->hasPermissionTo('employees.lifecycle.manage'));
+        }
         $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('employees.provision'));
         $this->assertFalse(Role::findByName('Manager', 'web')->hasPermissionTo('employees.provision'));
         $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('employees.provision'));

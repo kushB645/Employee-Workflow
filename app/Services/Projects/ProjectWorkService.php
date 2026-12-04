@@ -2,6 +2,7 @@
 
 namespace App\Services\Projects;
 
+use App\Models\Employee;
 use App\Models\Project;
 use App\Models\ProjectTask;
 use App\Models\User;
@@ -196,6 +197,11 @@ class ProjectWorkService
         return DB::transaction(function () use ($actor, $projectId, $taskId, $status, $reason, $transitions): array {
             $project = Project::query()->whereKey($projectId)->lockForUpdate()->firstOrFail();
             $this->writable($project);
+            $identity = DB::table('project_tasks')->where('project_id', $projectId)->where('id', $taskId)->first(['assigned_employee_id']);
+            abort_if($identity === null, 404);
+            if (in_array($status, ['completed', 'on_hold'], true) && $identity->assigned_employee_id !== null) {
+                Employee::query()->whereKey((int) $identity->assigned_employee_id)->lockForUpdate()->first();
+            }
             $task = ProjectTask::query()->where('project_id', $projectId)->whereKey($taskId)
                 ->with('project')->lockForUpdate()->firstOrFail();
             if ($status === 'completed' || $task->status === 'pending_review') {
@@ -207,6 +213,13 @@ class ProjectWorkService
                 throw new ConflictHttpException('This task status transition is not allowed.');
             }
             $now = CarbonImmutable::now('UTC');
+            if (in_array($status, ['completed', 'on_hold'], true) && $task->assigned_employee_id !== null) {
+                app(EmployeeTaskTimeTrackingService::class)->closeEmployeeWithinTransaction(
+                    (int) $task->assigned_employee_id, $now,
+                    $status === 'completed' ? 'task_closed' : 'authorization_revoked',
+                    (int) $actor->getKey(), projectId: $projectId, taskId: $taskId,
+                );
+            }
             DB::table('project_tasks')->where('id', $taskId)->update([
                 'status' => $status, 'completion_percent' => $status === 'completed' ? 100 : min(99, (int) $task->completion_percent),
                 'updated_at' => $now,
@@ -257,6 +270,15 @@ class ProjectWorkService
         return DB::transaction(function () use ($actor, $projectId, $taskId, $employeeId, $teamId): array {
             $project = Project::query()->whereKey($projectId)->lockForUpdate()->firstOrFail();
             $this->writable($project);
+            $identity = DB::table('project_tasks')->where('project_id', $projectId)->where('id', $taskId)
+                ->first(['assigned_employee_id']);
+            abort_if($identity === null, 404);
+            $employeeIds = array_values(array_unique(array_filter([
+                $identity->assigned_employee_id === null ? null : (int) $identity->assigned_employee_id,
+                $employeeId,
+            ])));
+            sort($employeeIds, SORT_NUMERIC);
+            Employee::query()->whereIn('id', $employeeIds)->orderBy('id')->lockForUpdate()->get(['id']);
             $task = ProjectTask::query()->where('project_id', $projectId)->whereKey($taskId)
                 ->with('project')->lockForUpdate()->firstOrFail();
             Gate::forUser($actor)->authorize('manage', $task);
@@ -269,6 +291,12 @@ class ProjectWorkService
                 throw new ConflictHttpException('Task already has this assignment.');
             }
             $now = CarbonImmutable::now('UTC');
+            if ($task->assigned_employee_id !== null) {
+                app(EmployeeTaskTimeTrackingService::class)->closeEmployeeWithinTransaction(
+                    (int) $task->assigned_employee_id, $now, 'assignment_ended', (int) $actor->getKey(),
+                    projectId: $projectId, taskId: $taskId,
+                );
+            }
             if (DB::table('project_task_assignments')->where('project_task_id', $taskId)
                 ->where('status', 'active')->where('effective_from_utc', '>=', $now->startOfSecond())
                 ->lockForUpdate()->exists()) {

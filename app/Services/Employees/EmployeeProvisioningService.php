@@ -27,6 +27,7 @@ class EmployeeProvisioningService
         private readonly EmployeeStructureLock $structureLock,
         private readonly TeamMembershipService $teamMemberships,
         private readonly ReportingRelationshipService $reportingRelationships,
+        private readonly EmployeeOfficeAssignmentService $officeAssignments,
         private readonly OrganizationAudit $audit,
         private readonly MfaSessionVerifier $mfaSessionVerifier,
         private readonly EmployeeInvitationService $invitations,
@@ -102,6 +103,14 @@ class EmployeeProvisioningService
                 ]);
 
                 $effectiveFrom = CarbonImmutable::createFromFormat('!Y-m-d', $data['joining_date'], 'UTC');
+                if ($data['office_id'] !== null) {
+                    $this->officeAssignments->assign(
+                        $provisioner,
+                        (int) $employee->getKey(),
+                        (int) $data['office_id'],
+                        $effectiveFrom->greaterThan(CarbonImmutable::now('UTC')) ? $effectiveFrom : CarbonImmutable::now('UTC'),
+                    );
+                }
                 $managerId = (int) $data['reporting_manager_employee_id'];
 
                 $this->reportingRelationships->assign(

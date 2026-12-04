@@ -7,8 +7,8 @@ use LogicException;
 
 class OfflineAuthorizationLease
 {
-    /** @param array{device_id: int, employee_id: int, attendance_session_id: int, attendance_day_id: int, work_mode_interval_id: int, issued_at_utc: string, expires_at_utc: string} $claims
-     * @return array{lease_id: string, device_id: int, employee_id: int, attendance_session_id: int, attendance_day_id: int, work_mode_interval_id: int, issued_at_utc: string, expires_at_utc: string, signature: string}
+    /** @param array{device_id: int, employee_id: int, system_access_session_id: int, attendance_session_id: int, attendance_day_id: int, work_mode_interval_id: int, issued_at_utc: string, expires_at_utc: string} $claims
+     * @return array{lease_id: string, device_id: int, employee_id: int, system_access_session_id: int, attendance_session_id: int, attendance_day_id: int, work_mode_interval_id: int, issued_at_utc: string, expires_at_utc: string, signature: string}
      */
     public function issue(array $claims): array
     {
@@ -51,10 +51,11 @@ class OfflineAuthorizationLease
         }
 
         $canonical = [
-            'eev-desktop-offline-authorization-v1',
+            'eev-desktop-offline-authorization-v2',
             (string) ($lease['lease_id'] ?? ''),
             (string) (int) ($lease['device_id'] ?? 0),
             (string) (int) ($lease['employee_id'] ?? 0),
+            (string) (int) ($lease['system_access_session_id'] ?? 0),
             (string) (int) ($lease['attendance_session_id'] ?? 0),
             (string) (int) ($lease['attendance_day_id'] ?? 0),
             (string) (int) ($lease['work_mode_interval_id'] ?? 0),
