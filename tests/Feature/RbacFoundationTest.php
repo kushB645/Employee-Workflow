@@ -129,6 +129,7 @@ class RbacFoundationTest extends TestCase
             'employees.documents.upload-own',
             'employees.documents.upload.all',
             'employees.invite',
+            'employees.lifecycle.manage',
             'employees.profile.manage-own',
             'employees.profile.view-own',
             'employees.provision',
@@ -194,7 +195,7 @@ class RbacFoundationTest extends TestCase
             'wfh.requests.manage-own',
         ], $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(229, DB::table('role_has_permissions')->count());
+        $this->assertSame(230, DB::table('role_has_permissions')->count());
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('official-duty.requests.assign'));
         $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('official-duty.requests.decide'));
         $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('official-duty.requests.decide'));
@@ -233,6 +234,10 @@ class RbacFoundationTest extends TestCase
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('employees.invite'));
         $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('employees.invite'));
         $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('employees.provision'));
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('employees.lifecycle.manage'));
+        foreach (['HR', 'Manager', 'Team Leader', 'Employee'] as $roleName) {
+            $this->assertFalse(Role::findByName($roleName, 'web')->hasPermissionTo('employees.lifecycle.manage'));
+        }
         $this->assertTrue(Role::findByName('HR', 'web')->hasPermissionTo('employees.provision'));
         $this->assertFalse(Role::findByName('Manager', 'web')->hasPermissionTo('employees.provision'));
         $this->assertFalse(Role::findByName('Employee', 'web')->hasPermissionTo('employees.provision'));

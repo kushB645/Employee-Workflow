@@ -14,6 +14,7 @@ use App\Http\Controllers\Api\V1\DesktopPresenceController;
 use App\Http\Controllers\Api\V1\DesktopSessionLifecycleController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationActivationController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationController;
+use App\Http\Controllers\Api\V1\EmployeeLifecycleController;
 use App\Http\Controllers\Api\V1\EmployeeOfficeAssignmentController;
 use App\Http\Controllers\Api\V1\EmployeeOnboardingController;
 use App\Http\Controllers\Api\V1\EmployeeProvisioningController;
@@ -163,6 +164,17 @@ Route::prefix('v1')
 
         Route::post('/employees', [EmployeeProvisioningController::class, 'store'])
             ->middleware('throttle:10,1')->name('api.v1.employees.store');
+
+        Route::get('/employees/archived', [EmployeeLifecycleController::class, 'index'])
+            ->middleware('permission:employees.lifecycle.manage')->name('api.v1.employees.archived.index');
+        Route::get('/employees/archived/{employee}', [EmployeeLifecycleController::class, 'show'])
+            ->whereNumber('employee')->middleware('permission:employees.lifecycle.manage')->name('api.v1.employees.archived.show');
+        Route::post('/employees/{employee}/archive', [EmployeeLifecycleController::class, 'archive'])
+            ->whereNumber('employee')->middleware(['permission:employees.lifecycle.manage', 'throttle:5,1'])->name('api.v1.employees.archive');
+        Route::post('/employees/archived/{employee}/restore', [EmployeeLifecycleController::class, 'restore'])
+            ->whereNumber('employee')->middleware(['permission:employees.lifecycle.manage', 'throttle:5,1'])->name('api.v1.employees.archived.restore');
+        Route::post('/employees/{employee}/reactivate', [EmployeeLifecycleController::class, 'reactivate'])
+            ->whereNumber('employee')->middleware(['permission:employees.lifecycle.manage', 'throttle:5,1'])->name('api.v1.employees.reactivate');
 
         Route::get('/notifications', [NotificationController::class, 'index'])->name('api.v1.notifications.index');
         Route::get('/notifications/counts', [NotificationController::class, 'counts'])->name('api.v1.notifications.counts');

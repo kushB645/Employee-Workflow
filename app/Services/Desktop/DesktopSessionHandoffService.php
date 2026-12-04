@@ -358,6 +358,24 @@ class DesktopSessionHandoffService
             ->each(fn ($deviceId) => $this->clearDeviceBinding((int) $deviceId, $accessSessionId));
     }
 
+    public function revokeEmployeeHandoffs(int $employeeId): void
+    {
+        $cache = Cache::store('database');
+        DesktopDevice::query()->where('employee_id', $employeeId)->orderBy('id')->pluck('id')
+            ->each(function ($deviceId) use ($cache): void {
+                $deviceId = (int) $deviceId;
+                $cache->lock($this->deviceLockKey($deviceId), 5)->block(3, function () use ($cache, $deviceId): void {
+                    $currentKey = $this->currentHandoffKey($deviceId);
+                    $currentHash = $cache->get($currentKey);
+                    if (is_string($currentHash) && preg_match('/\A[a-f0-9]{64}\z/D', $currentHash) === 1) {
+                        $cache->forget($this->handoffKey($currentHash));
+                    }
+                    $cache->forget($currentKey);
+                    $cache->forget($this->activeSessionKey($deviceId));
+                });
+            });
+    }
+
     public function clearDeviceBinding(int $deviceId, int $accessSessionId): void
     {
         $cache = Cache::store('database');
