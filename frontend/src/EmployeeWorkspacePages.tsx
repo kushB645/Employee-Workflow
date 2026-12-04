@@ -1,0 +1,286 @@
+/* eslint-disable react-refresh/only-export-components -- exported pure TCR helpers have focused unit coverage. */
+import { useMemo, useState, type FormEvent } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { ApiError, api, type CurrentUser } from './api';
+
+type PageItem = { label: string; path: string };
+type PageData = { data?: unknown; meta?: Record<string, unknown> };
+type TcrEntryDraft = { project_id: string; project_task_id: string; work_description: string; work_completed: string; start_time: string; hours: number; minutes: number; additional_allocation: string; remarks: string };
+const date = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+const dateOffset = (days: number) => { const d = new Date(); d.setDate(d.getDate() + days); return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d); };
+
+const emptyTcrEntry = (): TcrEntryDraft => ({ project_id: '', project_task_id: '', work_description: '', work_completed: '', start_time: '', hours: 0, minutes: 0, additional_allocation: '', remarks: '' });
+
+export function tcrEntriesFromResponse(value: unknown): TcrEntryDraft[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object').map((entry) => ({
+    project_id: entry.project_id == null ? '' : String(entry.project_id),
+    project_task_id: entry.project_task_id == null ? '' : String(entry.project_task_id),
+    work_description: String(entry.work_description ?? ''), work_completed: String(entry.work_completed ?? ''),
+    start_time: String(entry.start_time ?? ''), hours: Number(entry.hours ?? 0), minutes: Number(entry.minutes ?? 0),
+    additional_allocation: String(entry.additional_allocation ?? ''), remarks: String(entry.remarks ?? ''),
+  }));
+}
+
+export function tcrDraftFromResponse(value: unknown): { reportId: number | null; status: string; entries: TcrEntryDraft[] } {
+  if (!value || typeof value !== 'object') return { reportId: null, status: '', entries: [] };
+  const data = value as Record<string, unknown>;
+  const report = data.report && typeof data.report === 'object' ? data.report as Record<string, unknown> : null;
+  return { reportId: typeof report?.id === 'number' ? report.id : null, status: String(report?.status ?? ''), entries: tcrEntriesFromResponse(data.entries) };
+}
+
+export function tcrMinutesTotal(entries: TcrEntryDraft[]): number {
+  return entries.reduce((total, entry) => total + entry.hours * 60 + entry.minutes, 0);
+}
+
+function endpoints(path: string, employeeId?: number): string[] {
+  const id = employeeId;
+  switch (path) {
+    case '/attendance': return ['/api/v1/attendance/me/summary', '/api/v1/attendance/me/days?per_page=20', '/api/v1/attendance/me/corrections'];
+    case '/tasks': return ['/api/v1/projects', '/api/v1/attendance/me/task-time/current', `/api/v1/attendance/me/task-time/days/${date()}`];
+    case '/projects': return ['/api/v1/projects', '/api/v1/project-dashboard/employee'];
+    case '/meetings': return [`/api/v1/meetings?from=${dateOffset(-30)}&to=${dateOffset(60)}&timezone=Asia%2FKolkata`, `/api/v1/calendar?from=${dateOffset(-30)}&to=${dateOffset(60)}&timezone=Asia%2FKolkata&visibility=personal`];
+    case '/leave': return ['/api/v1/leave/types', '/api/v1/leave/applications?per_page=30', '/api/v1/leave/balances'];
+    case '/overtime': return ['/api/v1/overtime/me/requests'];
+    case '/on-duty': return ['/api/v1/official-duty-requests'];
+    case '/work-summary': return [`/api/v1/attendance/me/days/${date()}/work-summary`, `/api/v1/attendance/me/days?per_page=20`];
+    case '/tcr': return [`/api/v1/tcr/daily/${date()}`, `/api/v1/tcr/history?from=${dateOffset(-90)}&to=${date()}&per_page=30`];
+    case '/notifications': return ['/api/v1/notifications?per_page=30', '/api/v1/notifications/counts'];
+    case '/policies': return ['/api/v1/onboarding/policies', '/api/v1/notices'];
+    case '/salary': return ['/api/v1/salary/history', ...(id ? [`/api/v1/employees/${id}/salary-documents`] : [])];
+    case '/assets': return ['/api/v1/assets'];
+    case '/profile': return id ? [`/api/v1/employees/${id}/profile`, `/api/v1/employees/${id}/addresses`, `/api/v1/employees/${id}/emergency-contacts`] : [];
+    case '/security': return ['/api/v1/me/workspaces', '/api/v1/mfa'];
+    case '/leave-calendar': return [`/api/v1/calendar?from=${dateOffset(-30)}&to=${dateOffset(60)}&timezone=Asia%2FKolkata&visibility=personal`];
+    default: return [];
+  }
+}
+
+function records(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  if (value && typeof value === 'object') {
+    const r = value as Record<string, unknown>;
+    if (Array.isArray(r.data)) return r.data;
+    if (Array.isArray(r.items)) return r.items;
+  }
+  return value === undefined ? [] : [value];
+}
+
+function display(value: unknown): string {
+  if (value === null || value === undefined) return '—';
+  if (typeof value !== 'object') return String(value);
+  return Object.entries(value as Record<string, unknown>).filter(([k]) => !/token|password|secret|storage_key|private_path/i.test(k))
+    .map(([k, v]) => `${k.replaceAll('_', ' ')}: ${typeof v === 'object' ? JSON.stringify(v) : String(v ?? '—')}`).join(' · ');
+}
+
+function DataCard({ title, path, value }: { title: string; path: string; value: unknown }) {
+  const rows = records(value);
+  return <section className="glass-card employee-data-card"><h2>{title}</h2>{rows.length === 0 ? <p className="status">No records returned for this date range.</p>
+    : <div className="employee-table-wrap"><table><thead><tr><th>Record</th><th>Details</th></tr></thead><tbody>{rows.map((row, i) => <tr key={String((row as Record<string, unknown>)?.id ?? i)}><td>{String((row as Record<string, unknown>)?.title ?? (row as Record<string, unknown>)?.name ?? `#${i + 1}`)}</td><td>{display(row)}</td></tr>)}</tbody></table></div>}
+    <details className="employee-contract"><summary>API source</summary><code>{path}</code></details></section>;
+}
+
+function RequestForm({ kind, onDone }: { kind: 'leave' | 'wfh' | 'overtime' | 'official'; onDone: () => void }) {
+  const [message, setMessage] = useState('');
+  const [form, setForm] = useState<Record<string, string>>({ starts_on: date(), ends_on: date(), timezone: 'Asia/Kolkata', duty_date: date(), period_type: 'full_day', requested_minutes: '60' });
+  const query = useQuery({ queryKey: ['employee-request-options', kind], enabled: kind === 'leave', queryFn: () => api<PageData>('/api/v1/leave/types') });
+  const mutation = useMutation({ mutationFn: async () => {
+    if (kind === 'leave') return api('/api/v1/leave/applications', { method: 'POST', body: JSON.stringify({ leave_type_id: Number(form.leave_type_id), starts_on: form.starts_on, ends_on: form.ends_on, reason: form.reason, half_day: form.half_day === 'true', pay_classification: form.pay_classification || 'paid' }) });
+    if (kind === 'wfh') return api('/api/v1/wfh-requests', { method: 'POST', body: JSON.stringify({ period_type: 'partial_day', starts_at: new Date(form.starts_at).toISOString(), ends_at: new Date(form.ends_at).toISOString(), reason: form.reason }) });
+    if (kind === 'overtime') return api('/api/v1/overtime/requests', { method: 'POST', body: JSON.stringify({ attendance_day_id: Number(form.attendance_day_id), attendance_session_ids: form.attendance_session_ids.split(',').map(Number), requested_minutes: Number(form.requested_minutes), reason: form.reason, regular_work_summary: form.regular_work_summary, overtime_work_summary: form.overtime_work_summary }) });
+    return api('/api/v1/official-duty-requests', { method: 'POST', body: JSON.stringify({ duty_date: form.duty_date, period_type: form.period_type, work_timezone: form.timezone, purpose: form.purpose, work_description: form.work_description, intervals: [{ starts_at: new Date(form.starts_at).toISOString(), ends_at: new Date(form.ends_at).toISOString(), visit_location: form.visit_location, work_description: form.work_description }] }) });
+  }, onSuccess: () => { setMessage('Request submitted to the server.'); onDone(); }, onError: (error) => setMessage(error instanceof ApiError ? error.message : 'Request failed. Your entries are still available to retry.') });
+  const fields: Record<typeof kind, Array<[string, string, string]>> = {
+    leave: [['starts_on','Start date','date'],['ends_on','End date','date'],['reason','Reason','textarea']],
+    wfh: [['starts_at','Start time','datetime-local'],['ends_at','End time','datetime-local'],['reason','Reason','textarea']],
+    overtime: [['attendance_day_id','Attendance day ID','number'],['attendance_session_ids','Attendance session IDs (comma separated)','text'],['requested_minutes','Requested minutes','number'],['regular_work_summary','Regular work summary','textarea'],['overtime_work_summary','Overtime work summary','textarea'],['reason','Reason','textarea']],
+    official: [['duty_date','Duty date','date'],['starts_at','Start time','datetime-local'],['ends_at','End time','datetime-local'],['visit_location','Visit location','text'],['purpose','Purpose','textarea'],['work_description','Work description','textarea']],
+  };
+  return <form className="employee-action-form" onSubmit={(event: FormEvent) => { event.preventDefault(); setMessage(''); mutation.mutate(); }}>
+    <h3>New {kind === 'official' ? 'official duty' : kind.toUpperCase()} request</h3>
+    {kind === 'leave' && <label>Leave type<select required value={form.leave_type_id ?? ''} onChange={(e) => setForm({ ...form, leave_type_id: e.target.value })}><option value="">Choose a type</option>{records(query.data?.data).map((r) => <option key={String((r as Record<string, unknown>).id)} value={String((r as Record<string, unknown>).id)}>{String((r as Record<string, unknown>).name ?? (r as Record<string, unknown>).code)}</option>)}</select></label>}
+    {kind === 'wfh' && <label>Timezone<input value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })} /></label>}
+    {kind === 'official' && <><label>Period<select value={form.period_type} onChange={(e) => setForm({ ...form, period_type: e.target.value })}><option value="full_day">Full day</option><option value="partial_day">Partial day</option></select></label><label>Timezone<input value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })} /></label></>}
+    {fields[kind].map(([key, label, type]) => <label key={key}>{label}{type === 'textarea' ? <textarea required={key !== 'work_description' && key !== 'regular_work_summary'} value={form[key] ?? ''} onChange={(e) => setForm({ ...form, [key]: e.target.value })} /> : <input required type={type} value={form[key] ?? ''} onChange={(e) => setForm({ ...form, [key]: e.target.value })} />}</label>)}
+    <button className="primary-button" disabled={mutation.isPending}>{mutation.isPending ? 'Submitting…' : 'Submit request'}</button>{message && <p role="status">{message}</p>}
+  </form>;
+}
+
+export function EmployeeWorkspacePage({ item, user }: { item: PageItem; user: CurrentUser }) {
+  const paths = useMemo(() => endpoints(item.path, user.employee?.id), [item.path, user.employee?.id]);
+  const queries = useQuery({ queryKey: ['employee-page', item.path, paths], queryFn: async () => Promise.all(paths.map(async (path) => ({ path, payload: await api<PageData>(path) }))), enabled: paths.length > 0 });
+  const client = useQueryClient();
+  const kind = item.path === '/leave' ? 'leave' : item.path === '/overtime' ? 'overtime' : item.path === '/on-duty' ? 'official' : item.path === '/wfh' ? 'wfh' : null;
+  const [filter, setFilter] = useState('');
+  return <main className="employee-module"><header className="hero compact"><div><div className="hero-kicker">Employee workspace</div><h1>{item.label}</h1><p>Live records are loaded from permission-scoped APIs.</p></div><label className="employee-filter">Filter rows<input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Search visible results" /></label></header>
+    {queries.isPending && <p role="status">Loading current records…</p>}{queries.isError && <div role="alert" className="inline-error">{queries.error instanceof ApiError && queries.error.status === 403 ? 'This account cannot access these records in the active workspace.' : 'The service is unavailable. Your current page data was not changed.'}<button onClick={() => void queries.refetch()}>Retry</button></div>}
+    {queries.data?.map(({ path, payload }) => <DataCard key={path} title={path.split('/').filter(Boolean).slice(-1)[0].replaceAll('-', ' ')} path={path} value={payload} />)}
+    {item.path === '/notifications' && <NotificationActions onChanged={() => void queries.refetch()} />}
+    {item.path === '/profile' && user.employee?.id && <ProfileEditor employeeId={user.employee.id} onSaved={() => void queries.refetch()} />}
+    {item.path === '/security' && <MfaControls />}
+    {['/leave','/wfh','/overtime','/on-duty','/meetings'].includes(item.path) && <ExistingRequestActions kind={item.path} onDone={() => void queries.refetch()} />}
+    {paths.length === 0 && <section className="glass-card"><p>These details are not available through an authorized API contract.</p></section>}
+    {kind && <section className="glass-card"><RequestForm kind={kind} onDone={() => { void queries.refetch(); void client.invalidateQueries({ queryKey: ['workspace-dashboard'] }); }} /></section>}
+    {item.path === '/tasks' && <TaskTimer onChanged={() => void queries.refetch()} />}
+    {item.path === '/attendance' && <AttendanceCorrection onDone={() => void queries.refetch()} />}
+    {item.path === '/attendance' && <AttendanceControls onChanged={() => void queries.refetch()} />}
+    {item.path === '/work-summary' && <SessionSummaryEditor />}
+    {item.path === '/tcr' && <TcrEditor onSaved={() => void queries.refetch()} />}
+  </main>;
+}
+
+function TaskTimer({ onChanged }: { onChanged: () => void }) {
+  const [project, setProject] = useState(''); const [task, setTask] = useState(''); const [notice, setNotice] = useState('');
+  const current = useQuery({ queryKey: ['employee-task-timer'], queryFn: () => api<{data?: Record<string, unknown> | null}>('/api/v1/attendance/me/task-time/current') });
+  const act = useMutation({ mutationFn: (action: 'start'|'resume'|'pause'|'stop') => api(`/api/v1/projects/${Number(project)}/tasks/${Number(task)}/task-time/${action}`, { method: 'POST', body: JSON.stringify({ event_id: crypto.randomUUID() }) }), onSuccess: () => { setNotice('Timer updated by the server.'); void current.refetch(); onChanged(); }, onError: (e) => setNotice(e instanceof ApiError ? e.message : 'Timer action failed.') });
+  return <section className="glass-card employee-action-form"><h2>Task timer</h2><p>Timer eligibility and assignment scope are enforced by Laravel.</p><p>{current.isPending ? 'Loading timer…' : display(current.data?.data ?? 'No running timer')}</p><label>Project ID<input inputMode="numeric" value={project} onChange={(e) => setProject(e.target.value)} /></label><label>Task ID<input inputMode="numeric" value={task} onChange={(e) => setTask(e.target.value)} /></label><div className="employee-actions">{(['start','resume','pause','stop'] as const).map((action) => <button key={action} disabled={!project || !task || act.isPending} onClick={() => act.mutate(action)}>{action}</button>)}</div>{notice && <p role="status">{notice}</p>}</section>;
+}
+
+function AttendanceCorrection({ onDone }: { onDone: () => void }) {
+  const [fields, setFields] = useState({ attendance_day_id: '', attendance_session_id: '', boundary: 'check_in', action: 'change', proposed_at_utc: '', reason: '' });
+  const [notice, setNotice] = useState('');
+  const mutation = useMutation({ mutationFn: () => api('/api/v1/attendance/corrections', { method: 'POST', body: JSON.stringify({ ...fields, attendance_day_id: Number(fields.attendance_day_id), attendance_session_id: Number(fields.attendance_session_id) }) }), onSuccess: () => { setNotice('Correction request submitted.'); onDone(); }, onError: (e) => setNotice(e instanceof ApiError ? e.message : 'Correction request failed.') });
+  return <section className="glass-card employee-action-form"><h2>Request attendance correction</h2><form onSubmit={(e) => { e.preventDefault(); mutation.mutate(); }}>
+    <label>Attendance day ID<input required type="number" value={fields.attendance_day_id} onChange={(e) => setFields({...fields,attendance_day_id:e.target.value})} /></label><label>Session ID<input required type="number" value={fields.attendance_session_id} onChange={(e) => setFields({...fields,attendance_session_id:e.target.value})} /></label>
+    <label>Boundary<select value={fields.boundary} onChange={(e)=>setFields({...fields,boundary:e.target.value})}><option value="check_in">Check in</option><option value="check_out">Check out</option></select></label><label>Action<select value={fields.action} onChange={(e)=>setFields({...fields,action:e.target.value})}><option value="change">Change</option><option value="add">Add</option><option value="remove">Remove</option></select></label>
+    {fields.action!=='remove' && <label>Proposed timestamp (UTC)<input required type="datetime-local" value={fields.proposed_at_utc} onChange={(e)=>setFields({...fields,proposed_at_utc:e.target.value})}/></label>}<label>Reason<textarea required minLength={3} value={fields.reason} onChange={(e)=>setFields({...fields,reason:e.target.value})}/></label><button disabled={mutation.isPending}>{mutation.isPending?'Submitting…':'Submit correction request'}</button></form>{notice&&<p role="status">{notice}</p>}</section>;
+}
+
+function AttendanceControls({ onChanged }: { onChanged: () => void }) {
+  const [mode, setMode] = useState('office'); const [officeId, setOfficeId] = useState(''); const [sessionId, setSessionId] = useState(''); const [breakId, setBreakId] = useState(''); const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  async function location() {
+    if (!navigator.geolocation) throw new Error('Location services are unavailable in this browser.');
+    const position = await new Promise<GeolocationPosition>((resolve, reject) => navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }));
+    return { latitude: position.coords.latitude, longitude: position.coords.longitude, accuracy_meters: position.coords.accuracy, captured_at: new Date(position.timestamp).toISOString() };
+  }
+  async function act(action: 'start'|'end'|'break'|'end-break') {
+    setBusy(true); setNotice('');
+    try {
+      if (action === 'start') {
+        const loc = await location();
+        await api('/api/v1/attendance/work-sessions', { method: 'POST', body: JSON.stringify({ work_mode: mode, ...(mode === 'office' ? { office_id: Number(officeId) } : {}), location: loc }) });
+      } else if (action === 'end') {
+        const loc = await location(); await api(`/api/v1/attendance/work-sessions/${Number(sessionId)}/end`, { method: 'POST', body: JSON.stringify({ location: loc }) });
+      } else if (action === 'break') await api(`/api/v1/attendance/work-sessions/${Number(sessionId)}/breaks`, { method: 'POST', body: JSON.stringify({ break_type: 'unscheduled' }) });
+      else await api(`/api/v1/attendance/work-sessions/${Number(sessionId)}/breaks/${Number(breakId)}/end`, { method: 'POST', body: '{}' });
+      setNotice('Attendance change recorded by the server.'); onChanged();
+    } catch (error) { setNotice(error instanceof ApiError ? error.message : error instanceof Error ? error.message : 'Attendance action failed.'); }
+    finally { setBusy(false); }
+  }
+  const [workMode,setWorkMode]=useState('SYSTEM_WORK');const [category,setCategory]=useState('');const [description,setDescription]=useState('');
+  async function switchMode(){setBusy(true);try{await api(`/api/v1/attendance/work-sessions/${Number(sessionId)}/work-mode`,{method:'POST',body:JSON.stringify({mode:workMode,...(workMode==='NON_SYSTEM_WORK'?{non_system_category:category,description}:{})})});setNotice('Work mode changed by the server.');onChanged()}catch(e){setNotice(e instanceof ApiError?e.message:'Work mode change failed.')}finally{setBusy(false)}}
+  return <section className="glass-card employee-action-form"><h2>Attendance controls</h2><p>Location is captured only when an attendance action is submitted. Server geofence and WFH checks remain authoritative.</p><label>Work mode<select value={mode} onChange={(e)=>setMode(e.target.value)}><option value="office">Office</option><option value="remote">Remote</option><option value="field">Field</option></select></label>{mode==='office'&&<label>Assigned office ID<input required type="number" value={officeId} onChange={(e)=>setOfficeId(e.target.value)}/></label>}<button disabled={busy || (mode==='office'&&!officeId)} onClick={()=>void act('start')}>Start work session</button><label>Active session ID<input value={sessionId} onChange={(e)=>setSessionId(e.target.value)} /></label><div className="employee-actions"><button disabled={busy||!sessionId} onClick={()=>void act('end')}>End session</button><button disabled={busy||!sessionId} onClick={()=>void act('break')}>Start break</button></div><label>Break ID<input value={breakId} onChange={(e)=>setBreakId(e.target.value)}/></label><button disabled={busy||!sessionId||!breakId} onClick={()=>void act('end-break')}>End break</button><h3>System / Non-System Work</h3><label>Mode<select value={workMode} onChange={(e)=>setWorkMode(e.target.value)}><option value="SYSTEM_WORK">System Work</option><option value="NON_SYSTEM_WORK">Non-System Work</option></select></label>{workMode==='NON_SYSTEM_WORK'&&<><label>Category<input value={category} onChange={(e)=>setCategory(e.target.value)}/></label><label>Description<textarea value={description} onChange={(e)=>setDescription(e.target.value)}/></label></>}<button disabled={busy||!sessionId||(workMode==='NON_SYSTEM_WORK'&&(!category||description.trim().length<3))} onClick={()=>void switchMode()}>Change work mode</button>{notice&&<p role="status">{notice}</p>}</section>;
+}
+
+function ProfileEditor({ employeeId, onSaved }: { employeeId: number; onSaved: () => void }) {
+  const [values, setValues] = useState({ personal_email: '', mobile_number: '', alternate_number: '' }); const [notice, setNotice] = useState('');
+  const mutation = useMutation({ mutationFn: () => api(`/api/v1/employees/${employeeId}/profile`, { method: 'PATCH', body: JSON.stringify(Object.fromEntries(Object.entries(values).filter(([,v])=>v.trim()!==''))) }), onSuccess: () => { setNotice('Permitted profile fields updated.'); onSaved(); }, onError: (e) => setNotice(e instanceof ApiError ? e.message : 'Profile update failed.') });
+  return <section className="glass-card employee-action-form"><h2>Update permitted profile details</h2><form onSubmit={(e)=>{e.preventDefault();mutation.mutate();}}>{([['personal_email','Personal email','email'],['mobile_number','Mobile number','tel'],['alternate_number','Alternate number','tel']] as const).map(([key,label,type])=><label key={key}>{label}<input type={type} value={values[key]} onChange={(e)=>setValues({...values,[key]:e.target.value})}/></label>)}<button disabled={mutation.isPending}>Save profile</button></form>{notice&&<p role="status">{notice}</p>}</section>;
+}
+
+function NotificationActions({ onChanged }: { onChanged: () => void }) {
+  const [id,setId]=useState(''); const [notice,setNotice]=useState('');
+  const mutation=useMutation({mutationFn:()=>api(`/api/v1/notifications/${encodeURIComponent(id)}/read`,{method:'POST',body:'{}'}),onSuccess:()=>{setNotice('Notification marked read.');onChanged();},onError:(e)=>setNotice(e instanceof ApiError?e.message:'Could not update notification.')});
+  return <section className="glass-card employee-action-form"><h2>Mark notification read</h2><label>Notification ID<input value={id} onChange={(e)=>setId(e.target.value)} /></label><button disabled={!id||mutation.isPending} onClick={()=>mutation.mutate()}>Mark read</button>{notice&&<p role="status">{notice}</p>}</section>;
+}
+
+function MfaControls() {
+  const query=useQuery({queryKey:['employee-mfa'],queryFn:()=>api<{data?:unknown}>('/api/v1/me/mfa')});
+  const [proof,setProof]=useState('');const [notice,setNotice]=useState('');const [secret,setSecret]=useState('');
+  const begin=useMutation({mutationFn:()=>api<{data?:{secret?:string}}>('/api/v1/me/mfa/enrollment',{method:'POST',body:'{}'}),onSuccess:(r)=>{setSecret(r.data?.secret??'');setNotice('Enrollment started. Save the secret securely and confirm with your authenticator code.')},onError:(e)=>setNotice(e instanceof ApiError?e.message:'MFA setup failed.')});
+  const confirm=useMutation({mutationFn:()=>api('/api/v1/me/mfa/enrollment/confirm',{method:'POST',body:JSON.stringify({code:proof})}),onSuccess:()=>{setNotice('MFA enrollment confirmed.');void query.refetch()},onError:(e)=>setNotice(e instanceof ApiError?e.message:'MFA confirmation failed.')});
+  return <section className="glass-card employee-action-form"><h2>Multi-factor authentication</h2>{query.isPending?'Loading MFA status…':query.isError?'MFA status unavailable.':<p>{display(query.data?.data)}</p>}<button disabled={begin.isPending} onClick={()=>begin.mutate()}>Start enrollment</button>{secret&&<><p>Secret: <code>{secret}</code></p><label>Authenticator code<input inputMode="numeric" value={proof} onChange={(e)=>setProof(e.target.value)}/></label><button disabled={!proof||confirm.isPending} onClick={()=>confirm.mutate()}>Confirm enrollment</button></>}{notice&&<p role="status">{notice}</p>}</section>;
+}
+
+function ExistingRequestActions({kind,onDone}:{kind:string;onDone:()=>void}){
+  const [id,setId]=useState('');const [reason,setReason]=useState('');const [response,setResponse]=useState('');const [notice,setNotice]=useState('');
+  const mutation=useMutation({mutationFn:async(action:string)=>{
+    const base=kind==='/leave'?`/api/v1/leave/applications/${Number(id)}`:kind==='/wfh'?`/api/v1/wfh-requests/${Number(id)}`:kind==='/overtime'?`/api/v1/overtime/requests/${Number(id)}`:kind==='/on-duty'?`/api/v1/official-duty-requests/${Number(id)}`:`/api/v1/meetings/${Number(id)}`;
+    const path=action==='cancel'?`${base}/cancel`:action==='clarification'?`${base}/clarification-response`:action==='withdraw'?`${base}/cancel`:`${base}/cancel`;
+    return api(path,{method:'POST',body:JSON.stringify(action==='clarification'?{response}:{reason})});
+  },onSuccess:()=>{setNotice('Request updated.');setReason('');setResponse('');onDone()},onError:(e)=>setNotice(e instanceof ApiError?e.message:'Request action failed.')});
+  const canRespond=kind==='/leave';
+  return <section className="glass-card employee-action-form"><h2>Update an existing request</h2><label>Request ID<input type="number" value={id} onChange={(e)=>setId(e.target.value)}/></label>{canRespond&&<label>Clarification response<textarea value={response} onChange={(e)=>setResponse(e.target.value)}/></label>}<label>Cancellation reason<textarea value={reason} onChange={(e)=>setReason(e.target.value)}/></label><div className="employee-actions"><button disabled={!id||!reason.trim()||mutation.isPending} onClick={()=>mutation.mutate('cancel')}>Cancel request</button>{canRespond&&<button disabled={!id||response.trim().length<5||mutation.isPending} onClick={()=>mutation.mutate('clarification')}>Send clarification response</button>}</div>{notice&&<p role="status">{notice}</p>}</section>;
+}
+
+function TcrEditor({ onSaved }: { onSaved: () => void }) {
+  const client = useQueryClient();
+  const [workDate, setWorkDate] = useState(date());
+  const [entries, setEntries] = useState<TcrEntryDraft[]>([]);
+  const [reportId, setReportId] = useState<number | null>(null);
+  const [reportStatus, setReportStatus] = useState('');
+  const [revisionReason, setRevisionReason] = useState('');
+  const [notice, setNotice] = useState('');
+  const history = useQuery({ queryKey: ['employee-tcr-history'], queryFn: () => api<PageData>(`/api/v1/tcr/history?from=${dateOffset(-90)}&to=${date()}&per_page=50`) });
+  const dataOf = (response: PageData) => response.data && typeof response.data === 'object' ? response.data as Record<string, unknown> : {};
+  const setFromResponse = (data: Record<string, unknown>) => {
+    const draft = tcrDraftFromResponse(data);
+    const report = data.report && typeof data.report === 'object' ? data.report as Record<string, unknown> : null;
+    setEntries(draft.entries);
+    setReportId(draft.reportId);
+    setReportStatus(draft.status);
+    return report;
+  };
+  const load = useMutation({
+    mutationFn: () => api<PageData>(`/api/v1/tcr/daily/${encodeURIComponent(workDate)}`),
+    onSuccess: (response) => { const report = setFromResponse(dataOf(response)); setNotice(report ? `Loaded ${String(report.status)} version ${String(report.version)} for ${workDate}.` : `No TCR is saved for ${workDate}.`); },
+    onError: (error) => setNotice(error instanceof ApiError ? error.message : 'TCR could not be loaded for this date.'),
+  });
+  const mutation = useMutation({
+    mutationFn: () => api<PageData>(`/api/v1/tcr/daily/${encodeURIComponent(workDate)}`, { method: 'PUT', body: JSON.stringify({ entries: entries.map((entry) => ({
+      project_id: entry.project_id ? Number(entry.project_id) : null,
+      project_task_id: entry.project_task_id ? Number(entry.project_task_id) : null,
+      work_description: entry.work_description.trim(), work_completed: entry.work_completed.trim() || null,
+      start_time: entry.start_time || null, hours: Number(entry.hours), minutes: Number(entry.minutes),
+      additional_allocation: entry.additional_allocation.trim() || null, remarks: entry.remarks.trim() || null,
+    })) }) }),
+    onSuccess: (response) => { const draft = tcrDraftFromResponse(dataOf(response)); setEntries(draft.entries); setReportId(draft.reportId); setReportStatus(draft.status || 'draft'); setNotice('Draft saved by the server.'); void client.invalidateQueries({ queryKey: ['employee-tcr-history'] }); onSaved(); },
+    onError: (error) => setNotice(error instanceof ApiError ? error.message : 'Draft could not be saved. Your edits are still present.'),
+  });
+  const prepare = useMutation({
+    mutationFn: () => api<PageData>(`/api/v1/tcr/daily/${encodeURIComponent(workDate)}/prepare`, { method: 'POST', body: '{}' }),
+    onSuccess: (response) => { const data = dataOf(response); setFromResponse(data); const prep = data.preparation && typeof data.preparation === 'object' ? data.preparation as Record<string, unknown> : {}; setNotice(prep.created === true ? 'Evidence-based draft prepared. Review and edit before saving.' : `Existing report preserved: ${String(prep.reason ?? 'no new draft was created')}.`); void client.invalidateQueries({ queryKey: ['employee-tcr-history'] }); onSaved(); },
+    onError: (error) => setNotice(error instanceof ApiError ? error.message : 'Evidence could not be prepared. No draft was changed.'),
+  });
+  const submit = useMutation({ mutationFn: () => api(`/api/v1/tcr/reports/${reportId}/submit`, { method: 'POST', body: '{}' }), onSuccess: () => { setReportStatus('submitted'); setNotice('TCR submitted for review.'); void client.invalidateQueries({ queryKey: ['employee-tcr-history'] }); onSaved(); }, onError: (error) => setNotice(error instanceof ApiError ? error.message : 'TCR submission failed.') });
+  const revise = useMutation({
+    mutationFn: () => api<PageData>(`/api/v1/tcr/reports/${reportId}/revisions`, { method: 'POST', body: JSON.stringify({ reason: revisionReason.trim() }) }),
+    onSuccess: (response) => { const data = dataOf(response); const report = data.report && typeof data.report === 'object' ? data.report as Record<string, unknown> : data; setReportId(typeof report.id === 'number' ? report.id : null); setReportStatus(String(report.status ?? 'draft')); setRevisionReason(''); setNotice('A new revision draft was created from the reviewed report.'); void client.invalidateQueries({ queryKey: ['employee-tcr-history'] }); onSaved(); },
+    onError: (error) => setNotice(error instanceof ApiError ? error.message : 'Revision draft was not created.'),
+  });
+  const totalMinutes = tcrMinutesTotal(entries);
+  const editable = reportStatus === '' || reportStatus === 'draft';
+  const revisionAllowed = ['rejected', 'clarification_requested', 'approved', 'locked'].includes(reportStatus);
+  const valid = entries.length > 0 && totalMinutes > 0 && totalMinutes <= 1440 && entries.every((entry) => entry.work_description.trim() !== '' && entry.hours >= 0 && entry.hours <= 24 && entry.minutes >= 0 && entry.minutes <= 59 && entry.hours * 60 + entry.minutes > 0);
+  const edit = (index: number, key: keyof TcrEntryDraft, value: string | number) => setEntries((current) => current.map((entry, entryIndex) => entryIndex === index ? { ...entry, [key]: value } : entry));
+  const historyRows = records(history.data?.data) as Record<string, unknown>[];
+  return <section className="glass-card employee-action-form">
+    <h2>Daily TCR</h2><p>Evidence preparation reads submitted work summaries. Review each entry; project, duration and date eligibility are revalidated by Laravel.</p>
+    <div className="role-form"><label>Work date<input type="date" max={date()} value={workDate} onChange={(event) => { setWorkDate(event.target.value); setReportId(null); setReportStatus(''); setEntries([]); setNotice(''); }} /></label>
+      <div className="employee-actions"><button type="button" disabled={!workDate || load.isPending} onClick={() => load.mutate()}>{load.isPending ? 'Loading…' : 'Load saved report'}</button><button type="button" disabled={!workDate || prepare.isPending} onClick={() => prepare.mutate()}>{prepare.isPending ? 'Preparing…' : 'Prepare from evidence'}</button></div></div>
+    {reportId !== null && <p className="status">Report #{reportId} · {reportStatus || 'draft'} · {totalMinutes} allocated minutes</p>}
+    {editable && <>
+      {entries.map((entry, index) => <fieldset className="tcr-entry" key={index}><legend>Work entry {index + 1}</legend>
+        <label>Work description<input maxLength={1000} required value={entry.work_description} onChange={(event) => edit(index, 'work_description', event.target.value)} /></label>
+        <label>Work completed<textarea maxLength={10000} value={entry.work_completed} onChange={(event) => edit(index, 'work_completed', event.target.value)} /></label>
+        <div className="role-form"><label>Project ID (optional, allocated projects only)<input type="number" min={1} value={entry.project_id} onChange={(event) => edit(index, 'project_id', event.target.value)} /></label><label>Task ID (optional, allocated tasks only)<input type="number" min={1} value={entry.project_task_id} onChange={(event) => edit(index, 'project_task_id', event.target.value)} /></label>
+          <label>Start time in work timezone<input type="time" value={entry.start_time} onChange={(event) => edit(index, 'start_time', event.target.value)} /></label><label>Hours<input type="number" min={0} max={24} value={entry.hours} onChange={(event) => edit(index, 'hours', Number(event.target.value))} /></label><label>Minutes<input type="number" min={0} max={59} value={entry.minutes} onChange={(event) => edit(index, 'minutes', Number(event.target.value))} /></label></div>
+        <label>Additional allocation<input maxLength={190} value={entry.additional_allocation} onChange={(event) => edit(index, 'additional_allocation', event.target.value)} /></label><label>Remarks<textarea maxLength={5000} value={entry.remarks} onChange={(event) => edit(index, 'remarks', event.target.value)} /></label>
+        <button className="text-button" type="button" onClick={() => setEntries((current) => current.filter((_, entryIndex) => entryIndex !== index))}>Remove entry</button></fieldset>)}
+      <div className="employee-actions"><button type="button" disabled={entries.length >= 50} onClick={() => setEntries((current) => [...current, emptyTcrEntry()])}>Add work entry</button><button className="secondary-button" type="button" disabled={mutation.isPending || !valid} onClick={() => mutation.mutate()}>{mutation.isPending ? 'Saving…' : 'Save draft'}</button><button className="primary-button" type="button" disabled={!reportId || !valid || submit.isPending || reportStatus !== 'draft'} onClick={() => submit.mutate()}>{submit.isPending ? 'Submitting…' : 'Submit report'}</button></div>
+      {totalMinutes > 1440 && <p role="alert" className="status error">Daily allocation exceeds 24 hours. Review entries before saving.</p>}
+    </>}
+    {!editable && <><p className="status">This report is {reportStatus}. Submitted records are read-only; use a controlled revision when the backend permits it.</p>{revisionAllowed && <><label>Revision reason<textarea minLength={3} maxLength={2000} value={revisionReason} onChange={(event) => setRevisionReason(event.target.value)} /></label><button type="button" disabled={!reportId || revisionReason.trim().length < 3 || revise.isPending} onClick={() => revise.mutate()}>{revise.isPending ? 'Creating…' : 'Create revision draft'}</button></>}</>}
+    {history.isPending && <p role="status">Loading recent TCR history…</p>}{history.isError && <p role="alert" className="status error">TCR history is unavailable.</p>}
+    {historyRows.length > 0 && <div className="employee-table-wrap"><table><thead><tr><th>Work date</th><th>Version</th><th>Status</th><th>Total minutes</th><th>Action</th></tr></thead><tbody>{historyRows.map((row, index) => <tr key={String(row.id ?? index)}><td>{String(row.work_date ?? '—')}</td><td>{String(row.version ?? '—')}</td><td>{String(row.status ?? '—')}</td><td>{String(row.total_minutes ?? '—')}</td><td><button type="button" onClick={() => { if (typeof row.work_date === 'string') { setWorkDate(row.work_date); setReportId(null); setEntries([]); setReportStatus(''); } }}>Select date</button></td></tr>)}</tbody></table></div>}
+    {notice && <p role={mutation.isError || load.isError || prepare.isError || submit.isError || revise.isError ? 'alert' : 'status'} className={mutation.isError || load.isError || prepare.isError || submit.isError || revise.isError ? 'status error' : 'status'}>{notice}</p>}
+  </section>;
+}
+function SessionSummaryEditor(){
+  const [session,setSession]=useState('');const [version,setVersion]=useState('0');const [notice,setNotice]=useState('');const [fields,setFields]=useState({completed_work:'',pending_work:'',progress_outcome:'',challenges:'',remarks:'',regular_minutes:'0',after_hours_minutes:'0'});
+  const load=useMutation({mutationFn:()=>api<{data?:Record<string,unknown>}>(`/api/v1/attendance/me/work-sessions/${Number(session)}/work-summary`),onSuccess:(r)=>{const d=r.data??{};setVersion(String(d.version??0));setFields({completed_work:String(d.completed_work??''),pending_work:String(d.pending_work??''),progress_outcome:String(d.progress_outcome??''),challenges:String(d.challenges??''),remarks:String(d.remarks??''),regular_minutes:String(d.regular_minutes??0),after_hours_minutes:String(d.after_hours_minutes??0)});setNotice('Existing server draft loaded.')},onError:(e)=>setNotice(e instanceof ApiError?e.message:'Summary could not be loaded.')});
+  const save=useMutation({mutationFn:(submit:boolean)=>api(`/api/v1/attendance/me/work-sessions/${Number(session)}/work-summary${submit?'/submit':''}`,{method:submit?'POST':'PUT',body:JSON.stringify({version:Number(version),...fields,regular_minutes:Number(fields.regular_minutes),after_hours_minutes:Number(fields.after_hours_minutes)})}),onSuccess:(_,submit)=>setNotice(submit?'Summary submitted.':'Draft saved.'),onError:(e)=>setNotice(e instanceof ApiError?e.message:'Summary could not be saved.')});
+  const keys=[['completed_work','Completed work'],['pending_work','Pending work'],['progress_outcome','Progress / outcome'],['challenges','Challenges'],['remarks','Remarks'],['regular_minutes','Regular minutes'],['after_hours_minutes','After-hours minutes']] as const;
+  return <section className="glass-card employee-action-form"><h2>Session work summary</h2><p>Session ownership and version checks are verified by the backend. Logout is not blocked by an unfinished summary.</p><label>Attendance session ID<input inputMode="numeric" value={session} onChange={(e)=>setSession(e.target.value)}/></label><button disabled={!session||load.isPending} onClick={()=>load.mutate()}>Load existing draft</button><form onSubmit={(e)=>{e.preventDefault();save.mutate(false)}}>{keys.map(([key,label])=><label key={key}>{label}{key.endsWith('minutes')?<input type="number" min={0} max={1440} value={fields[key]} onChange={(e)=>setFields({...fields,[key]:e.target.value})}/>:<textarea value={fields[key]} onChange={(e)=>setFields({...fields,[key]:e.target.value})}/>}</label>)}<button disabled={!session||save.isPending}>Save draft</button><button type="button" disabled={!session||save.isPending||fields.completed_work.trim().length<3} onClick={()=>save.mutate(true)}>Submit summary</button></form>{notice&&<p role="status">{notice}</p>}</section>
+}

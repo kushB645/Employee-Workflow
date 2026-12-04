@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, Route, Routes, useNavigate } from 'react-router-dom';
 import {
@@ -7,8 +7,12 @@ import {
   switchWorkspace, verifyMfa, type AuthenticationResponse, type CurrentUser, type DesktopHandoff,
 } from './api';
 import { captureLoginLocation, LocationCaptureError } from './auth';
-import { OnboardingWorkflow } from './OnboardingWorkflow';
-import { AiAssistantPage } from './AiAssistantPage';
+const OnboardingWorkflow = lazy(() => import('./OnboardingWorkflow').then((module) => ({ default: module.OnboardingWorkflow })));
+const EmployeeWorkspaceDashboard = lazy(() => import('./EmployeeWorkspace').then((module) => ({ default: module.EmployeeWorkspaceDashboard })));
+const EmployeeWorkspacePage = lazy(() => import('./EmployeeWorkspacePages').then((module) => ({ default: module.EmployeeWorkspacePage })));
+const AiAssistantPage = lazy(() => import('./AiAssistantPage').then((module) => ({ default: module.AiAssistantPage })));
+const RoleWorkspaceDashboard = lazy(() => import('./RoleWorkspacePages').then((module) => ({ default: module.RoleWorkspaceDashboard })));
+const RoleWorkspacePage = lazy(() => import('./RoleWorkspacePages').then((module) => ({ default: module.RoleWorkspacePage })));
 import { onboardingDashboardAllowed } from './onboarding';
 import { backgrounds, defaultTheme, glass, loadTheme, saveTheme, type ThemeChoice } from './theme';
 import { roleFromWorkspace, type Role } from './workspace';
@@ -19,10 +23,12 @@ const navigation: Record<Role, NavItem[]> = {
   Employee: [
     { label: 'Dashboard', path: '/', icon: '⌂' }, { label: 'Attendance', path: '/attendance', icon: '▦' },
     { label: 'Tasks', path: '/tasks', icon: '◇' }, { label: 'Meetings', path: '/meetings', icon: '♧' },
-    { label: 'Leave', path: '/leave', icon: '◒' }, { label: 'Overtime', path: '/overtime', icon: '◷' },
+    { label: 'Leave', path: '/leave', icon: '◒' }, { label: 'WFH', path: '/wfh', icon: '⌂' }, { label: 'Overtime', path: '/overtime', icon: '◷' },
     { label: 'On Duty', path: '/on-duty', icon: '▣' }, { label: 'Work Summary', path: '/work-summary', icon: '▥' },
     { label: 'TCR', path: '/tcr', icon: '▤' }, { label: 'Notifications', path: '/notifications', icon: '♢', endpoint: '/api/v1/notifications' },
-    { label: 'Policies', path: '/policies', icon: '▧' },
+    { label: 'Policies & Notices', path: '/policies', icon: '▧' }, { label: 'Profile', path: '/profile', icon: '◎' },
+    { label: 'Assets', path: '/assets', icon: '▣' }, { label: 'Salary', path: '/salary', icon: '◉' },
+    { label: 'Calendar', path: '/leave-calendar', icon: '▦' }, { label: 'Security', path: '/security', icon: '⚿' },
     { label: 'AI Assistant', path: '/assistant', icon: '✧' },
   ],
   'Team Leader': [
@@ -31,6 +37,7 @@ const navigation: Record<Role, NavItem[]> = {
     { label: 'Tasks', path: '/tasks', icon: '◇' }, { label: 'Work Summaries', path: '/work-summary', icon: '▥' },
     { label: 'TCR Review', path: '/tcr', icon: '▤' }, { label: 'Approvals', path: '/approvals', icon: '✓', endpoint: '/api/v1/approvals' },
     { label: 'Meetings', path: '/meetings', icon: '♧' }, { label: 'Performance', path: '/performance', icon: '◈' },
+    { label: 'Notifications', path: '/notifications', icon: '♢', endpoint: '/api/v1/notifications' },
     { label: 'AI Assistant', path: '/assistant', icon: '✧' },
   ],
   Manager: [
@@ -39,7 +46,9 @@ const navigation: Record<Role, NavItem[]> = {
     { label: 'Attendance', path: '/attendance', icon: '▦' }, { label: 'Work Summaries', path: '/work-summary', icon: '▥' },
     { label: 'Finance', path: '/finance', icon: '◉' }, { label: 'Approvals', path: '/approvals', icon: '✓', endpoint: '/api/v1/approvals' },
     { label: 'Leave', path: '/leave', icon: '◒' }, { label: 'Meetings', path: '/meetings', icon: '♧' },
-    { label: 'Performance', path: '/performance', icon: '◈' },
+    { label: 'Performance', path: '/performance', icon: '◈' }, { label: 'WFH', path: '/wfh', icon: '⌂' },
+    { label: 'Overtime', path: '/overtime', icon: '◷' }, { label: 'On Duty', path: '/on-duty', icon: '▣' },
+    { label: 'TCR Review', path: '/tcr', icon: '▤' }, { label: 'Notifications', path: '/notifications', icon: '♢', endpoint: '/api/v1/notifications' },
     { label: 'AI Assistant', path: '/assistant', icon: '✧' },
   ],
   HR: [
@@ -49,7 +58,8 @@ const navigation: Record<Role, NavItem[]> = {
     { label: 'Salary & Incentives', path: '/salary', icon: '◉' }, { label: 'Assets', path: '/assets', icon: '▣' },
     { label: 'Employee Exit', path: '/exit', icon: '↗' }, { label: 'Bulk Import', path: '/import', icon: '⇧' },
     { label: 'Directory', path: '/directory', icon: '▧' }, { label: 'Policies', path: '/policies', icon: '▥' },
-    { label: 'Reports', path: '/reports', icon: '▤' },
+    { label: 'Reports', path: '/reports', icon: '▤' }, { label: 'Notifications', path: '/notifications', icon: '♢', endpoint: '/api/v1/notifications' },
+    { label: 'Notices', path: '/notices', icon: '▧' }, { label: 'Import', path: '/import', icon: '⇧' },
     { label: 'AI Assistant', path: '/assistant', icon: '✧' },
   ],
   Admin: [
@@ -57,6 +67,8 @@ const navigation: Record<Role, NavItem[]> = {
     { label: 'Organization', path: '/organization', icon: '▣' }, { label: 'Offices', path: '/offices', icon: '▥' },
     { label: 'Devices', path: '/devices', icon: '▤' }, { label: 'Permissions', path: '/permissions', icon: '◇' },
     { label: 'Reports', path: '/reports', icon: '◈' }, { label: 'Settings', path: '/settings', icon: '⚙' },
+    { label: 'Shifts', path: '/shifts', icon: '◷' }, { label: 'Automation', path: '/automations', icon: '⚙' },
+    { label: 'Notifications', path: '/notifications', icon: '♢', endpoint: '/api/v1/notifications' },
     { label: 'AI Assistant', path: '/assistant', icon: '✧' },
   ],
 };
@@ -70,88 +82,23 @@ function themeStyles(theme: ThemeChoice): CSSProperties {
   } as CSSProperties;
 }
 
-function Card({ title, children, className = '' }: { title: string; children: ReactNode; className?: string }) {
-  return <section className={`glass-card ${className}`}><h2>{title}</h2>{children}</section>;
+function Card({ title, children }: { title: string; children: ReactNode }) {
+  return <section className="glass-card"><h2>{title}</h2>{children}</section>;
 }
 
 function Empty({ label }: { label: string }) {
   return <div className="empty-state"><span aria-hidden="true">◌</span><p>{label}</p></div>;
 }
 
-function Metric({ title, value, detail, tone }: { title: string; value: string; detail: string; tone?: string }) {
-  return <div className="metric" style={{ '--metric-tone': tone ?? 'var(--a)' } as CSSProperties}>
-    <div className="metric-symbol" aria-hidden="true">↗</div><span>{title}</span><strong>{value}</strong><small>{detail}</small>
-  </div>;
+function Dashboard({ user, role, unread }: { user: CurrentUser; role: Role; unread?: number }) {
+  if (role === 'Employee') return <EmployeeWorkspaceDashboard />;
+  return <RoleWorkspaceDashboard role={role} name={user.name.split(' ')[0]} unread={unread} />;
 }
 
-function LiveNotifications({ unread, unavailable }: { unread?: number; unavailable?: boolean }) {
-  return <Metric title="Unread notifications" value={unread === undefined ? 'Unavailable' : String(unread)}
-    detail={unavailable ? 'Could not load notifications' : 'From your current workspace'} tone="#a977df" />;
-}
-
-function Dashboard({ user, role, unread, unavailable }: { user: CurrentUser; role: Role; unread?: number; unavailable?: boolean }) {
-  const employee = user.employee;
-  const name = user.name.split(' ')[0];
-  if (role === 'Employee') return <>
-    <div className="hero employee-hero"><div><div className="hero-kicker">Employee workspace</div><h1>Good morning, <span>{name}</span></h1>
-      <p>{employee?.designation ?? 'Your workday'}{employee?.department ? ` · ${employee.department}` : ''}</p></div>
-      <div className="hero-date">{new Intl.DateTimeFormat('en-IN', { dateStyle: 'full' }).format(new Date())}</div></div>
-      <div className="metrics four"><Metric title="Attendance" value="—" detail="Live summary not available" /><Metric title="Active task" value="—" detail="Task integration pending" />
-      <Metric title="Work today" value="—" detail="No inferred hours" /><LiveNotifications unread={unread} unavailable={unavailable} /></div>
-    <div className="dashboard-grid employee-grid"><Card title="Today's work"><Empty label="Start a work session from the attendance workflow when available." /></Card>
-      <Card title="Work activity"><Empty label="Desktop activity appears here after the authorized device integration." /></Card>
-      <Card title="Attendance & breaks"><Empty label="No attendance summary loaded." /></Card>
-      <Card title="My tasks"><Empty label="Task assignments will be connected to the authoritative project service." /></Card></div>
-  </>;
-  if (role === 'Team Leader') return <>
-    <div className="hero leader-hero"><div className="hero-kicker">Team Lead Dashboard</div><h1>Good morning, <span>{name}</span></h1><p>Manage your team's work, attendance and performance.</p></div>
-    <div className="metrics four"><Metric title="Team members present" value="—" detail="Scoped attendance pending" tone="#27b2a0" />
-      <Metric title="Active assignments" value="—" detail="Live summary pending" tone="#7cb9ef" /><Metric title="TCRs awaiting review" value="—" detail="K05 integration pending" tone="#e8ab5c" />
-      <Metric title="Pending approvals" value="—" detail="Review queue available" tone="#d78a93" /></div>
-    <div className="dashboard-grid leader-grid"><Card title="Team attendance (today)"><Empty label="Scoped attendance records will appear here." /></Card>
-      <Card title="Team workload"><Empty label="No live team workload aggregation available." /></Card><Card title="Assignment progress"><Empty label="No live assignment summary available." /></Card>
-      <Card title="Team activity"><Empty label="Activity is evidence, not a productivity score." /></Card></div>
-  </>;
-  if (role === 'Manager') return <>
-    <div className="hero manager-hero"><div><div className="hero-kicker">Manager workspace</div><h1>Good morning, <span>{name}</span></h1><p>Your team, projects and workforce overview.</p></div></div>
-    <div className="metrics four"><Metric title="Team attendance" value="—" detail="Scoped report pending" /><Metric title="Active projects" value="—" detail="Live summary pending" />
-      <Metric title="Overdue tasks" value="—" detail="Live summary pending" /><Metric title="Pending approvals" value="—" detail="Open review queue" /></div>
-    <div className="dashboard-grid manager-grid"><Card title="Projects overview"><Empty label="Project data will load from the authorized K04 contract." /></Card>
-      <Card title="My team"><Empty label="Only assigned reporting relationships may appear here." /></Card><Card title="Team workload"><Empty label="No scoped duration aggregation available." /></Card>
-      <Card title="TCR status"><Empty label="K05 approval integration pending." /></Card></div>
-  </>;
-  if (role === 'HR') return <>
-    <div className="hero hr-hero"><div><div className="hero-kicker">Human resources</div><h1><span>HR</span> Dashboard</h1><p>Manage people, policies and workforce operations.</p></div><div className="hero-illustration" aria-hidden="true">▥</div></div>
-    <div className="metrics five"><Metric title="Total employees" value="—" detail="Directory summary pending" tone="#a977df" />
-      <Metric title="Active employees" value="—" detail="Live summary pending" /><Metric title="Onboarding" value="—" detail="Review queue available" tone="#d8a843" />
-      <Metric title="On leave today" value="—" detail="Live summary pending" tone="#cc6a9c" /><LiveNotifications unread={unread} unavailable={unavailable} /></div>
-    <div className="dashboard-grid hr-grid"><Card title="Workforce overview"><Empty label="No live workforce aggregation available." /></Card>
-      <Card title="Attendance & leave trend"><Empty label="A scoped trend API is required for this chart." /></Card><Card title="Recent activity"><Empty label="No live activity feed available." /></Card>
-      <Card title="Pending approvals"><Empty label="Open the approvals workflow for live requests." /></Card></div>
-  </>;
-  return <>
-    <div className="hero admin-hero"><div><div className="hero-kicker">Administration</div><h1>Good morning, <span>{name}</span></h1><p>Organization control and security overview.</p></div></div>
-      <div className="metrics four"><Metric title="Employees" value="—" detail="Live summary pending" /><Metric title="Offices" value="—" detail="Live summary pending" />
-      <Metric title="Devices" value="—" detail="Live summary pending" /><LiveNotifications unread={unread} unavailable={unavailable} /></div>
-    <div className="dashboard-grid admin-grid"><Card title="Organization"><Empty label="Organization management is available through authorized APIs." /></Card>
-      <Card title="Security & approvals"><Empty label="No organization-wide dashboard aggregation available." /></Card>
-      <Card title="Automation control"><Empty label="Automation configuration integration pending." /></Card>
-      <Card title="Reports"><Empty label="Only permission-scoped reporting will be shown." /></Card></div>
-  </>;
-}
-
-function ResourcePage({ item }: { item: NavItem }) {
+function ResourcePage({ item, role, user }: { item: NavItem; role: Role; user: CurrentUser }) {
   if (item.path === '/assistant') return <AiAssistantPage />;
-  const query = useQuery({ queryKey: ['resource', item.endpoint], enabled: Boolean(item.endpoint), queryFn: () => api<{ data: unknown[] }>(item.endpoint!) });
-  return <div className="resource-page"><div className="hero compact"><div><div className="hero-kicker">Workspace</div><h1>{item.label}</h1></div></div>
-    <Card title={item.label}>{!item.endpoint ? <Empty label="This module's frontend integration is pending. No action has been simulated." />
-      : query.isPending ? <p className="status">Loading authorized records…</p>
-        : query.isError ? <p role="alert" className="status error">{query.error instanceof ApiError && query.error.status === 403 ? 'This workspace is not authorized for this page.' : 'Records could not be loaded.'}</p>
-          : !Array.isArray(query.data.data) || query.data.data.length === 0 ? <Empty label="No records available for this workspace." />
-            : <ul className="record-list">{query.data.data.map((record, index) => {
-              const row = record as Record<string, unknown>;
-              return <li key={String(row.id ?? index)}><strong>{String(row.title ?? row.category ?? 'Record')}</strong><small>{String(row.created_at ?? '')}</small></li>;
-            })}</ul>}</Card></div>;
+  if (role === 'Employee') return <EmployeeWorkspacePage item={item} user={user} />;
+  return <RoleWorkspacePage role={role} item={item} />;
 }
 
 function AuthPanel({ title, description, children }: { title: string; description: string; children: ReactNode }) {
@@ -479,10 +426,12 @@ export function App() {
       {(switchError || logoutError) && <p className="inline-error" role="alert">{switchError || logoutError}</p>}
       <main className="content-panel">
         {desktopHandoff && <DesktopHandoffNotice handoff={desktopHandoff} refreshing={refreshDesktop.isPending} onRefresh={(id) => refreshDesktop.mutate(id)} />}
-        <Routes><Route path="/onboarding" element={<OnboardingWorkflow role={role} employeeId={user.employee?.id ?? null} />} />
-          <Route path="/" element={<Dashboard user={user} role={role} unread={accessQuery.data?.data.unread} unavailable={accessQuery.isError} />} />
-          {items.filter((item) => item.path !== '/').map((item) => <Route key={item.path} path={item.path} element={<ResourcePage item={item} />} />)}
-          <Route path="*" element={<Card title="Page unavailable"><Empty label="This page is not part of the active workspace." /></Card>} /></Routes>
+        <Suspense fallback={<p role="status" className="status">Loading workspace page…</p>}>
+          <Routes><Route path="/onboarding" element={role === 'HR' ? <RoleWorkspacePage role={role} item={{ label: 'Onboarding review', path: '/onboarding' }} /> : <OnboardingWorkflow role={role} employeeId={user.employee?.id ?? null} />} />
+            <Route path="/" element={role === 'Employee' ? <EmployeeWorkspaceDashboard /> : <Dashboard user={user} role={role} unread={accessQuery.data?.data.unread} />} />
+            {items.filter((item) => item.path !== '/' && item.path !== '/onboarding').map((item) => <Route key={item.path} path={item.path} element={<ResourcePage item={item} role={role} user={user} />} />)}
+            <Route path="*" element={<Card title="Page unavailable"><Empty label="This page is not part of the active workspace." /></Card>} /></Routes>
+        </Suspense>
       </main>
     </div>
     {themeOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setThemeOpen(false); }}><div className="theme-dialog" role="dialog" aria-modal="true" aria-labelledby="theme-heading">

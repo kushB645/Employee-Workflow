@@ -62,7 +62,38 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 @media (max-width: 580px) { .metrics.four,.metrics.five { grid-template-columns: repeat(2,minmax(0,1fr)); }.metric { min-height: 138px; }.hero { display: block; }.hero-date { display: inline-block; margin-top: 12px; }.hero-illustration { display: none; }.content-panel { padding: 14px; }.topbar { padding: 7px; }.topbar-actions { gap: 4px; }.topbar select { max-width: 125px; }.theme-options { grid-template-columns: repeat(2,minmax(0,1fr)); } }
 @media (max-width: 390px) { .metrics.four,.metrics.five { grid-template-columns: 1fr; }.signout-button { padding-inline: 8px; } }
 @media (prefers-reduced-motion: reduce) { *,*::before,*::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; } }
+.employee-module,.employee-live-dashboard { display: grid; gap: 14px; }.employee-data-card h2 { text-transform: capitalize; }.employee-table-wrap { max-width: 100%; overflow-x: auto; }.employee-table-wrap table { width: 100%; border-collapse: collapse; font-size: 12px; }.employee-table-wrap th,.employee-table-wrap td { padding: 10px; border-bottom: 1px solid var(--ln); text-align: left; vertical-align: top; }.employee-table-wrap td:last-child { overflow-wrap: anywhere; }.employee-contract { margin-top: 10px; color: var(--mu); font-size: 11px; }.employee-contract code { overflow-wrap: anywhere; }.employee-filter,.employee-action-form label { display: grid; gap: 6px; font-size: 12px; font-weight: 650; }.employee-filter input,.employee-action-form input,.employee-action-form select,.employee-action-form textarea,.glass-card > textarea { min-height: 40px; padding: 9px 11px; border: 1px solid var(--ln); border-radius: 10px; color: var(--ink); background: var(--cd); font: inherit; }.employee-action-form { display: grid; gap: 11px; }.employee-action-form form { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }.employee-action-form form button,.employee-action-form form textarea { grid-column: 1 / -1; }.employee-actions { display: flex; flex-wrap: wrap; gap: 8px; }.employee-actions button,.employee-action-form button,.inline-error button { min-height: 38px; padding: 8px 12px; border: 1px solid var(--ln); border-radius: 11px; background: var(--cd); color: var(--ink); cursor: pointer; }.employee-action-form button:disabled { opacity: .55; cursor: not-allowed; }.employee-live-dashboard { grid-template-columns: repeat(2,minmax(0,1fr)); }.employee-live-card { min-height: 110px; }.employee-live-card p { overflow-wrap: anywhere; color: var(--mu); font-size: 13px; line-height: 1.55; }
+@media(max-width:700px){.employee-live-dashboard{grid-template-columns:1fr}.employee-action-form form{grid-template-columns:1fr}.employee-action-form form button,.employee-action-form form textarea{grid-column:auto}.employee-module>.hero{align-items:flex-start;flex-direction:column}}
+.role-panel-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; margin-top: 14px; }
+.role-data-panel { min-width: 0; }
+.role-data-panel h2,.role-approval-row strong { text-transform: capitalize; }
+.role-data-panel td { max-width: 680px; }
+.role-field { display: inline-block; margin: 0 10px 5px 0; }
+.role-dashboard-data,.role-preview pre { max-height: 380px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--mu); font: 12px/1.55 ui-monospace,monospace; }
+.role-approval-row,.role-lifecycle-row { display: grid; gap: 10px; padding: 14px 0; border-top: 1px solid var(--ln); }
+.role-approval-row label,.role-lifecycle-row label,.role-form label { display: grid; gap: 6px; font-size: 12px; font-weight: 650; }
+.role-approval-row textarea,.role-approval-row select,.role-approval-row input,.role-lifecycle-row input,.role-form input { min-height: 40px; padding: 9px 11px; border: 1px solid var(--ln); border-radius: 10px; color: var(--ink); background: var(--cd); font: inherit; }
+.role-approval-row textarea { min-height: 68px; resize: vertical; }
+.role-action-row { display: flex; flex-wrap: wrap; gap: 9px; }
+.role-action-row button,.role-form button { padding: 9px 14px; cursor: pointer; }
+.role-action-row button:disabled,.role-form button:disabled { opacity: .55; cursor: not-allowed; }
+.role-form { display: grid; gap: 12px; max-width: 680px; }
+.role-preview { margin-top: 12px; }
+@media(max-width:760px){.role-panel-grid{grid-template-columns:1fr}.role-data-panel td{max-width:unset}}
+.biometric-import,.biometric-batches { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--ln); }
+.biometric-import h3,.biometric-batches h3 { margin: 0 0 8px; font-size: 15px; }
+.biometric-state { overflow-wrap: anywhere; color: var(--mu); font-size: 12px; line-height: 1.6; }
+.biometric-compact { margin-top: 14px; }
+.role-task-form { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--ln); }
+.role-provision-form { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.role-provision-form h2,.role-provision-form button { grid-column: 1 / -1; }
+@media(max-width:760px){.role-provision-form{grid-template-columns:1fr}.role-provision-form h2,.role-provision-form button{grid-column:auto}}
 .ai-assistant { display: grid; gap: 14px; }
+.tcr-entry { display: grid; gap: 12px; padding: 14px; border: 1px solid var(--ln); border-radius: 14px; background: var(--cd); }
+.tcr-entry legend { padding: 0 8px; color: var(--ink); font-weight: 700; }
+.tcr-entry label { display: grid; gap: 6px; font-size: 12px; font-weight: 650; }
+.tcr-entry input,.tcr-entry textarea { min-height: 40px; padding: 9px 11px; border: 1px solid var(--ln); border-radius: 10px; color: var(--ink); background: var(--cd); font: inherit; }
+.tcr-entry textarea { min-height: 72px; resize: vertical; }
 .ai-assistant .hero { margin-bottom: 0; }
 .ai-feature-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; }
 .ai-feature { min-height: 106px; display: grid; align-content: start; gap: 7px; padding: 15px; text-align: left; color: var(--ink); background: var(--cd); border: 1px solid var(--ln); border-radius: 18px; }
