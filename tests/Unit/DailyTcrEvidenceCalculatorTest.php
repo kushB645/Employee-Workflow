@@ -134,6 +134,22 @@ class DailyTcrEvidenceCalculatorTest extends TestCase
         self::assertContains('work_evidence_missing', $result['discrepancies']);
     }
 
+    public function test_malformed_tcr_evidence_is_rejected(): void
+    {
+        $evidence = $this->base();
+        $evidence['tcr'] = 'not-a-record';
+        $this->expectException(InvalidArgumentException::class);
+        $this->calculator()->calculate($evidence, CarbonImmutable::parse('2026-12-03 18:00:00', 'UTC'));
+    }
+
+    public function test_approved_tcr_minutes_must_be_a_non_negative_integer(): void
+    {
+        $evidence = $this->base();
+        $evidence['tcr'] = ['approved_minutes' => -1];
+        $this->expectException(InvalidArgumentException::class);
+        $this->calculator()->calculate($evidence, CarbonImmutable::parse('2026-12-03 18:00:00', 'UTC'));
+    }
+
     public function test_missing_timezone_is_rejected(): void
     {
         $evidence = $this->base();

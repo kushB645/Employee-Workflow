@@ -124,6 +124,14 @@ class DailyTcrEvidenceCalculator
         if ($dailySummary !== null && $dailySummary['status'] !== 'submitted') {
             $discrepancies[] = 'daily_summary_pending';
         }
+        $tcr = $evidence['tcr'] ?? ['status' => 'missing', 'report_id' => null, 'approved_minutes' => null];
+        if (! is_array($tcr)) {
+            throw new InvalidArgumentException('TCR evidence must be a structured record.');
+        }
+        $approvedTcrMinutes = $tcr['approved_minutes'] ?? null;
+        if ($approvedTcrMinutes !== null && (! is_int($approvedTcrMinutes) || $approvedTcrMinutes < 0)) {
+            throw new InvalidArgumentException('Approved TCR minutes must be a non-negative integer or null.');
+        }
         foreach ($evidence['exceptions'] ?? [] as $exception) {
             $discrepancies[] = 'attendance_exception:'.$exception['exception_code'];
         }
@@ -165,8 +173,7 @@ class DailyTcrEvidenceCalculator
             'task_allocated_seconds' => $taskDurations['allocated_seconds'] ?? null,
             'unallocated_seconds' => $taskDurations['unallocated_seconds'] ?? null,
             'pending_allocation_seconds' => $taskDurations === null ? $candidate : $taskDurations['unallocated_seconds'],
-            'approved_tcr_seconds' => $evidence['tcr']['approved_minutes'] === null
-                ? null : (int) $evidence['tcr']['approved_minutes'] * 60,
+            'approved_tcr_seconds' => $approvedTcrMinutes === null ? null : $approvedTcrMinutes * 60,
             'task_time_intervals' => $taskIntervals,
             'declared_session_regular_seconds' => $declaredRegular,
             'declared_session_after_hours_seconds' => $declaredAfterHours,
@@ -186,7 +193,7 @@ class DailyTcrEvidenceCalculator
             'corrections' => $corrections,
             'references' => $references,
             'discrepancies' => $discrepancies,
-            'tcr' => $evidence['tcr'] ?? ['status' => 'missing', 'report_id' => null],
+            'tcr' => $tcr,
         ];
         $result['evidence_fingerprint'] = hash('sha256', json_encode([
             $result, $sessions, $breaks, $modes, $desktop, $overtime, $meetingEvidence,
