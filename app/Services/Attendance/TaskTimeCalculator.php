@@ -25,6 +25,15 @@ class TaskTimeCalculator
     }
 
     /**
+     * @param  list<array{DateTimeImmutable, DateTimeImmutable}>  $ranges
+     * @return list<array{DateTimeImmutable, DateTimeImmutable}>
+     */
+    public function union(array $ranges): array
+    {
+        return $this->merge($ranges);
+    }
+
+    /**
      * @param  list<array{DateTimeImmutable, DateTimeImmutable}>  $authorized
      * @param  list<array{DateTimeImmutable, DateTimeImmutable}>  $breaks
      * @param  list<array{DateTimeImmutable, DateTimeImmutable}>  $tasks

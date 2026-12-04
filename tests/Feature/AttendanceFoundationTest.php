@@ -22,6 +22,7 @@ use App\Services\Attendance\AttendanceCorrectionService;
 use App\Services\Attendance\AttendanceReconciliationService;
 use App\Services\Attendance\AttendanceService;
 use App\Services\Attendance\AttendanceWorkSummaryService;
+use App\Services\Attendance\DailyTcrEvidenceReader;
 use App\Services\Attendance\OvertimeRequestService;
 use App\Services\Attendance\WorkModeLifecycleService;
 use App\Services\Attendance\WorkModeService;
@@ -61,6 +62,36 @@ use Tests\TestCase;
 
 class AttendanceFoundationTest extends TestCase
 {
+    public function test_daily_tcr_evidence_is_read_only_recomputed_and_employee_scoped(): void
+    {
+        $context = $this->createContext();
+        $this->grantWorkspace($context['user'], ['attendance.history.view-own']);
+        $this->grantWorkspace($context['otherUser'], ['attendance.history.view-own']);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id, 'office_id' => $context['office']->id,
+            'work_date' => '2026-12-02', 'work_timezone' => 'Asia/Kolkata',
+        ]);
+        AttendanceSession::query()->create([
+            'attendance_day_id' => $day->id, 'employee_id' => $context['employee']->id,
+            'session_number' => 1, 'check_in_at_utc' => '2026-12-02 17:30:00',
+            'check_out_at_utc' => '2026-12-02 19:30:00',
+            'check_in_source' => 'manual_entry', 'check_out_source' => 'manual_entry',
+            'work_mode' => 'office', 'office_id' => $context['office']->id,
+        ]);
+        $reader = app(DailyTcrEvidenceReader::class);
+        $asOf = CarbonImmutable::parse('2026-12-03 01:00:00', 'UTC');
+        $this->selectWorkspaceForTest($context['user'], $context['user']->roles()->firstOrFail()->name);
+        $first = $reader->forEmployeeOnWorkDate($context['user'], $context['employee']->id, '2026-12-02', $asOf);
+        $this->assertSame(7200, $first['candidate_covered_seconds']);
+        $this->assertSame(['2026-12-02' => 3600, '2026-12-03' => 3600], $first['local_calendar_coverage_seconds']);
+        $this->assertSame($first, $reader->forEmployeeOnWorkDate($context['user'], $context['employee']->id, '2026-12-02', $asOf));
+        $this->assertNull($first['task_allocated_seconds']);
+        $this->assertNotEmpty($first['evidence_fingerprint']);
+        $this->selectWorkspaceForTest($context['otherUser'], $context['otherUser']->roles()->firstOrFail()->name);
+        $this->assertThrowsHttpStatus(fn () => $reader->forEmployeeOnWorkDate(
+            $context['otherUser'], $context['employee']->id, '2026-12-02', $asOf), 404);
+    }
+
     public function test_configured_work_summary_reminder_stops_after_submission(): void
     {
         $context = $this->createContext();
