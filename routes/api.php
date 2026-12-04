@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\V1\AdminConfigurationController;
 use App\Http\Controllers\Api\V1\AttendanceCorrectionController;
 use App\Http\Controllers\Api\V1\AttendanceDiscrepancyController;
 use App\Http\Controllers\Api\V1\AttendanceQueryController;
@@ -95,6 +96,15 @@ Route::prefix('v1/desktop')
 Route::prefix('v1')
     ->middleware(['auth:sanctum', 'account.eligible', 'workspace.context'])
     ->group(function (): void {
+        Route::get('/admin/system-settings', [AdminConfigurationController::class, 'settings'])
+            ->name('api.v1.admin.system-settings.index');
+        Route::get('/admin/notification-rules', [AdminConfigurationController::class, 'rules'])
+            ->name('api.v1.admin.notification-rules.index');
+        Route::get('/admin/notification-rules/{event}/history', [AdminConfigurationController::class, 'history'])
+            ->where('event', '[a-z_]+\.[a-z_]+')->name('api.v1.admin.notification-rules.history');
+        Route::put('/admin/notification-rules/{event}', [AdminConfigurationController::class, 'update'])
+            ->where('event', '[a-z_]+\.[a-z_]+')->middleware('throttle:10,1')
+            ->name('api.v1.admin.notification-rules.update');
         Route::post('/employees/{employee}/documents', [EmployeeDocumentController::class, 'store'])
             ->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.employee-documents.store');
         Route::get('/onboarding/document-review-queue', [EmployeeDocumentController::class, 'reviewQueue'])

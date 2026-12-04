@@ -191,11 +191,16 @@ class RbacFoundationTest extends TestCase
             'schedules.manage.all',
             'schedules.manage.department',
             'schedules.manage.team',
+            'system.configuration.manage',
             'wfh.requests.decide',
             'wfh.requests.manage-own',
         ], $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(230, DB::table('role_has_permissions')->count());
+        $this->assertSame(231, DB::table('role_has_permissions')->count());
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('system.configuration.manage'));
+        foreach (['Employee', 'Team Leader', 'Manager', 'HR'] as $roleName) {
+            $this->assertFalse(Role::findByName($roleName, 'web')->hasPermissionTo('system.configuration.manage'));
+        }
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('official-duty.requests.assign'));
         $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('official-duty.requests.decide'));
         $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('official-duty.requests.decide'));

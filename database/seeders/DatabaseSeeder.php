@@ -201,6 +201,7 @@ class DatabaseSeeder extends Seeder
                 'employees.invite',
                 'employees.provision',
                 'employees.lifecycle.manage',
+                'system.configuration.manage',
                 'employees.documents.upload.all',
                 'employees.documents.download.all',
                 'employees.documents.salary.manage',
