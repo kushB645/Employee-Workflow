@@ -5,6 +5,8 @@ import { ApiError, api, type CurrentUser } from './api';
 
 type PageItem = { label: string; path: string };
 type PageData = { data?: unknown; meta?: Record<string, unknown> };
+type ProjectOption = { id: number; name: string; project_code: string };
+type TaskOption = { id: number; project_id: number; title: string; task_code: string | null; status: string };
 type TcrEntryDraft = { project_id: string; project_task_id: string; work_description: string; work_completed: string; start_time: string; hours: number; minutes: number; additional_allocation: string; remarks: string };
 const date = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
 const dateOffset = (days: number) => { const d = new Date(); d.setDate(d.getDate() + days); return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d); };
@@ -31,6 +33,30 @@ export function tcrDraftFromResponse(value: unknown): { reportId: number | null;
 
 export function tcrMinutesTotal(entries: TcrEntryDraft[]): number {
   return entries.reduce((total, entry) => total + entry.hours * 60 + entry.minutes, 0);
+}
+
+export function projectOptionsFromResponse(value: unknown): ProjectOption[] {
+  return records(value).flatMap((item) => {
+    if (!item || typeof item !== 'object') return [];
+    const row = item as Record<string, unknown>;
+    const id = Number(row.id);
+    if (!Number.isSafeInteger(id) || id < 1 || row.status !== 'active' || typeof row.name !== 'string') return [];
+    return [{ id, name: row.name, project_code: String(row.project_code ?? '') }];
+  });
+}
+
+export function taskOptionsFromResponse(value: unknown, employeeId: number): TaskOption[] {
+  return records(value).flatMap((item) => {
+    if (!item || typeof item !== 'object') return [];
+    const row = item as Record<string, unknown>;
+    const id = Number(row.id);
+    const projectId = Number(row.project_id);
+    if (!Number.isSafeInteger(id) || id < 1 || !Number.isSafeInteger(projectId) || projectId < 1
+      || Number(row.assigned_employee_id) !== employeeId
+      || !['not_started', 'in_progress', 'pending_review'].includes(String(row.status))
+      || typeof row.title !== 'string') return [];
+    return [{ id, project_id: projectId, title: row.title, task_code: row.task_code == null ? null : String(row.task_code), status: String(row.status) }];
+  });
 }
 
 function endpoints(path: string, employeeId?: number): string[] {
@@ -121,7 +147,7 @@ export function EmployeeWorkspacePage({ item, user }: { item: PageItem; user: Cu
     {['/leave','/wfh','/overtime','/on-duty','/meetings'].includes(item.path) && <ExistingRequestActions kind={item.path} onDone={() => void queries.refetch()} />}
     {paths.length === 0 && <section className="glass-card"><p>These details are not available through an authorized API contract.</p></section>}
     {kind && <section className="glass-card"><RequestForm kind={kind} onDone={() => { void queries.refetch(); void client.invalidateQueries({ queryKey: ['workspace-dashboard'] }); }} /></section>}
-    {item.path === '/tasks' && <TaskTimer onChanged={() => void queries.refetch()} />}
+    {item.path === '/tasks' && user.employee?.id && <TaskTimer employeeId={user.employee.id} onChanged={() => void queries.refetch()} />}
     {item.path === '/attendance' && <AttendanceCorrection onDone={() => void queries.refetch()} />}
     {item.path === '/attendance' && <AttendanceControls onChanged={() => void queries.refetch()} />}
     {item.path === '/work-summary' && <SessionSummaryEditor />}
@@ -129,11 +155,52 @@ export function EmployeeWorkspacePage({ item, user }: { item: PageItem; user: Cu
   </main>;
 }
 
-function TaskTimer({ onChanged }: { onChanged: () => void }) {
+async function pagedRecords(path: string): Promise<{ rows: unknown[]; truncated: boolean }> {
+  const first = await api<PageData>(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=1`);
+  const items = records(first.data);
+  const meta = first.meta;
+  const perPageValue = Number(meta?.per_page ?? 100);
+  const perPage = Number.isSafeInteger(perPageValue) && perPageValue > 0 ? perPageValue : 100;
+  const totalValue = Number(meta?.total ?? items.length);
+  const total = Number.isSafeInteger(totalValue) && totalValue >= 0 ? totalValue : items.length;
+  const pages = Math.min(10, Math.ceil(total / perPage));
+  for (let page = 2; page <= pages; page += 1) {
+    const next = await api<PageData>(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+    items.push(...records(next.data));
+  }
+  return { rows: items, truncated: total > items.length };
+}
+
+function TaskTimer({ employeeId, onChanged }: { employeeId: number; onChanged: () => void }) {
   const [project, setProject] = useState(''); const [task, setTask] = useState(''); const [notice, setNotice] = useState('');
+  const projects = useQuery({ queryKey: ['employee-task-timer-projects'], queryFn: async () => { const page = await pagedRecords('/api/v1/projects'); return { options: projectOptionsFromResponse(page.rows), truncated: page.truncated }; } });
+  const tasks = useQuery({ queryKey: ['employee-task-timer-tasks', project, employeeId], enabled: Boolean(project), queryFn: async () => { const page = await pagedRecords(`/api/v1/projects/${Number(project)}/tasks?assignee_employee_id=${employeeId}`); return { options: taskOptionsFromResponse(page.rows, employeeId), truncated: page.truncated }; } });
   const current = useQuery({ queryKey: ['employee-task-timer'], queryFn: () => api<{data?: Record<string, unknown> | null}>('/api/v1/attendance/me/task-time/current') });
-  const act = useMutation({ mutationFn: (action: 'start'|'resume'|'pause'|'stop') => api(`/api/v1/projects/${Number(project)}/tasks/${Number(task)}/task-time/${action}`, { method: 'POST', body: JSON.stringify({ event_id: crypto.randomUUID() }) }), onSuccess: () => { setNotice('Timer updated by the server.'); void current.refetch(); onChanged(); }, onError: (e) => setNotice(e instanceof ApiError ? e.message : 'Timer action failed.') });
-  return <section className="glass-card employee-action-form"><h2>Task timer</h2><p>Timer eligibility and assignment scope are enforced by Laravel.</p><p>{current.isPending ? 'Loading timer…' : display(current.data?.data ?? 'No running timer')}</p><label>Project ID<input inputMode="numeric" value={project} onChange={(e) => setProject(e.target.value)} /></label><label>Task ID<input inputMode="numeric" value={task} onChange={(e) => setTask(e.target.value)} /></label><div className="employee-actions">{(['start','resume','pause','stop'] as const).map((action) => <button key={action} disabled={!project || !task || act.isPending} onClick={() => act.mutate(action)}>{action}</button>)}</div>{notice && <p role="status">{notice}</p>}</section>;
+  const active = current.data?.data;
+  const currentProject = Number(active?.project_id ?? 0);
+  const currentTask = Number(active?.project_task_id ?? 0);
+  const act = useMutation({ mutationFn: ({ action, projectId, taskId }: { action: 'start'|'resume'|'pause'|'stop'|'switch'; projectId: number; taskId: number }) => {
+    const body: Record<string, unknown> = { event_id: crypto.randomUUID() };
+    if (action === 'switch') { body.next_project_id = Number(project); body.next_task_id = Number(task); }
+    return api(`/api/v1/projects/${projectId}/tasks/${taskId}/task-time/${action}`, { method: 'POST', body: JSON.stringify(body) });
+  }, onSuccess: () => { setNotice('Timer updated by the server.'); void current.refetch(); onChanged(); }, onError: (e) => setNotice(e instanceof ApiError ? e.message : 'Timer action failed.') });
+  const selectedProject = Number(project);
+  const selectedTask = Number(task);
+  const canSelect = selectedProject > 0 && selectedTask > 0 && !act.isPending;
+  const canCurrent = currentProject > 0 && currentTask > 0 && !act.isPending;
+  return <section className="glass-card employee-action-form"><h2>Task timer</h2><p>Projects and currently assigned tasks come from your authorized Laravel API scope. Timer eligibility remains server-enforced.</p>
+    <p>{current.isPending ? 'Loading timer…' : current.isError ? 'Current timer could not be verified.' : active ? display(active) : 'No running timer'}</p>
+    {current.isError && <p role="alert">Timer state is unavailable; start, resume, pause and stop are disabled until it can be checked. <button onClick={() => void current.refetch()}>Retry</button></p>}
+    {projects.isError && <p role="alert">Assigned projects could not be loaded. <button onClick={() => void projects.refetch()}>Retry</button></p>}
+    <label>Active project<select value={project} onChange={(e) => { setProject(e.target.value); setTask(''); }} disabled={projects.isPending || act.isPending}><option value="">Choose a project</option>{projects.data?.options.map((item) => <option key={item.id} value={item.id}>{item.project_code ? `${item.project_code} · ` : ''}{item.name}</option>)}</select></label>
+    <label>Assigned task<select value={task} onChange={(e) => setTask(e.target.value)} disabled={!project || tasks.isPending || act.isPending}><option value="">{tasks.isPending ? 'Loading assigned tasks…' : 'Choose an assigned task'}</option>{tasks.data?.options.map((item) => <option key={item.id} value={item.id}>{item.task_code ? `${item.task_code} · ` : ''}{item.title} ({item.status.replaceAll('_', ' ')})</option>)}</select></label>
+    {tasks.isError && <p role="alert">Tasks for this project could not be loaded. <button onClick={() => void tasks.refetch()}>Retry</button></p>}
+    <div className="employee-actions"><button disabled={!canSelect || current.isPending || current.isError} onClick={() => act.mutate({ action: 'start', projectId: selectedProject, taskId: selectedTask })}>Start</button><button disabled={!canSelect || current.isPending || current.isError} onClick={() => act.mutate({ action: 'resume', projectId: selectedProject, taskId: selectedTask })}>Resume</button>
+      <button disabled={!canCurrent} onClick={() => act.mutate({ action: 'pause', projectId: currentProject, taskId: currentTask })}>Pause</button><button disabled={!canCurrent} onClick={() => act.mutate({ action: 'stop', projectId: currentProject, taskId: currentTask })}>Stop</button>
+      <button disabled={!canCurrent || !canSelect || (currentProject === selectedProject && currentTask === selectedTask)} onClick={() => act.mutate({ action: 'switch', projectId: currentProject, taskId: currentTask })}>Switch task</button></div>
+    {projects.data?.truncated && <p>Showing the first 1,000 visible projects. Ask an authorized manager to narrow your active assignments.</p>}
+    {tasks.data?.truncated && <p>Showing the first 1,000 eligible tasks in this project. Ask an authorized manager to narrow task assignments.</p>}
+    {projects.data?.options.length === 0 && !projects.isPending && <p>No active assigned projects are available.</p>}{tasks.data?.options.length === 0 && project && !tasks.isPending && <p>No eligible employee-assigned tasks are available in this project.</p>}{notice && <p role="status">{notice}</p>}</section>;
 }
 
 function AttendanceCorrection({ onDone }: { onDone: () => void }) {
