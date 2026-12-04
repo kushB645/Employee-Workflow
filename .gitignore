@@ -12,6 +12,8 @@
 # Dependencies and generated assets
 /vendor/
 /node_modules/
+/frontend/node_modules/
+/frontend/dist/
 /desktop/node_modules/
 /desktop/activity-data/
 /public/build/
