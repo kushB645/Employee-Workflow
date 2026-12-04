@@ -9,11 +9,20 @@ class ApprovalReminderService
 {
     public function __construct(private readonly NotificationPublisher $notifications) {}
 
-    public function run(): int
+    public function run(?string $automationType = null): int
     {
-        return $this->approvalReminders()
-            + $this->ownerReminders('work_summary.reminder', 'attendance_work_summaries', 'pending', 'created_at', 'work_summary', 'attendance_work_summary')
-            + $this->ownerReminders('attendance_exception.reminder', 'attendance_exceptions', 'open', 'raised_at_utc', 'attendance_exception', 'attendance_exception');
+        $sent = 0;
+        if ($automationType === null || $automationType === 'approval_reminders') {
+            $sent += $this->approvalReminders();
+        }
+        if ($automationType === null || $automationType === 'work_summary_reminders') {
+            $sent += $this->ownerReminders('work_summary.reminder', 'attendance_work_summaries', 'pending', 'created_at', 'work_summary', 'attendance_work_summary');
+        }
+        if ($automationType === null || $automationType === 'attendance_exception_reminders') {
+            $sent += $this->ownerReminders('attendance_exception.reminder', 'attendance_exceptions', 'open', 'raised_at_utc', 'attendance_exception', 'attendance_exception');
+        }
+
+        return $sent;
     }
 
     private function approvalReminders(): int
@@ -35,6 +44,8 @@ class ApprovalReminderService
         $types = [
             'employee_wfh' => ['table' => 'employee_wfh_requests', 'status' => 'pending', 'permission' => 'wfh.requests.decide', 'category' => 'wfh'],
             'overtime_request' => ['table' => 'overtime_requests', 'status' => 'submitted', 'permission' => 'overtime.requests.review.direct', 'category' => 'overtime'],
+            'leave_application' => ['table' => 'leave_applications', 'status' => 'pending', 'permission' => 'leave.applications.review.direct', 'category' => 'leave'],
+            'leave_cancellation' => ['table' => 'leave_applications', 'status' => 'approved', 'permission' => 'leave.applications.review.direct', 'category' => 'leave'],
         ];
         foreach ($types as $type => $domain) {
             $records = DB::table('approval_records as approvals')

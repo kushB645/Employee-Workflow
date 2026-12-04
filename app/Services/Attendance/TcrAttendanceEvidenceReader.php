@@ -12,7 +12,7 @@ use Illuminate\Support\Facades\DB;
  */
 class TcrAttendanceEvidenceReader
 {
-    /** @return array{status: 'submitted'|'pending'|'missing', report_id: int|null} */
+    /** @return array{status: 'submitted'|'pending'|'missing', report_id: int|null, approved_minutes: int|null} */
     public function forEmployeeOnWorkDate(int $employeeId, string $workDate): array
     {
         $report = DB::table('daily_tcr_reports')
@@ -23,12 +23,17 @@ class TcrAttendanceEvidenceReader
             ->first(['id', 'status']);
 
         if ($report === null) {
-            return ['status' => 'missing', 'report_id' => null];
+            return ['status' => 'missing', 'report_id' => null, 'approved_minutes' => null];
         }
+
+        $approvedMinutes = in_array($report->status, ['approved', 'locked'], true)
+            ? (int) DB::table('tcr_entries')->where('daily_tcr_report_id', $report->id)->sum('duration_minutes')
+            : null;
 
         return [
             'status' => in_array($report->status, ['submitted', 'approved', 'locked'], true) ? 'submitted' : 'pending',
             'report_id' => (int) $report->id,
+            'approved_minutes' => $approvedMinutes,
         ];
     }
 }

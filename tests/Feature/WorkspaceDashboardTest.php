@@ -75,8 +75,18 @@ class WorkspaceDashboardTest extends TestCase
             $this->authenticate($user, $role);
             $response = $this->getJson('/api/v1/dashboard')->assertOk()
                 ->assertJsonPath('data.workspace', $role)
-                ->assertJsonPath('data.sections.tcr.availability', 'unavailable');
-            $this->assertArrayNotHasKey('salary', $response->json('data.sections'));
+                ->assertJsonPath('data.sections.tcr.availability', in_array($role, ['Employee', 'Team Leader', 'Manager'], true)
+                    ? 'available' : 'unavailable')
+                ->assertJsonPath('data.sections.salary.availability', in_array($role, ['Employee', 'HR', 'Admin'], true)
+                    ? 'available' : 'unavailable')
+                ->assertJsonPath('data.sections.incentives.availability', $role === 'Employee' ? 'unavailable' : 'available')
+                ->assertJsonPath('data.sections.employee_exits.availability', in_array($role, ['HR', 'Admin'], true)
+                    ? 'available' : 'unavailable')
+                ->assertJsonPath('data.sections.employee_imports.availability', in_array($role, ['HR', 'Admin'], true)
+                    ? 'available' : 'unavailable');
+            if ($response->json('data.sections.salary.availability') === 'available') {
+                $this->assertArrayNotHasKey('gross_amount', $response->json('data.sections.salary.data'));
+            }
             if ($role === 'Employee') {
                 $response->assertJsonPath('data.sections.attendance_today.availability', 'available');
                 $response->assertJsonPath('data.sections.approved_overtime.data.minutes', 0);
@@ -109,6 +119,95 @@ class WorkspaceDashboardTest extends TestCase
                     ->assertJsonPath('data.sections.activity_reports.endpoint', '/api/v1/attendance/employees/{employee}/activity-report');
             }
         }
+    }
+
+    public function test_tcr_dashboard_uses_workspace_permission_and_effective_reporting_scope(): void
+    {
+        $designation = $this->designation();
+        $manager = $this->employee($designation, 'Manager');
+        $report = $this->employee($designation, 'Employee');
+        $outsider = $this->employee($designation, 'Employee');
+        $today = CarbonImmutable::now('Asia/Kolkata')->toDateString();
+        $now = CarbonImmutable::now('UTC');
+        DB::table('reporting_relationships')->insert([
+            'employee_id' => $report->employee->id, 'reports_to_employee_id' => $manager->employee->id,
+            'relationship_type' => 'primary', 'status' => 'active', 'effective_from' => $now->subDay(),
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        foreach ([$report, $outsider] as $employee) {
+            DB::table('daily_tcr_reports')->insert([
+                'employee_id' => $employee->employee->id, 'work_date' => $today, 'work_timezone' => 'Asia/Kolkata',
+                'version' => 1, 'status' => 'submitted', 'submitted_by_user_id' => $employee->id,
+                'submitted_at_utc' => $now, 'created_at' => $now, 'updated_at' => $now,
+            ]);
+        }
+
+        $this->authenticate($manager, 'Manager');
+        $this->getJson('/api/v1/dashboard?from='.$today.'&to='.$today)->assertOk()
+            ->assertJsonPath('data.sections.tcr.availability', 'available')
+            ->assertJsonPath('data.sections.tcr.data.report_count', 1)
+            ->assertJsonPath('data.sections.tcr.data.status_counts.submitted', 1);
+
+        $hr = $this->employee($designation, 'HR');
+        $this->authenticate($hr, 'HR');
+        $this->getJson('/api/v1/dashboard?from='.$today.'&to='.$today)->assertOk()
+            ->assertJsonPath('data.sections.tcr.availability', 'unavailable')
+            ->assertJsonPath('data.sections.tcr.reason', 'permission_required');
+    }
+
+    public function test_salary_incentive_exit_and_import_dashboard_counts_follow_role_scope(): void
+    {
+        $designation = $this->designation();
+        $manager = $this->employee($designation, 'Manager');
+        $hr = $this->employee($designation, 'HR');
+        $worker = $this->employee($designation, 'Employee');
+        $outsider = $this->employee($designation, 'Employee');
+        $period = CarbonImmutable::now('Asia/Kolkata');
+        $now = CarbonImmutable::parse($period->toDateString().' 12:00:00', 'UTC');
+        foreach ([$worker, $outsider] as $person) {
+            DB::table('salary_slips')->insert([
+                'employee_id' => $person->employee->id, 'uploaded_by_user_id' => $hr->id,
+                'period_year' => (int) $period->format('Y'), 'period_month' => (int) $period->format('n'),
+                'storage_disk' => 'private', 'storage_key' => 'synthetic/'.$person->employee->id.'.pdf',
+                'original_filename' => 'synthetic.pdf', 'size_bytes' => 10, 'status' => 'available',
+                'uploaded_at_utc' => $now, 'created_at' => $now, 'updated_at' => $now,
+            ]);
+        }
+        foreach ([[$worker, $manager], [$outsider, $outsider]] as [$subject, $requester]) {
+            DB::table('incentive_requests')->insert([
+                'employee_id' => $subject->employee->id, 'requested_by_user_id' => $requester->id,
+                'requested_amount' => '100.00', 'currency' => 'INR', 'achievement' => 'Synthetic achievement',
+                'justification' => 'Synthetic dashboard scope fixture.', 'status' => 'submitted',
+                'created_at' => $now, 'updated_at' => $now,
+            ]);
+        }
+        DB::table('employee_exit_records')->insert([
+            'employee_id' => $worker->employee->id, 'initiated_by_user_id' => $hr->id,
+            'exit_type' => 'contract_end', 'status' => 'notice_period', 'asset_clearance_status' => 'pending',
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        DB::table('employee_import_batches')->insert([
+            'issued_by_user_id' => $hr->id, 'storage_disk' => 'private', 'storage_key' => 'synthetic/import.csv',
+            'original_filename' => 'synthetic.csv', 'file_sha256' => hash('sha256', 'dashboard-fixture'),
+            'status' => 'queued', 'total_rows' => 1, 'created_at' => $now, 'updated_at' => $now,
+        ]);
+        $date = $period->toDateString();
+
+        $this->authenticate($manager, 'Manager');
+        $managerResponse = $this->getJson('/api/v1/dashboard?from='.$date.'&to='.$date)->assertOk()
+            ->assertJsonPath('data.sections.salary.availability', 'unavailable')
+            ->assertJsonPath('data.sections.incentives.availability', 'available')
+            ->assertJsonPath('data.sections.incentives.data.status_counts.submitted', 1)
+            ->assertJsonPath('data.sections.employee_exits.availability', 'unavailable');
+        $this->assertArrayNotHasKey('requested_amount', $managerResponse->json('data.sections.incentives.data', []));
+
+        $this->authenticate($hr, 'HR');
+        $this->getJson('/api/v1/dashboard?from='.$date.'&to='.$date)->assertOk()
+            ->assertJsonPath('data.sections.salary.data.available_slip_count', 2)
+            ->assertJsonPath('data.sections.incentives.data.status_counts.submitted', 2)
+            ->assertJsonPath('data.sections.employee_exits.data.status_counts.notice_period', 1)
+            ->assertJsonPath('data.sections.employee_exits.data.asset_clearance_counts.pending', 1)
+            ->assertJsonPath('data.sections.employee_imports.data.recent_batch_count', 1);
     }
 
     public function test_discrepancy_access_and_date_filters_fail_closed(): void

@@ -22,6 +22,7 @@ class TcrDraftService
         private readonly WorkScheduleResolver $schedules,
         private readonly OrganizationAudit $audit,
         private readonly WorkModeService $workModes,
+        private readonly DailyTcrEvidenceReader $dailyEvidence,
     ) {}
 
     /** @return array<string, mixed> */
@@ -107,6 +108,90 @@ class TcrDraftService
 
         $response['work_evidence'] = $this->workEvidence($actor, $employeeId, $workDate, $response['total_minutes'],
             isset($response['report']['id']) ? DailyTcrReport::query()->find((int) $response['report']['id']) : null);
+
+        return $response;
+    }
+
+    /** Create an employee-editable draft only from submitted work summaries. */
+    public function prepareFromEvidence(User $actor, string $workDate): array
+    {
+        $employeeId = $this->requireEmployee($actor, 'tcr.manage.own');
+        $timezone = $this->timezoneFor($employeeId, $workDate);
+        $this->assertWorkDateIsNotFuture($workDate, $timezone);
+
+        $prepared = DB::transaction(function () use ($actor, $employeeId, $workDate, $timezone): bool {
+            $employee = Employee::query()->whereKey($employeeId)->active()
+                ->whereNull('employment_ended_at')->lockForUpdate()->first();
+            abort_if($employee === null, 403);
+
+            $existing = DailyTcrReport::query()->where('employee_id', $employeeId)
+                ->where('work_date', $workDate)->lockForUpdate()->first();
+            if ($existing !== null) {
+                return false;
+            }
+
+            $summaries = DB::table('attendance_session_work_summaries as summaries')
+                ->join('attendance_days as days', 'days.id', '=', 'summaries.attendance_day_id')
+                ->where('summaries.employee_id', $employeeId)->where('days.work_date', $workDate)
+                ->where('summaries.status', 'submitted')->orderBy('summaries.id')
+                ->get(['summaries.id', 'summaries.completed_work', 'summaries.regular_minutes',
+                    'summaries.after_hours_minutes']);
+            $entries = [];
+            foreach ($summaries as $summary) {
+                $description = trim((string) $summary->completed_work);
+                if ($description === '') {
+                    continue;
+                }
+                foreach ([
+                    ['minutes' => (int) $summary->regular_minutes, 'period' => 'regular'],
+                    ['minutes' => (int) $summary->after_hours_minutes, 'period' => 'after_hours'],
+                ] as $allocation) {
+                    if ($allocation['minutes'] < 1) {
+                        continue;
+                    }
+                    $entries[] = [
+                        'daily_tcr_report_id' => null, 'employee_id' => $employeeId,
+                        'project_id' => null, 'project_task_id' => null, 'allocated_by_user_id' => null,
+                        'entry_number' => count($entries) + 1,
+                        'work_description' => mb_substr($description, 0, 1000),
+                        'work_completed' => $description, 'started_at_utc' => null,
+                        'duration_minutes' => $allocation['minutes'], 'additional_allocation' => null,
+                        'remarks' => 'Draft prepared from submitted session summary #'.$summary->id
+                            .' ('.$allocation['period'].'). Review and edit before submission.',
+                    ];
+                }
+            }
+            if ($entries === []) {
+                return false;
+            }
+
+            $now = CarbonImmutable::now('UTC');
+            $report = DailyTcrReport::query()->forceCreate([
+                'employee_id' => $employeeId, 'work_date' => $workDate, 'work_timezone' => $timezone,
+                'version' => 1, 'status' => 'draft', 'created_at' => $now, 'updated_at' => $now,
+            ]);
+            $summaryIds = $summaries->pluck('id')->map(static fn ($id): int => (int) $id)->all();
+            foreach ($entries as $entry) {
+                $entry['daily_tcr_report_id'] = $report->getKey();
+                $entry['created_at'] = $now;
+                $entry['updated_at'] = $now;
+                DB::table('tcr_entries')->insert($entry);
+            }
+            $this->audit->record($actor, 'tcr.draft.prepared_from_evidence', 'daily_tcr_report',
+                (int) $report->getKey(), null, ['session_summary_ids' => $summaryIds,
+                    'entry_count' => count($entries),
+                    'duration_minutes' => array_sum(array_column($entries, 'duration_minutes'))]);
+
+            return true;
+        }, 3);
+
+        $report = DailyTcrReport::query()->where('employee_id', $employeeId)->where('work_date', $workDate)
+            ->orderByDesc('version')->first();
+        $response = $this->present($report, $timezone);
+        $response['preparation'] = ['created' => $prepared,
+            'reason' => $prepared ? null : ($report !== null ? 'existing_report_preserved' : 'no_submitted_work_summary_with_completed_description')];
+        $response['work_evidence'] = $this->workEvidence($actor, $employeeId, $workDate,
+            $response['total_minutes'], $report);
 
         return $response;
     }
@@ -342,6 +427,9 @@ class TcrDraftService
         $submitted = $report !== null && $report->submitted_at_utc !== null
             && (int) $submittedBy === (int) $actor->getKey()
             && in_array($report->status, ['submitted', 'pending_review', 'clarification_requested', 'approved', 'locked'], true);
+        $dailyReconciliation = $this->dailyEvidence->forEmployeeOnWorkDate(
+            $actor, $employeeId, $workDate, CarbonImmutable::now('UTC'),
+        );
         $entryCount = $report === null ? 0 : DB::table('tcr_entries')->where('daily_tcr_report_id', $report->getKey())->count();
         $rangedEntryCount = $report === null ? 0 : DB::table('tcr_entries')->where('daily_tcr_report_id', $report->getKey())
             ->whereNotNull('started_at_utc')->count();
@@ -383,6 +471,7 @@ class TcrDraftService
                 && $session->check_out_at_utc !== null)->count(),
             'time_classification' => $classification,
             'computer_activity' => $activity,
+            'daily_reconciliation' => $dailyReconciliation,
             'non_system_work' => $nonSystemDetails,
             'overtime' => [
                 'requests' => $overtime,

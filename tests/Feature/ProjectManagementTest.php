@@ -482,6 +482,69 @@ class ProjectManagementTest extends TestCase
         $this->assertSame('tcr.review.direct', json_decode($notification->data, true)['required_permission']);
     }
 
+    public function test_leave_approval_reminders_follow_the_assigned_reporting_manager(): void
+    {
+        $org = $this->organization();
+        $manager = $this->employee($org, 'Manager');
+        $worker = $this->employee($org, 'Employee');
+        $now = CarbonImmutable::now('UTC');
+        DB::table('reporting_relationships')->insert([
+            'employee_id' => $worker['employee']->id, 'reports_to_employee_id' => $manager['employee']->id,
+            'relationship_type' => 'primary', 'status' => 'active', 'effective_from' => $now->subDay(),
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        $leaveTypeId = DB::table('leave_types')->insertGetId([
+            'code' => $this->code('LEAVE'), 'name' => 'Reminder leave '.$this->code('NAME'),
+            'is_paid' => true, 'requires_supporting_document' => false, 'status' => 'active',
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        $policyId = DB::table('leave_policies')->insertGetId([
+            'code' => $this->code('POLICY'), 'version' => 1, 'name' => 'Reminder policy',
+            'effective_from' => $now->subYear()->toDateString(), 'status' => 'active',
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        DB::table('leave_policy_leave_types')->insert([
+            'leave_policy_id' => $policyId, 'leave_type_id' => $leaveTypeId,
+            'annual_entitlement_days' => 10, 'monthly_accrual_days' => 1,
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        $applicationId = DB::table('leave_applications')->insertGetId([
+            'employee_id' => $worker['employee']->id, 'leave_type_id' => $leaveTypeId,
+            'leave_policy_id' => $policyId, 'starts_on' => $now->addMonth()->toDateString(),
+            'ends_on' => $now->addMonth()->toDateString(), 'requested_days' => 1,
+            'pay_classification' => 'policy_decided', 'reason' => 'Synthetic reminder fixture',
+            'status' => 'pending', 'submitted_at_utc' => $now->subMinutes(20),
+            'created_at' => $now->subMinutes(20), 'updated_at' => $now->subMinutes(20),
+        ]);
+        DB::table('approval_records')->insert([
+            'request_type' => 'leave_application', 'request_id' => $applicationId, 'step_number' => 1,
+            'requested_by_user_id' => $worker['user']->id, 'assigned_to_user_id' => $manager['user']->id,
+            'decision' => 'pending', 'requested_at_utc' => $now->subMinutes(20),
+            'created_at' => $now->subMinutes(20), 'updated_at' => $now->subMinutes(20),
+        ]);
+        DB::table('notification_rules')->insert([
+            'code' => $this->code('LEAVE-REMINDER'), 'version' => 1, 'event_key' => 'approval.reminder',
+            'channels' => json_encode(['in_app'], JSON_THROW_ON_ERROR),
+            'recipient_rules' => json_encode(['reporting_manager'], JSON_THROW_ON_ERROR),
+            'conditions' => json_encode(['after_minutes' => 5, 'repeat_minutes' => 60], JSON_THROW_ON_ERROR),
+            'delay_minutes' => 0, 'enabled' => true, 'status' => 'active',
+            'updated_by_user_id' => $manager['user']->id, 'created_at' => $now, 'updated_at' => $now,
+        ]);
+
+        $reminders = app(ApprovalReminderService::class);
+        $targetNotifications = DB::table('notifications')->where('notifiable_id', $manager['user']->id)
+            ->where('category', 'leave')->where('reference_type', 'leave_application')
+            ->where('reference_id', $applicationId);
+        $beforeCount = $targetNotifications->count();
+        $reminders->run('approval_reminders');
+        $this->assertSame($beforeCount + 1, $targetNotifications->count());
+        $reminders->run('approval_reminders');
+        $this->assertSame($beforeCount + 1, $targetNotifications->count());
+        $notification = $targetNotifications->first();
+        $this->assertNotNull($notification);
+        $this->assertSame('leave.applications.review.direct', json_decode($notification->data, true)['required_permission']);
+    }
+
     public function test_leave_policy_activation_and_monthly_accrual_use_approved_rules_idempotently(): void
     {
         $org = $this->organization();

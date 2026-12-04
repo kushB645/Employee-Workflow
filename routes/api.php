@@ -119,6 +119,14 @@ Route::prefix('v1')
         Route::put('/admin/notification-rules/{event}', [AdminConfigurationController::class, 'update'])
             ->where('event', '[a-z_]+\.[a-z_]+')->middleware('throttle:10,1')
             ->name('api.v1.admin.notification-rules.update');
+        Route::get('/admin/automations', [AdminConfigurationController::class, 'automations'])
+            ->name('api.v1.admin.automations.index');
+        Route::get('/admin/automations/executions', [AdminConfigurationController::class, 'automationExecutions'])
+            ->middleware('throttle:30,1')->name('api.v1.admin.automations.executions');
+        Route::put('/admin/automations/{type}', [AdminConfigurationController::class, 'updateAutomation'])
+            ->where('type', '[a-z_]+')->middleware('throttle:10,1')->name('api.v1.admin.automations.update');
+        Route::post('/admin/automations/executions/{execution}/retry', [AdminConfigurationController::class, 'retryAutomation'])
+            ->whereNumber('execution')->middleware('throttle:5,1')->name('api.v1.admin.automations.retry');
         Route::post('/employees/{employee}/documents', [EmployeeDocumentController::class, 'store'])
             ->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.employee-documents.store');
         Route::get('/onboarding/document-review-queue', [EmployeeDocumentController::class, 'reviewQueue'])
@@ -465,6 +473,8 @@ Route::prefix('v1')
             ->where('workDate', '[0-9]{4}-[0-9]{2}-[0-9]{2}')->name('api.v1.tcr.daily.show');
         Route::put('/tcr/daily/{workDate}', [TcrController::class, 'save'])
             ->where('workDate', '[0-9]{4}-[0-9]{2}-[0-9]{2}')->middleware('throttle:30,1')->name('api.v1.tcr.daily.save');
+        Route::post('/tcr/daily/{workDate}/prepare', [TcrController::class, 'prepare'])
+            ->where('workDate', '[0-9]{4}-[0-9]{2}-[0-9]{2}')->middleware('throttle:10,1')->name('api.v1.tcr.daily.prepare');
         Route::get('/tcr/history', [TcrController::class, 'history'])->name('api.v1.tcr.history');
         Route::post('/tcr/reports/{report}/submit', [TcrController::class, 'submit'])
             ->whereNumber('report')->middleware('throttle:10,1')->name('api.v1.tcr.reports.submit');

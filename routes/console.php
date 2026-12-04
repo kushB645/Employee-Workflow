@@ -2,6 +2,7 @@
 
 use App\Jobs\DeliverNotificationEmail;
 use App\Services\Employees\ApprovalReminderService;
+use App\Services\Employees\AutomationControlService;
 use App\Services\Employees\LeaveBalanceService;
 use App\Services\Employees\NoticeManagementService;
 use Carbon\CarbonImmutable;
@@ -35,7 +36,11 @@ Artisan::command('notifications:remind', function (ApprovalReminderService $remi
     $this->info($reminders->run().' eligible reminders processed.');
 })->purpose('Publish configured pending approval reminders');
 
-Schedule::command('notifications:remind')->everyFiveMinutes()->withoutOverlapping();
+Artisan::command('automation:run', function (AutomationControlService $automations): void {
+    $this->info($automations->runDue().' automation execution(s) completed.');
+})->purpose('Run configured, allowlisted reminder automations and record execution history');
+
+Schedule::command('automation:run')->everyMinute()->withoutOverlapping();
 
 Artisan::command('notices:dispatch', function (NoticeManagementService $notices): void {
     $this->info($notices->dispatchDueNotices().' scheduled notice(s) published.');

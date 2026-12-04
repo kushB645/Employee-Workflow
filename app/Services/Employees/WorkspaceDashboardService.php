@@ -140,7 +140,7 @@ class WorkspaceDashboardService
             ], '/api/v1/overtime/me/requests'),
         ];
 
-        return $sections + $this->dependentSections();
+        return $sections + $this->dependentSections($actor, 'Employee', $from, $to);
     }
 
     /** @return array<string, mixed> */
@@ -187,7 +187,7 @@ class WorkspaceDashboardService
         $sections['project_finance'] = $workspace === 'Manager' && $this->scope->hasPermission($actor, 'finance.project.view')
             ? $this->ready(null, '/api/v1/projects/{project}/finance') : $this->unavailable('permission_required');
 
-        return $sections + $this->dependentSections();
+        return $sections + $this->dependentSections($actor, $workspace, $from, $to);
     }
 
     /** @return array<string, mixed> */
@@ -257,7 +257,7 @@ class WorkspaceDashboardService
             ? $this->ready($this->finance->organizationReport($actor, ['from' => $from, 'to' => $to, 'per_page' => 10]),
                 '/api/v1/finance/reports') : $this->unavailable('permission_required');
 
-        return $sections + $this->dependentSections();
+        return $sections + $this->dependentSections($actor, $workspace, $from, $to);
     }
 
     /** @return list<array{work_date: string, recorded_days: int, recorded_sessions: int}> */
@@ -398,15 +398,155 @@ class WorkspaceDashboardService
     }
 
     /** @return array<string, mixed> */
-    private function dependentSections(): array
+    private function dependentSections(User $actor, string $workspace, string $from, string $to): array
     {
+        $employees = $this->dashboardEmployeeScope($actor, $workspace);
+        $employeeId = $workspace === 'Employee' ? $this->scope->activeEmployeeId($actor) : null;
+        $tcrPermission = match ($workspace) {
+            'Employee' => 'tcr.view.own',
+            'Manager' => 'tcr.review.direct',
+            'Team Leader' => 'tcr.review.team',
+            'HR', 'Admin' => 'tcr.review.all',
+            default => null,
+        };
+        $tcrAllowed = $tcrPermission !== null && $this->scope->hasPermission($actor, $tcrPermission);
+        $tcrQuery = DB::table('daily_tcr_reports')->whereBetween('work_date', [$from, $to]);
+        if ($workspace === 'Employee') {
+            $employeeId === null
+                ? $tcrQuery->whereRaw('1 = 0')
+                : $tcrQuery->where('employee_id', $employeeId);
+        } elseif ($tcrAllowed) {
+            $tcrScopes = $workspace === 'Manager' ? ['direct_reports']
+                : ($workspace === 'Team Leader' ? ['shared_teams'] : ['organization']);
+            $tcrQuery->whereIn('employee_id', $this->scope->employees($actor, $tcrPermission, $tcrScopes)->select('employees.id'));
+        }
+        $leavePermission = $workspace === 'Employee' ? 'leave.applications.view.own'
+            : ($workspace === 'Manager' || $workspace === 'Team Leader'
+                ? 'leave.applications.review.direct' : 'leave.applications.review.all');
+        $leave = $this->scope->hasPermission($actor, $leavePermission)
+            ? $this->ready(['status_counts' => $this->groupedCounts(
+                DB::table('leave_applications')->whereBetween('starts_on', [$from, $to])
+                    ->when($employeeId !== null, fn ($query) => $query->where('employee_id', $employeeId),
+                        fn ($query) => $query->whereIn('employee_id', (clone $employees)->select('employees.id'))), 'status')],
+                $workspace === 'Employee' ? '/api/v1/leave/me/applications' : '/api/v1/leave/review-queue')
+            : $this->unavailable('permission_required');
+
+        $meetingPermission = $workspace === 'Employee' ? 'meetings.view.own'
+            : ($workspace === 'Manager' || $workspace === 'Team Leader' ? 'meetings.manage.team' : 'meetings.manage.all');
+        $meetingQuery = DB::table('meeting_participants as participants')
+            ->join('meetings', 'meetings.id', '=', 'participants.meeting_id')
+            ->join('calendar_events as events', 'events.id', '=', 'meetings.calendar_event_id')
+            ->whereBetween(DB::raw('DATE(events.starts_at_utc)'), [$from, $to])->where('events.status', '!=', 'cancelled');
+        if ($employeeId !== null) {
+            $meetingQuery->where('participants.employee_id', $employeeId);
+        } else {
+            $meetingQuery->whereIn('participants.employee_id', (clone $employees)->select('employees.id'));
+        }
+        $meetings = $this->scope->hasPermission($actor, $meetingPermission)
+            ? $this->ready(['upcoming_or_recent_count' => $meetingQuery->count(),
+                'attended_count' => (clone $meetingQuery)->where('participants.response_status', 'attended')->count()],
+                '/api/v1/meetings') : $this->unavailable('permission_required');
+
+        $performancePermission = $workspace === 'Employee' ? 'performance.view.own'
+            : ($workspace === 'Manager' || $workspace === 'Team Leader' ? 'performance.review.team' : 'performance.review.all');
+        $performanceQuery = DB::table('performance_reviews')->whereBetween('created_at', [$from.' 00:00:00', $to.' 23:59:59']);
+        $performanceQuery->when($employeeId !== null, fn ($query) => $query->where('employee_id', $employeeId),
+            fn ($query) => $query->whereIn('employee_id', (clone $employees)->select('employees.id')));
+        $performance = $this->scope->hasPermission($actor, $performancePermission)
+            ? $this->ready(['review_count' => $performanceQuery->count()], '/api/v1/performance/reviews')
+            : $this->unavailable('permission_required');
+
+        $assetPermission = $workspace === 'Employee' ? 'assets.view.own' : 'assets.view.all';
+        $assetQuery = DB::table('asset_assignments')->whereNull('returned_on');
+        $assetQuery->when($employeeId !== null, fn ($query) => $query->where('employee_id', $employeeId),
+            fn ($query) => $query->whereIn('employee_id', (clone $employees)->select('employees.id')));
+        $assets = $this->scope->hasPermission($actor, $assetPermission)
+            ? $this->ready(['active_assignment_count' => $assetQuery->count()], '/api/v1/assets')
+            : $this->unavailable('permission_required');
+
+        $salaryPermission = $workspace === 'Employee' ? 'salary.records.view.own'
+            : (in_array($workspace, ['HR', 'Admin'], true) ? 'salary.records.view.all' : null);
+        $fromYear = (int) substr($from, 0, 4);
+        $fromMonth = (int) substr($from, 5, 2);
+        $toYear = (int) substr($to, 0, 4);
+        $toMonth = (int) substr($to, 5, 2);
+        $salaryQuery = DB::table('salary_slips')
+            ->where(fn ($query) => $query->where('period_year', '>', $fromYear)
+                ->orWhere(fn ($sameYear) => $sameYear->where('period_year', $fromYear)->where('period_month', '>=', $fromMonth)))
+            ->where(fn ($query) => $query->where('period_year', '<', $toYear)
+                ->orWhere(fn ($sameYear) => $sameYear->where('period_year', $toYear)->where('period_month', '<=', $toMonth)));
+        if ($employeeId !== null) {
+            $salaryQuery->where('employee_id', $employeeId);
+        } else {
+            $salaryQuery->whereIn('employee_id', (clone $employees)->select('employees.id'));
+        }
+        $salary = $salaryPermission !== null && $this->scope->hasPermission($actor, $salaryPermission)
+            ? $this->ready(['slip_status_counts' => $this->groupedCounts($salaryQuery, 'status'),
+                'available_slip_count' => (clone $salaryQuery)->where('status', 'available')->count()], '/api/v1/salary/history')
+            : $this->unavailable('permission_required');
+
+        $incentivePermission = match ($workspace) {
+            'Manager', 'Team Leader' => 'incentives.request.team',
+            'HR' => 'incentives.review',
+            'Admin' => 'incentives.approve',
+            default => null,
+        };
+        $incentiveQuery = DB::table('incentive_requests')->whereBetween('created_at', [$from.' 00:00:00', $to.' 23:59:59']);
+        if (in_array($workspace, ['Manager', 'Team Leader'], true)) {
+            $incentiveQuery->where('requested_by_user_id', $actor->getKey());
+        } else {
+            $incentiveQuery->whereIn('employee_id', (clone $employees)->select('employees.id'));
+        }
+        $incentives = $incentivePermission !== null && $this->scope->hasPermission($actor, $incentivePermission)
+            ? $this->ready(['status_counts' => $this->groupedCounts($incentiveQuery, 'status')])
+            : $this->unavailable('permission_required');
+
+        $exitQuery = DB::table('employee_exit_records')->whereBetween('created_at', [$from.' 00:00:00', $to.' 23:59:59'])
+            ->whereIn('employee_id', (clone $employees)->select('employees.id'));
+        $exits = in_array($workspace, ['HR', 'Admin'], true)
+            && $this->scope->hasPermission($actor, 'employee-exits.manage')
+                ? $this->ready(['status_counts' => $this->groupedCounts($exitQuery, 'status'),
+                    'asset_clearance_counts' => $this->groupedCounts($exitQuery, 'asset_clearance_status')])
+                : $this->unavailable('permission_required');
+
+        $imports = in_array($workspace, ['HR', 'Admin'], true)
+            && $this->scope->hasPermission($actor, 'employees.import.confirm')
+                ? $this->ready(['status_counts' => $this->groupedCounts(
+                    DB::table('employee_import_batches')->whereBetween('created_at', [$from.' 00:00:00', $to.' 23:59:59']),
+                    'status',
+                ), 'recent_batch_count' => DB::table('employee_import_batches')
+                    ->whereBetween('created_at', [$from.' 00:00:00', $to.' 23:59:59'])->count()],
+                    '/api/v1/employee-imports/{batch}')
+                : $this->unavailable('permission_required');
+
         return [
-            'tcr' => $this->unavailable('k05_contract_pending'),
-            'leave' => $this->unavailable('reviewed_backend_contract_pending'),
-            'meetings' => $this->unavailable('reviewed_backend_contract_pending'),
-            'performance' => $this->unavailable('reviewed_backend_contract_pending'),
-            'assets' => $this->unavailable('reviewed_backend_contract_pending'),
+            'tcr' => $tcrAllowed ? $this->ready([
+                'report_count' => (clone $tcrQuery)->count(),
+                'status_counts' => $this->groupedCounts($tcrQuery, 'status'),
+                'pending_review_count' => in_array($workspace, ['Manager', 'Team Leader'], true)
+                    ? (int) ($this->approvals->counts($actor)['by_category']['tcr'] ?? 0) : null,
+                'evidence_basis' => 'attendance, approved duty, task timer and submitted work summaries',
+            ], '/api/v1/tcr/history') : $this->unavailable('permission_required'),
+            'leave' => $leave, 'meetings' => $meetings, 'performance' => $performance, 'assets' => $assets,
+            'salary' => $salary, 'incentives' => $incentives, 'employee_exits' => $exits, 'employee_imports' => $imports,
         ];
+    }
+
+    private function dashboardEmployeeScope(User $actor, string $workspace): Builder
+    {
+        return match ($workspace) {
+            'Employee' => $this->scope->employees($actor, 'attendance.history.view-own', ['self']),
+            'Manager' => $this->scope->employees($actor, 'attendance.history.view.department', ['direct_reports', 'indirect_reports']),
+            'Team Leader' => $this->attendanceAuthorization->viewableEmployees($actor),
+            'HR', 'Admin' => $this->scope->employees($actor, 'attendance.history.view.all', ['organization']),
+            default => abort(403),
+        };
+    }
+
+    private function groupedCounts(Builder|\Illuminate\Database\Query\Builder $query, string $column): array
+    {
+        return (clone $query)->select($column)->selectRaw('COUNT(*) AS total')->groupBy($column)
+            ->get()->mapWithKeys(fn ($row) => [$row->{$column} => (int) $row->total])->all();
     }
 
     /** @return array{availability: string, data: mixed, endpoint: ?string} */

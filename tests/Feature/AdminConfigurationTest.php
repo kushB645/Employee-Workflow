@@ -6,6 +6,8 @@ use App\Models\Department;
 use App\Models\Designation;
 use App\Models\Employee;
 use App\Models\User;
+use App\Services\Employees\AutomationControlService;
+use Carbon\CarbonImmutable;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -92,11 +94,17 @@ class AdminConfigurationTest extends TestCase
             $this->getJson('/api/v1/admin/notification-rules')->assertForbidden();
             $this->putJson('/api/v1/admin/notification-rules/approval.reminder', $this->payload())
                 ->assertForbidden();
+            $this->getJson('/api/v1/admin/automations')->assertForbidden();
+            $this->putJson('/api/v1/admin/automations/approval_reminders', [
+                'expected_version' => 0, 'enabled' => true, 'current_password' => 'TestPassword!123456',
+                'reason' => 'Enable the approved reporting manager reminder schedule.',
+            ])->assertForbidden();
         }
         $admin = $this->actor('Admin');
         $admin->assignRole(Role::findByName('HR', 'web'));
         $this->authenticate($admin, 'HR');
         $this->getJson('/api/v1/admin/system-settings')->assertForbidden();
+        $this->getJson('/api/v1/admin/automations')->assertForbidden();
     }
 
     public function test_invalid_keys_channels_timings_and_password_do_not_change_configuration(): void
@@ -147,6 +155,102 @@ class AdminConfigurationTest extends TestCase
             ->assertStatus(422)->assertJsonValidationErrors('mfa_code');
     }
 
+    public function test_automation_rules_are_admin_controlled_and_scheduled_execution_is_idempotent(): void
+    {
+        $admin = $this->actor('Admin');
+        $this->authenticate($admin, 'Admin');
+        $this->getJson('/api/v1/admin/automations')->assertOk()->assertJsonCount(3, 'data');
+
+        $payload = [
+            'expected_version' => 0,
+            'enabled' => true,
+            'current_password' => 'TestPassword!123456',
+            'reason' => 'Enable the approved session summary reminder schedule.',
+        ];
+        $configured = $this->putJson('/api/v1/admin/automations/work_summary_reminders', $payload)
+            ->assertOk()->assertJsonPath('data.enabled', true)
+            ->assertJsonPath('data.type', 'work_summary_reminders');
+        $ruleId = (int) $configured->json('data.id');
+        $this->assertSame(1, DB::table('audit_logs')->where('action', 'automation.rule.configured')->count());
+
+        $automations = app(AutomationControlService::class);
+        $this->assertSame(1, $automations->runDue());
+        $this->assertSame(0, $automations->runDue());
+        $executions = DB::table('automation_executions')->where('automation_rule_id', $ruleId)->get();
+        $this->assertCount(1, $executions);
+        $this->assertSame('succeeded', $executions->first()->status);
+
+        $this->putJson('/api/v1/admin/automations/work_summary_reminders', [
+            ...$payload, 'expected_version' => 0, 'enabled' => false,
+        ])->assertStatus(409);
+        $this->putJson('/api/v1/admin/automations/leave_approval_reminders', $payload)->assertNotFound();
+        $this->putJson('/api/v1/admin/automations/approval_reminders', [
+            ...$payload, 'after_minutes' => 1,
+        ])->assertStatus(422);
+    }
+
+    public function test_automation_retries_have_a_global_two_retry_limit_per_execution_lineage(): void
+    {
+        $admin = $this->actor('Admin');
+        $this->authenticate($admin, 'Admin');
+        $payload = [
+            'expected_version' => 0, 'enabled' => true,
+            'current_password' => 'TestPassword!123456',
+            'reason' => 'Enable the approved attendance exception reminder schedule.',
+        ];
+        $ruleId = (int) $this->putJson('/api/v1/admin/automations/attendance_exception_reminders', $payload)
+            ->assertOk()->json('data.id');
+        $now = CarbonImmutable::now('UTC');
+        $rootId = DB::table('automation_executions')->insertGetId([
+            'automation_rule_id' => $ruleId, 'idempotency_key' => hash('sha256', 'automation-root-'.bin2hex(random_bytes(12))),
+            'status' => 'failed', 'attempt_count' => 1,
+            'failure_code' => 'reminder_execution_failed', 'triggered_at_utc' => $now->subMinute(),
+            'started_at_utc' => $now->subMinute(), 'completed_at_utc' => $now,
+            'created_at' => $now, 'updated_at' => $now,
+        ]);
+        $proof = ['current_password' => 'TestPassword!123456'];
+        $first = app(AutomationControlService::class)->retry($admin, $rootId, $proof);
+        $this->failRetry($first['id'], $now);
+        $second = app(AutomationControlService::class)->retry($admin, $rootId, $proof);
+        $this->failRetry($second['id'], $now);
+
+        $this->postJson('/api/v1/admin/automations/executions/'.$second['id'].'/retry', $proof)
+            ->assertStatus(409);
+        $this->assertSame(2, DB::table('automation_executions')->where('source_entity_type', 'retry_of')
+            ->where('source_entity_id', $rootId)->count());
+        $this->assertSame(2, DB::table('audit_logs')->where('action', 'automation.execution.retry_queued')->count());
+    }
+
+    public function test_mfa_enabled_admin_must_confirm_automation_changes_with_a_fresh_code(): void
+    {
+        $admin = $this->actor('Admin');
+        $secret = app(TwoFactorAuthenticationProvider::class)->generateSecretKey();
+        $admin->forceFill([
+            'two_factor_secret' => Fortify::currentEncrypter()->encrypt($secret),
+            'two_factor_confirmed_at' => now('UTC'),
+        ])->save();
+        $this->authenticate($admin->fresh(), 'Admin');
+        $admin = $admin->fresh();
+        $this->withSession(['auth.mfa_verified' => [
+            'user_id' => $admin->getKey(),
+            'secret_digest' => hash('sha256', (string) $admin->two_factor_secret),
+            'confirmed_at' => $admin->two_factor_confirmed_at->format('Y-m-d H:i:s.u'),
+        ]]);
+        $endpoint = '/api/v1/admin/automations/approval_reminders';
+        $payload = [
+            'expected_version' => 0, 'enabled' => true,
+            'current_password' => 'TestPassword!123456',
+            'reason' => 'Enable the approved reporting manager reminder schedule.',
+        ];
+        $this->putJson($endpoint, $payload)->assertStatus(422)->assertJsonValidationErrors('mfa_code');
+        $this->putJson($endpoint, [...$payload, 'mfa_code' => '000000'])
+            ->assertStatus(422)->assertJsonValidationErrors('mfa_code');
+        $code = app(Google2FA::class)->getCurrentOtp($secret);
+        $this->putJson($endpoint, [...$payload, 'mfa_code' => $code])->assertOk();
+        $this->putJson($endpoint, [...$payload, 'mfa_code' => $code])->assertStatus(422)
+            ->assertJsonValidationErrors('mfa_code');
+    }
+
     private function payload(): array
     {
         return [
@@ -154,6 +258,14 @@ class AdminConfigurationTest extends TestCase
             'after_minutes' => 30, 'repeat_minutes' => 60, 'delay_minutes' => 0,
             'current_password' => 'TestPassword!123456', 'reason' => 'Adjust reminder timing for approved operations.',
         ];
+    }
+
+    private function failRetry(int $executionId, CarbonImmutable $now): void
+    {
+        DB::table('automation_executions')->where('id', $executionId)->update([
+            'status' => 'failed', 'attempt_count' => 1, 'failure_code' => 'reminder_execution_failed',
+            'started_at_utc' => $now, 'completed_at_utc' => $now, 'updated_at' => $now,
+        ]);
     }
 
     private function actor(string $role): User
