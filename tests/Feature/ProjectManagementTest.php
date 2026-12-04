@@ -8,8 +8,10 @@ use App\Models\Employee;
 use App\Models\Office;
 use App\Models\Team;
 use App\Models\User;
+use App\Services\Projects\ProjectMembershipService;
 use Carbon\CarbonImmutable;
 use Database\Seeders\DatabaseSeeder;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -234,6 +236,77 @@ class ProjectManagementTest extends TestCase
         $this->assertSame(0, DB::table('project_task_attachments')->where('project_task_id', $task['id'])->count());
         $this->postJson('/api/v1/projects/'.$project['id'].'/archive')->assertOk();
         $this->postJson($url.'/status', ['status' => 'in_progress'])->assertStatus(409);
+    }
+
+    public function test_two_database_connections_serialize_member_reassignment(): void
+    {
+        $org = $this->organization();
+        $manager = $this->employee($org, 'Manager');
+        $worker = $this->employee($org, 'Employee');
+        $this->teamMember($org['team']->id, $manager['employee']->id);
+        $this->teamMember($org['team']->id, $worker['employee']->id);
+        $this->authenticate($manager['user'], 'Manager');
+        $project = $this->project($manager['employee']->id);
+        $payload = [
+            'employee_id' => $worker['employee']->id,
+            'team_id' => $org['team']->id,
+            'project_role' => 'Developer',
+            'effective_from_utc' => now('UTC')->format('Y-m-d\TH:i:sP'),
+        ];
+        $membershipId = $this->postJson('/api/v1/projects/'.$project['id'].'/members', $payload)
+            ->assertCreated()->json('data.id');
+
+        // Commit only this synthetic fixture so the second MySQL connection can see it.
+        DB::commit();
+        config(['database.connections.project_test_contender' => config('database.connections.project_test')]);
+        DB::purge('project_test_contender');
+        try {
+            sleep(1); // Membership timestamps may be stored with second precision.
+            DB::connection('project_test')->beginTransaction();
+            DB::table('projects')->where('id', $project['id'])->lockForUpdate()->firstOrFail();
+            DB::connection('project_test_contender')->statement('SET SESSION innodb_lock_wait_timeout = 1');
+            DB::setDefaultConnection('project_test_contender');
+            try {
+                app(ProjectMembershipService::class)->assign($manager['user'], (int) $project['id'],
+                    [...$payload, 'project_role' => 'Reviewer',
+                        'effective_from_utc' => now('UTC')->format('Y-m-d\TH:i:sP')], (int) $membershipId);
+                $this->fail('A competing reassignment must wait for the locked project.');
+            } catch (QueryException $error) {
+                $this->assertSame(1205, (int) ($error->errorInfo[1] ?? 0));
+            } finally {
+                DB::setDefaultConnection('project_test');
+            }
+            DB::connection('project_test')->commit();
+            $new = app(ProjectMembershipService::class)->assign($manager['user'], (int) $project['id'],
+                [...$payload, 'project_role' => 'Reviewer',
+                    'effective_from_utc' => now('UTC')->format('Y-m-d\TH:i:sP')], (int) $membershipId);
+            $this->assertSame('ended', DB::table('project_members')->where('id', $membershipId)->value('status'));
+            $this->assertSame('active', $new['status']);
+            $this->assertSame(1, DB::table('project_members')->where('project_id', $project['id'])
+                ->where('status', 'active')->count());
+        } finally {
+            DB::setDefaultConnection('project_test');
+            foreach (['project_test_contender', 'project_test'] as $connection) {
+                if (DB::connection($connection)->transactionLevel() > 0) {
+                    DB::connection($connection)->rollBack();
+                }
+            }
+            DB::table('notifications')->where('notifiable_type', $manager['user']->getMorphClass())
+                ->whereIn('notifiable_id', [$manager['user']->id, $worker['user']->id])->delete();
+            DB::table('audit_logs')->where('actor_user_id', $manager['user']->id)->delete();
+            DB::table('project_members')->where('project_id', $project['id'])->delete();
+            DB::table('projects')->where('id', $project['id'])->delete();
+            DB::table('team_members')->where('team_id', $org['team']->id)->delete();
+            DB::table('model_has_roles')->where('model_type', $manager['user']->getMorphClass())
+                ->whereIn('model_id', [$manager['user']->id, $worker['user']->id])->delete();
+            DB::table('employees')->whereIn('id', [$manager['employee']->id, $worker['employee']->id])->delete();
+            DB::table('users')->whereIn('id', [$manager['user']->id, $worker['user']->id])->delete();
+            DB::table('teams')->where('id', $org['team']->id)->delete();
+            DB::table('offices')->where('id', $org['office']->id)->delete();
+            DB::table('designations')->where('id', $org['designation']->id)->delete();
+            DB::table('departments')->where('id', $org['designation']->department_id)->delete();
+            DB::beginTransaction(); // Match the existing test fixture's tearDown contract.
+        }
     }
 
     private function organization(): array
