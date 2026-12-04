@@ -27,6 +27,7 @@ class SyncDesktopActivityRequest extends FormRequest
             'offline_lease.lease_id' => ['required', 'uuid'],
             'offline_lease.device_id' => ['required', 'integer', 'min:1'],
             'offline_lease.employee_id' => ['required', 'integer', 'min:1'],
+            'offline_lease.system_access_session_id' => ['required', 'integer', 'min:1'],
             'offline_lease.attendance_session_id' => ['required', 'integer', 'min:1'],
             'offline_lease.attendance_day_id' => ['required', 'integer', 'min:1'],
             'offline_lease.work_mode_interval_id' => ['required', 'integer', 'min:1'],
@@ -36,6 +37,7 @@ class SyncDesktopActivityRequest extends FormRequest
             'intervals' => ['required', 'array', 'min:1', 'max:50'],
             'intervals.*.client_event_uuid' => ['required', 'uuid', 'distinct:strict'],
             'intervals.*.activity_state' => ['required', 'in:system_active,system_idle'],
+            'intervals.*.connection_state' => ['sometimes', 'in:connected,offline,unknown'],
             'intervals.*.started_at_utc' => ['required', 'string', 'regex:/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z\z/D'],
             'intervals.*.ended_at_utc' => ['required', 'string', 'regex:/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z\z/D'],
         ];

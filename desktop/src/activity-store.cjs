@@ -6,7 +6,9 @@ class ActivityStore {
     this.database = new DatabaseSync(filePath);
     this.database.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
       PRAGMA busy_timeout = 3000;
+      PRAGMA wal_autocheckpoint = 1000;
       CREATE TABLE IF NOT EXISTS activity_intervals (
         id INTEGER PRIMARY KEY,
         sync_id TEXT NOT NULL UNIQUE,
@@ -17,6 +19,7 @@ class ActivityStore {
         offline_lease_json TEXT,
         offline_lease_expires_at_utc TEXT,
         state TEXT NOT NULL CHECK (state IN ('active', 'idle')),
+        connectivity_state TEXT NOT NULL DEFAULT 'unknown' CHECK (connectivity_state IN ('connected', 'offline', 'unknown')),
         started_at_utc TEXT NOT NULL,
         last_sampled_at_utc TEXT NOT NULL,
         ended_at_utc TEXT,
@@ -37,6 +40,7 @@ class ActivityStore {
     this.ensureColumn('offline_lease_id', 'TEXT');
     this.ensureColumn('offline_lease_json', 'TEXT');
     this.ensureColumn('offline_lease_expires_at_utc', 'TEXT');
+    this.ensureColumn('connectivity_state', "TEXT NOT NULL DEFAULT 'unknown' CHECK (connectivity_state IN ('connected', 'offline', 'unknown'))");
     this.database.exec(`CREATE INDEX IF NOT EXISTS activity_pending_lease ON activity_intervals(sync_state, offline_lease_id, id);`);
     this.recoverOpenIntervals();
   }
@@ -48,12 +52,12 @@ class ActivityStore {
     }
   }
 
-  start({ sessionRef, state, startedAt, authorization }) {
+  start({ sessionRef, state, connectivityState = 'unknown', startedAt, authorization }) {
     const insert = this.database.prepare(`
       INSERT INTO activity_intervals (
         sync_id, session_ref, server_session_id, work_mode_interval_id, offline_lease_id,
-        offline_lease_json, offline_lease_expires_at_utc, state, started_at_utc, last_sampled_at_utc
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        offline_lease_json, offline_lease_expires_at_utc, state, connectivity_state, started_at_utc, last_sampled_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const lease = authorization?.offlineLease;
     return insert.run(
@@ -63,7 +67,7 @@ class ActivityStore {
       lease?.lease_id ?? null,
       lease ? JSON.stringify(lease) : null,
       lease?.expires_at_utc ?? null,
-      state, startedAt, startedAt,
+      state, connectivityState, startedAt, startedAt,
     ).lastInsertRowid;
   }
 
@@ -75,19 +79,32 @@ class ActivityStore {
   }
 
   end(sessionRef, endedAt, reason) {
-    const row = this.database.prepare(`
-      SELECT sync_id, started_at_utc, last_sampled_at_utc
-      FROM activity_intervals WHERE session_ref = ? AND ended_at_utc IS NULL
-    `).get(sessionRef);
-    if (!row) return 0;
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.database.prepare(`
+        SELECT sync_id, started_at_utc, last_sampled_at_utc
+        FROM activity_intervals WHERE session_ref = ? AND ended_at_utc IS NULL
+      `).get(sessionRef);
+      if (!row) {
+        this.database.exec('COMMIT');
+        return 0;
+      }
 
-    const effectiveEnd = new Date(Math.max(Date.parse(row.started_at_utc), Date.parse(endedAt))).toISOString();
-    const seconds = Math.max(0, Math.floor((Date.parse(effectiveEnd) - Date.parse(row.started_at_utc)) / 1000));
-    return this.database.prepare(`
-      UPDATE activity_intervals
-      SET ended_at_utc = ?, duration_seconds = ?, end_reason = ?
-      WHERE sync_id = ? AND ended_at_utc IS NULL
-    `).run(effectiveEnd, seconds, reason, row.sync_id).changes;
+      const requestedEnd = Date.parse(endedAt);
+      const start = Date.parse(row.started_at_utc);
+      const effectiveEnd = new Date(Math.max(start, requestedEnd)).toISOString();
+      const seconds = Math.max(0, Math.floor((Date.parse(effectiveEnd) - start) / 1000));
+      const changed = this.database.prepare(`
+        UPDATE activity_intervals
+        SET ended_at_utc = ?, duration_seconds = ?, end_reason = ?
+        WHERE sync_id = ? AND ended_at_utc IS NULL
+      `).run(effectiveEnd, seconds, reason, row.sync_id).changes;
+      this.database.exec('COMMIT');
+      return changed;
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   recoverOpenIntervals() {
@@ -115,7 +132,7 @@ class ActivityStore {
 
   recent(limit = 25) {
     return this.database.prepare(`
-      SELECT sync_id, session_ref, state, started_at_utc, ended_at_utc, duration_seconds, end_reason, sync_state
+      SELECT sync_id, session_ref, state, connectivity_state, started_at_utc, ended_at_utc, duration_seconds, end_reason, sync_state
       FROM activity_intervals ORDER BY id DESC LIMIT ?
     `).all(Math.max(1, Math.min(100, Math.trunc(limit))));
   }
@@ -123,7 +140,7 @@ class ActivityStore {
   pendingBatches(limit = 50) {
     const rows = this.database.prepare(`
       SELECT sync_id, server_session_id, work_mode_interval_id, offline_lease_id,
-        offline_lease_json, state, started_at_utc, ended_at_utc
+        offline_lease_json, state, connectivity_state, started_at_utc, ended_at_utc
       FROM activity_intervals
       WHERE sync_state = 'pending' AND ended_at_utc IS NOT NULL
         AND offline_lease_json IS NOT NULL AND server_session_id IS NOT NULL

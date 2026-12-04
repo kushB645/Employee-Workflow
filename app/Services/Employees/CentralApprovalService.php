@@ -8,7 +8,10 @@ use App\Models\OvertimeRequest;
 use App\Models\User;
 use App\Services\Attendance\AttendanceAuthorization;
 use App\Services\Attendance\AttendanceCorrectionService;
+use App\Services\Attendance\OfficialDutyService;
 use App\Services\Attendance\OvertimeRequestService;
+use App\Services\Projects\ProjectFinanceAuthorization;
+use App\Services\Projects\ProjectFinanceService;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
@@ -22,6 +25,9 @@ class CentralApprovalService
         private readonly EmployeeWfhRequestService $wfh,
         private readonly OvertimeRequestService $overtime,
         private readonly AttendanceCorrectionService $corrections,
+        private readonly ProjectFinanceAuthorization $financeAuthorization,
+        private readonly ProjectFinanceService $finance,
+        private readonly OfficialDutyService $officialDuty,
     ) {}
 
     /** @param array<string, mixed> $filters */
@@ -63,7 +69,15 @@ class CentralApprovalService
 
         $detail = $this->payload($row);
         if ($category !== 'attendance_correction') {
-            $type = $category === 'wfh' ? 'employee_wfh' : 'overtime_request';
+            $type = match ($category) {
+                'wfh' => 'employee_wfh',
+                'official_duty' => 'official_duty',
+                'overtime' => 'overtime_request',
+                'finance_expense' => 'project_expense',
+                'finance_invoice' => 'project_invoice',
+                'finance_revenue' => 'project_revenue',
+                default => abort(404),
+            };
             $approval = DB::table('approval_records')->where('request_type', $type)
                 ->where('request_id', $id)->orderByDesc('step_number')->first();
             $detail['stage'] = $approval?->step_number === null ? null : (int) $approval->step_number;
@@ -85,16 +99,49 @@ class CentralApprovalService
         $detail['request'] = match ($category) {
             'wfh' => EmployeeWfhRequest::query()->whereKey($id)->firstOrFail()
                 ->only(['period_type', 'starts_at_utc', 'ends_at_utc', 'work_timezone', 'reason', 'decision_reason']),
+            'official_duty' => $this->officialDutyRequestDetail($id),
             'overtime' => OvertimeRequest::query()->whereKey($id)->firstOrFail()
                 ->only(['work_date', 'requested_minutes', 'eligible_minutes', 'approved_minutes', 'reason']),
             'attendance_correction' => AttendanceCorrectionRequest::query()->whereKey($id)->firstOrFail()
                 ->only(['attendance_day_id', 'attendance_session_id', 'boundary', 'action', 'original_at_utc', 'proposed_at_utc', 'reason', 'resolution_note']),
+            'finance_expense' => DB::table('project_expenses')->where('id', $id)->first([
+                'project_id', 'expense_category_id', 'vendor_id', 'description', 'vendor_invoice_number', 'expense_date', 'amount', 'currency', 'approval_status',
+            ]),
+            'finance_invoice' => DB::table('project_invoices')->where('id', $id)->first([
+                'project_id', 'invoice_number', 'issued_on', 'due_on', 'amount_before_tax', 'tax_amount', 'currency', 'status',
+            ]),
+            'finance_revenue' => DB::table('project_revenue_records')->where('id', $id)->first([
+                'project_id', 'revenue_type', 'financial_bucket', 'amount_direction', 'amount', 'currency', 'recognized_on', 'reference', 'description', 'status', 'reverses_revenue_record_id',
+            ]),
         };
+        if ($category === 'official_duty') {
+            $detail['audit_history'] = DB::table('audit_logs')->where('entity_type', 'official_duty_request')
+                ->where('entity_id', $id)->orderBy('occurred_at_utc')
+                ->get(['action', 'before_state', 'after_state', 'occurred_at_utc'])->all();
+        }
 
         return $detail;
     }
 
-    public function decide(User $actor, string $category, int $id, string $decision, ?string $reason, ?int $approvedMinutes): array
+    private function officialDutyRequestDetail(int $id): array
+    {
+        $request = DB::table('official_duty_requests')->where('id', $id)->first([
+            'id', 'employee_id', 'period_type', 'duty_date', 'work_timezone', 'purpose', 'work_description',
+            'supporting_document_id', 'origin', 'field_access_approved', 'status', 'decision_reason',
+        ]);
+        abort_if($request === null, 404);
+
+        $requestData = (array) $request;
+        $requestData['intervals'] = DB::table('official_duty_intervals')
+            ->where('official_duty_request_id', $id)->where('employee_id', $request->employee_id)
+            ->orderBy('starts_at_utc')->get([
+                'id', 'starts_at_utc', 'ends_at_utc', 'visit_location', 'work_description',
+            ])->map(static fn (object $interval): array => (array) $interval)->all();
+
+        return $requestData;
+    }
+
+    public function decide(User $actor, string $category, int $id, string $decision, ?string $reason, ?int $approvedMinutes, bool $fieldAccess = false): array
     {
         abort_unless($this->scopedQuery($actor)->where('category', $category)->where('request_id', $id)
             ->where('status', 'pending')->exists(), 404);
@@ -107,8 +154,10 @@ class CentralApprovalService
             'wfh' => $decision === 'approved'
                 ? $this->wfh->approve($actor, $id, $reason)
                 : $this->wfh->reject($actor, $id, (string) $reason),
+            'official_duty' => $this->officialDuty->decide($actor, $id, $decision, $reason, $fieldAccess),
             'overtime' => $this->overtime->decide($actor, $id, $decision, $approvedMinutes, $reason),
             'attendance_correction' => $this->corrections->review($actor, $id, $decision, $reason),
+            'finance_expense', 'finance_invoice', 'finance_revenue' => $this->finance->decideApproval($actor, $category, $id, $decision, (string) $reason),
             default => abort(404),
         };
 
@@ -126,7 +175,17 @@ class CentralApprovalService
                 ->whereExists(fn (Builder $query) => $query->selectRaw('1')->from('approval_records')
                     ->where('request_type', 'employee_wfh')->whereColumn('request_id', 'employee_wfh_requests.id')
                     ->where(fn (Builder $assignee) => $assignee->whereNull('assigned_to_user_id')->orWhere('assigned_to_user_id', $actor->getKey())))
-                ->selectRaw("'wfh' AS category, id AS request_id, employee_id, requested_by_user_id, status, requested_at_utc AS submitted_at_utc");
+                ->selectRaw("'wfh' AS category, id AS request_id, employee_id, NULL AS project_id, requested_by_user_id, status, requested_at_utc AS submitted_at_utc");
+        }
+        if ($this->scope->hasPermission($actor, 'official-duty.requests.decide')) {
+            $employees = $this->officialDuty->reviewableEmployees($actor)->select('employees.id');
+            $queries[] = DB::table('official_duty_requests as duty')->whereIn('duty.employee_id', $employees)
+                ->where('duty.requested_by_user_id', '!=', $actor->getKey())
+                ->where('duty.employee_user_id', '!=', $actor->getKey())
+                ->whereExists(fn (Builder $query) => $query->selectRaw('1')->from('approval_records')
+                    ->where('request_type', 'official_duty')->whereColumn('request_id', 'duty.id')
+                    ->where(fn (Builder $assignee) => $assignee->whereNull('assigned_to_user_id')->orWhere('assigned_to_user_id', $actor->getKey())))
+                ->selectRaw("'official_duty' AS category, duty.id AS request_id, duty.employee_id, NULL AS project_id, duty.requested_by_user_id, duty.status, duty.requested_at_utc AS submitted_at_utc");
         }
         if ($this->scope->hasPermission($actor, 'overtime.requests.review.direct') || $this->scope->hasPermission($actor, 'overtime.requests.review.team')) {
             $direct = $this->scope->employees($actor, 'overtime.requests.review.direct', ['direct_reports'])->select('employees.id');
@@ -136,13 +195,37 @@ class CentralApprovalService
                 ->whereExists(fn (Builder $query) => $query->selectRaw('1')->from('approval_records')
                     ->where('request_type', 'overtime_request')->whereColumn('request_id', 'overtime_requests.id')
                     ->where(fn (Builder $assignee) => $assignee->whereNull('assigned_to_user_id')->orWhere('assigned_to_user_id', $actor->getKey())))
-                ->selectRaw("'overtime' AS category, id AS request_id, employee_id, requested_by_user_id, CASE WHEN status = 'submitted' THEN 'pending' ELSE status END AS status, created_at AS submitted_at_utc");
+                ->selectRaw("'overtime' AS category, id AS request_id, employee_id, NULL AS project_id, requested_by_user_id, CASE WHEN status = 'submitted' THEN 'pending' ELSE status END AS status, created_at AS submitted_at_utc");
         }
         if ($this->hasCorrectionPermission($actor)) {
             $employees = $this->attendance->reviewableEmployees($actor)->select('employees.id');
             $queries[] = DB::table('attendance_correction_requests')->whereIn('employee_id', $employees)
                 ->where('requested_by_user_id', '!=', $actor->getKey())
-                ->selectRaw("'attendance_correction' AS category, id AS request_id, employee_id, requested_by_user_id, status, created_at AS submitted_at_utc");
+                ->selectRaw("'attendance_correction' AS category, id AS request_id, employee_id, NULL AS project_id, requested_by_user_id, status, created_at AS submitted_at_utc");
+        }
+        if ($this->scope->hasPermission($actor, 'finance.approvals.review')) {
+            $projects = $this->financeAuthorization->visibleProjects($actor, 'finance.approvals.review')->select('projects.id');
+            $canReviewShared = $this->scope->hasPermission($actor, 'finance.organization.manage');
+            $financialQueue = function (string $table, string $requestType, string $category, string $requesterColumn, string $statusColumn, string $status) use ($actor, $projects, $canReviewShared): Builder {
+                return DB::table($table.' as source')->where('source.'.$statusColumn, $status)
+                    ->where('source.'.$requesterColumn, '!=', $actor->getKey())
+                    ->where(function (Builder $scope) use ($projects, $canReviewShared): void {
+                        $scope->whereIn('source.project_id', $projects);
+                        if ($canReviewShared) {
+                            $scope->orWhereNull('source.project_id');
+                        }
+                    })
+                    ->whereExists(fn (Builder $approval) => $approval->selectRaw('1')->from('approval_records')
+                        ->where('approval_records.request_type', $requestType)
+                        ->whereColumn('approval_records.request_id', 'source.id')
+                        ->where('approval_records.decision', 'pending')
+                        ->where(fn (Builder $assigned) => $assigned->whereNull('approval_records.assigned_to_user_id')
+                            ->orWhere('approval_records.assigned_to_user_id', $actor->getKey())))
+                    ->selectRaw("'{$category}' AS category, source.id AS request_id, NULL AS employee_id, source.project_id, source.{$requesterColumn} AS requested_by_user_id, 'pending' AS status, source.created_at AS submitted_at_utc");
+            };
+            $queries[] = $financialQueue('project_expenses', 'project_expense', 'finance_expense', 'requested_by_user_id', 'approval_status', 'pending');
+            $queries[] = $financialQueue('project_invoices', 'project_invoice', 'finance_invoice', 'created_by_user_id', 'status', 'pending_approval');
+            $queries[] = $financialQueue('project_revenue_records', 'project_revenue', 'finance_revenue', 'recorded_by_user_id', 'status', 'pending');
         }
         abort_if($queries === [], 403);
 
@@ -168,7 +251,8 @@ class CentralApprovalService
     private function payload(object $row): array
     {
         return ['category' => $row->category, 'request_id' => (int) $row->request_id,
-            'employee_id' => (int) $row->employee_id, 'status' => $row->status,
-            'submitted_at_utc' => $row->submitted_at_utc];
+            'employee_id' => $row->employee_id === null ? null : (int) $row->employee_id,
+            'project_id' => $row->project_id === null ? null : (int) $row->project_id,
+            'status' => $row->status, 'submitted_at_utc' => $row->submitted_at_utc];
     }
 }

@@ -8,6 +8,7 @@ use App\Services\Attendance\WorkModeService;
 use App\Services\Employees\AuthenticationSecurityAudit;
 use App\Services\Employees\EmployeeOnboardingService;
 use App\Services\Employees\MfaSessionVerifier;
+use App\Services\Employees\OfficialDutyEligibilityResolver;
 use App\Services\Employees\WfhEligibilityResolver;
 use Carbon\CarbonImmutable;
 use Closure;
@@ -87,6 +88,25 @@ class EnsureAccountIsEligible
             }
         }
 
+        if ($session->has('auth.field_duty_id')) {
+            $fieldId = $session->get('auth.field_duty_id');
+            $valid = false;
+            try {
+                $valid = is_int($fieldId) && $user->employee !== null
+                    && app(OfficialDutyEligibilityResolver::class)->isApprovedRequestEffective($user->employee, $fieldId, CarbonImmutable::now('UTC'));
+            } catch (\Throwable) {
+                // An unavailable authorization source denies field access.
+            }
+            if (! $valid) {
+                $this->closeWorkModes($user, 'access_revoked');
+                Auth::guard('web')->logout();
+                $session->invalidate();
+                $session->regenerateToken();
+
+                return response()->json(['message' => 'Unauthenticated.'], 401);
+            }
+        }
+
         $stage = app(EmployeeOnboardingService::class)->stage($user);
         $route = (string) $request->route()?->getName();
         $profileRoute = str_starts_with($route, 'api.v1.employees.')
@@ -116,6 +136,11 @@ class EnsureAccountIsEligible
         );
         if (! in_array($stage, ['not_required', 'approved'], true) && ! $onboardingAccess) {
             return response()->json(['code' => 'onboarding_required', 'stage' => $stage], 403);
+        }
+        $joiningDate = $user->employee?->employment_started_at?->toDateString();
+        if (! $onboardingAccess && $joiningDate !== null
+            && $joiningDate > CarbonImmutable::now(config('app.business_timezone'))->toDateString()) {
+            return response()->json(['code' => 'employment_not_started'], 403);
         }
 
         $request->setUserResolver(static fn (?string $guard = null): User => $user);

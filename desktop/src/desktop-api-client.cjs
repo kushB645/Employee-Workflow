@@ -18,14 +18,24 @@ class DesktopApiClient {
     });
   }
 
-  heartbeat(accessToken, activityState, clientTimeUtc) {
-    return this.request('/api/v1/desktop/heartbeat', {
-      method: 'POST', accessToken, body: { activity_state: activityState, client_time_utc: clientTimeUtc },
+  consumeSessionHandoff(accessToken, handoffCode) {
+    return this.request('/api/v1/desktop/session-handoffs/consume', {
+      method: 'POST', accessToken, body: { handoff_code: handoffCode },
     });
   }
 
-  syncBatch(accessToken, batch) {
-    return this.request('/api/v1/desktop/activity-batches', { method: 'POST', accessToken, body: batch });
+  heartbeat(accessToken, activityState, clientTimeUtc, systemAccessSessionId) {
+    return this.request('/api/v1/desktop/heartbeat', {
+      method: 'POST', accessToken, body: {
+        activity_state: activityState,
+        client_time_utc: clientTimeUtc,
+        system_access_session_id: systemAccessSessionId,
+      },
+    });
+  }
+
+  syncBatch(accessToken, batch, timeoutMs = 15000) {
+    return this.request('/api/v1/desktop/activity-batches', { method: 'POST', accessToken, body: batch, timeoutMs });
   }
 
   rotate(accessToken) {
@@ -36,11 +46,11 @@ class DesktopApiClient {
     return this.request('/api/v1/desktop/device/revoke', { method: 'POST', accessToken });
   }
 
-  async request(path, { method, accessToken, body } = {}) {
+  async request(path, { method, accessToken, body, timeoutMs = 15000 } = {}) {
     const response = await this.fetch(`${this.origin}${path}`, {
       method,
       redirect: 'error',
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(Math.max(1000, Math.min(15000, Number(timeoutMs) || 15000))),
       headers: {
         Accept: 'application/json',
         'Cache-Control': 'no-store',

@@ -9,6 +9,7 @@ use App\Models\EmployeeShiftAssignment;
 use App\Models\EmployeeWfhRequest;
 use App\Models\User;
 use App\Services\Attendance\WorkModeLifecycleService;
+use App\Services\Projects\EmployeeTaskTimeTrackingService;
 use App\Services\Shifts\ShiftTiming;
 use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -209,6 +210,16 @@ class EmployeeWfhRequestService
                 'revocation_reason' => trim($reason),
             ])->save();
             app(WorkModeLifecycleService::class)->closeRevokedWfhWithinTransaction($employee, $request, $currentActor, $revokedAt);
+            $remoteSessionIds = DB::table('attendance_sessions')->where('employee_id', $employee->id)
+                ->where('work_mode', 'remote')->where('status', 'active')->whereNull('check_out_at_utc')
+                ->orderBy('id')->lockForUpdate()->pluck('id');
+            foreach ($remoteSessionIds as $sessionId) {
+                app(EmployeeTaskTimeTrackingService::class)
+                    ->closeEmployeeWithinTransaction(
+                        (int) $employee->id, $revokedAt, 'wfh_revoked', (int) $currentActor->id,
+                        attendanceSessionId: (int) $sessionId,
+                    );
+            }
             $this->recordAudit($currentActor->id, $request, 'wfh.revoked', $before, $this->state($request));
             app(NotificationPublisher::class)->publish((int) $request->requested_by_user_id, 'wfh.revoked', 'wfh', 'employee_wfh', (int) $request->id,
                 'WFH approval revoked', 'Your WFH request status changed.');

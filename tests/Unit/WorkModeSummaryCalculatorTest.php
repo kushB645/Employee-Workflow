@@ -21,8 +21,8 @@ class WorkModeSummaryCalculatorTest extends TestCase
                 ['mode' => 'NON_SYSTEM_WORK', 'started_at_utc' => '2026-12-02T03:00:00Z', 'ended_at_utc' => '2026-12-02T04:00:00Z'],
             ],
             [
-                ['activity_state' => 'system_active', 'started_at_utc' => '2026-12-01T22:00:00Z', 'ended_at_utc' => '2026-12-01T23:00:00Z'],
-                ['activity_state' => 'system_idle', 'started_at_utc' => '2026-12-01T23:00:00Z', 'ended_at_utc' => '2026-12-01T23:30:00Z'],
+                ['activity_state' => 'system_active', 'connection_state' => 'connected', 'started_at_utc' => '2026-12-01T22:00:00Z', 'ended_at_utc' => '2026-12-01T23:00:00Z'],
+                ['activity_state' => 'system_idle', 'connection_state' => 'connected', 'started_at_utc' => '2026-12-01T23:00:00Z', 'ended_at_utc' => '2026-12-01T23:30:00Z'],
             ],
             '2026-12-01T22:00:00Z',
             '2026-12-02T02:00:00Z',
@@ -48,9 +48,9 @@ class WorkModeSummaryCalculatorTest extends TestCase
             [],
             [['mode' => 'SYSTEM_WORK', 'started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T10:00:00Z']],
             [
-                ['activity_state' => 'system_active', 'started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T09:30:00Z'],
-                ['activity_state' => 'system_active', 'started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T09:30:00Z'],
-                ['activity_state' => 'system_idle', 'started_at_utc' => '2026-12-01T09:15:00Z', 'ended_at_utc' => '2026-12-01T09:45:00Z'],
+                ['activity_state' => 'system_active', 'connection_state' => 'connected', 'started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T09:30:00Z'],
+                ['activity_state' => 'system_active', 'connection_state' => 'connected', 'started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T09:30:00Z'],
+                ['activity_state' => 'system_idle', 'connection_state' => 'connected', 'started_at_utc' => '2026-12-01T09:15:00Z', 'ended_at_utc' => '2026-12-01T09:45:00Z'],
             ],
             null,
             null,
@@ -62,6 +62,27 @@ class WorkModeSummaryCalculatorTest extends TestCase
         self::assertSame(1800, $result['unknown_or_unverified_seconds']);
         self::assertNull($result['regular_work_seconds']);
         self::assertNull($result['recorded_outside_schedule_seconds']);
+    }
+
+    public function test_offline_telemetry_is_separate_from_idle_active_and_unknown_time(): void
+    {
+        $result = (new WorkModeSummaryCalculator)->calculateActivity(
+            [['started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T10:00:00Z']],
+            [],
+            [['mode' => 'SYSTEM_WORK', 'started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T10:00:00Z']],
+            [
+                ['activity_state' => 'system_active', 'connection_state' => 'connected', 'started_at_utc' => '2026-12-01T09:00:00Z', 'ended_at_utc' => '2026-12-01T09:20:00Z'],
+                ['activity_state' => 'system_idle', 'connection_state' => 'offline', 'started_at_utc' => '2026-12-01T09:20:00Z', 'ended_at_utc' => '2026-12-01T09:40:00Z'],
+            ],
+            null,
+            null,
+            0,
+        );
+
+        self::assertSame(1200, $result['system_active_seconds']);
+        self::assertSame(0, $result['system_idle_seconds']);
+        self::assertSame(1200, $result['offline_seconds']);
+        self::assertSame(1200, $result['unknown_or_unverified_seconds']);
     }
 
     public function test_breaks_and_declared_non_system_work_remain_separate_from_idle_and_productivity(): void

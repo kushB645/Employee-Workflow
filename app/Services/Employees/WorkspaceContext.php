@@ -3,6 +3,7 @@
 namespace App\Services\Employees;
 
 use App\Models\User;
+use App\Services\Desktop\DesktopSessionHandoffService;
 use BackedEnum;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\Request;
@@ -251,6 +252,15 @@ class WorkspaceContext
         $request->attributes->set('workspace.role_id', $workspace['id']);
         $request->attributes->set('workspace.role_name', $workspace['name']);
         $request->attributes->set('workspace.invalidated', false);
+
+        $employeeId = app(EmployeeScopedAuthorization::class)->activeEmployeeId($user);
+        if ($employeeId !== null) {
+            $accessSessionId = app(SystemAccessSessionService::class)->activeSessionIdForEmployee($employeeId, $request);
+            if ($accessSessionId !== null) {
+                app(DesktopSessionHandoffService::class)
+                    ->clearBindingsForAccessSession($employeeId, $accessSessionId);
+            }
+        }
 
         return $workspace;
     }

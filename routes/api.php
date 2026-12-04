@@ -11,8 +11,10 @@ use App\Http\Controllers\Api\V1\CentralApprovalController;
 use App\Http\Controllers\Api\V1\DesktopActivityController;
 use App\Http\Controllers\Api\V1\DesktopDeviceController;
 use App\Http\Controllers\Api\V1\DesktopPresenceController;
+use App\Http\Controllers\Api\V1\DesktopSessionLifecycleController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationActivationController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationController;
+use App\Http\Controllers\Api\V1\EmployeeLifecycleController;
 use App\Http\Controllers\Api\V1\EmployeeOfficeAssignmentController;
 use App\Http\Controllers\Api\V1\EmployeeOnboardingController;
 use App\Http\Controllers\Api\V1\EmployeeProvisioningController;
@@ -20,14 +22,17 @@ use App\Http\Controllers\Api\V1\EmployeeWfhRequestController;
 use App\Http\Controllers\Api\V1\MeController;
 use App\Http\Controllers\Api\V1\MfaController;
 use App\Http\Controllers\Api\V1\NotificationController;
+use App\Http\Controllers\Api\V1\OfficialDutyController;
 use App\Http\Controllers\Api\V1\OrganizationCatalogController;
 use App\Http\Controllers\Api\V1\OrganizationStructureController;
 use App\Http\Controllers\Api\V1\OvertimeRequestController;
 use App\Http\Controllers\Api\V1\ProjectCatalogController;
 use App\Http\Controllers\Api\V1\ProjectDashboardController;
+use App\Http\Controllers\Api\V1\ProjectFinanceController;
 use App\Http\Controllers\Api\V1\ProjectMembershipController;
 use App\Http\Controllers\Api\V1\ProjectWorkController;
 use App\Http\Controllers\Api\V1\ShiftScheduleController;
+use App\Http\Controllers\Api\V1\TaskTimeController;
 use App\Http\Controllers\Api\V1\WorkModeController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
 use App\Http\Controllers\Employees\EmployeeDocumentController;
@@ -59,10 +64,30 @@ Route::prefix('v1/desktop')
     ->middleware([RequireDesktopTls::class, 'auth:sanctum', AuthenticateDesktopDevice::class])
     ->group(function (): void {
         Route::get('/me', [DesktopDeviceController::class, 'status'])->name('api.v1.desktop.me');
+        Route::post('/session-handoffs/consume', [DesktopSessionLifecycleController::class, 'consume'])->middleware('throttle:30,1')->name('api.v1.desktop.session-handoffs.consume');
         Route::post('/heartbeat', [DesktopDeviceController::class, 'heartbeat'])->middleware('throttle:90,1')->name('api.v1.desktop.heartbeat');
         Route::post('/activity-batches', [DesktopActivityController::class, 'sync'])->middleware('throttle:30,1')->name('api.v1.desktop.activity-batches.sync');
         Route::post('/device/credentials/rotate', [DesktopDeviceController::class, 'rotate'])->middleware('throttle:5,1')->name('api.v1.desktop.device.credentials.rotate');
         Route::post('/device/revoke', [DesktopDeviceController::class, 'revokeCurrent'])->middleware('throttle:5,1')->name('api.v1.desktop.device.revoke');
+        Route::get('/task-time/current', [TaskTimeController::class, 'current'])->name('api.v1.desktop.task-time.current');
+        Route::get('/task-time/days/{date}', [TaskTimeController::class, 'day'])->where('date', '\\d{4}-\\d{2}-\\d{2}')->name('api.v1.desktop.task-time.day');
+        Route::post('/projects/{project}/tasks/{task}/task-time/start', [TaskTimeController::class, 'start'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.desktop.task-time.start');
+        Route::post('/projects/{project}/tasks/{task}/task-time/resume', [TaskTimeController::class, 'resume'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.desktop.task-time.resume');
+        Route::post('/projects/{project}/tasks/{task}/task-time/pause', [TaskTimeController::class, 'pause'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.desktop.task-time.pause');
+        Route::post('/projects/{project}/tasks/{task}/task-time/stop', [TaskTimeController::class, 'stop'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.desktop.task-time.stop');
+        Route::post('/projects/{project}/tasks/{task}/task-time/switch', [TaskTimeController::class, 'switch'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.desktop.task-time.switch');
+    });
+
+Route::prefix('v1/desktop')
+    ->middleware(['auth:sanctum', 'account.eligible'])
+    ->group(function (): void {
+        Route::post('/session-handoffs', [DesktopSessionLifecycleController::class, 'issue'])->middleware(['workspace.context', 'throttle:10,1'])->name('api.v1.desktop.session-handoffs.issue');
+        Route::post('/session-pulse', [DesktopSessionLifecycleController::class, 'pulse'])->middleware('throttle:120,1')->name('api.v1.desktop.session-pulse');
     });
 
 Route::prefix('v1')
@@ -140,18 +165,80 @@ Route::prefix('v1')
         Route::post('/employees', [EmployeeProvisioningController::class, 'store'])
             ->middleware('throttle:10,1')->name('api.v1.employees.store');
 
+        Route::get('/employees/archived', [EmployeeLifecycleController::class, 'index'])
+            ->middleware('permission:employees.lifecycle.manage')->name('api.v1.employees.archived.index');
+        Route::get('/employees/archived/{employee}', [EmployeeLifecycleController::class, 'show'])
+            ->whereNumber('employee')->middleware('permission:employees.lifecycle.manage')->name('api.v1.employees.archived.show');
+        Route::post('/employees/{employee}/archive', [EmployeeLifecycleController::class, 'archive'])
+            ->whereNumber('employee')->middleware(['permission:employees.lifecycle.manage', 'throttle:5,1'])->name('api.v1.employees.archive');
+        Route::post('/employees/archived/{employee}/restore', [EmployeeLifecycleController::class, 'restore'])
+            ->whereNumber('employee')->middleware(['permission:employees.lifecycle.manage', 'throttle:5,1'])->name('api.v1.employees.archived.restore');
+        Route::post('/employees/{employee}/reactivate', [EmployeeLifecycleController::class, 'reactivate'])
+            ->whereNumber('employee')->middleware(['permission:employees.lifecycle.manage', 'throttle:5,1'])->name('api.v1.employees.reactivate');
+
         Route::get('/notifications', [NotificationController::class, 'index'])->name('api.v1.notifications.index');
         Route::get('/notifications/counts', [NotificationController::class, 'counts'])->name('api.v1.notifications.counts');
         Route::post('/notifications/{id}/read', [NotificationController::class, 'markRead'])
             ->middleware('throttle:60,1')->name('api.v1.notifications.read');
 
+        Route::get('/official-duty-requests', [OfficialDutyController::class, 'index'])
+            ->middleware('permission:official-duty.requests.manage-own')->name('api.v1.official-duty.index');
+        Route::post('/official-duty-requests', [OfficialDutyController::class, 'store'])
+            ->middleware(['permission:official-duty.requests.manage-own', 'throttle:10,1'])->name('api.v1.official-duty.store');
+        Route::post('/employees/{employee}/official-duty-requests', [OfficialDutyController::class, 'assign'])
+            ->whereNumber('employee')->middleware(['permission:official-duty.requests.assign', 'throttle:10,1'])->name('api.v1.official-duty.assign');
+        Route::get('/reporting/official-duty-requests', [OfficialDutyController::class, 'review'])
+            ->middleware('permission:official-duty.requests.decide')->name('api.v1.official-duty.review');
+        Route::post('/official-duty-requests/{duty}/decision', [OfficialDutyController::class, 'decide'])
+            ->whereNumber('duty')->middleware(['permission:official-duty.requests.decide', 'throttle:20,1'])->name('api.v1.official-duty.decide');
+        Route::post('/official-duty-requests/{duty}/cancel', [OfficialDutyController::class, 'cancel'])
+            ->whereNumber('duty')->middleware(['permission:official-duty.requests.manage-own', 'throttle:10,1'])->name('api.v1.official-duty.cancel');
+        Route::post('/official-duty-requests/{duty}/revoke', [OfficialDutyController::class, 'revoke'])
+            ->whereNumber('duty')->middleware(['permission:official-duty.requests.decide', 'throttle:20,1'])->name('api.v1.official-duty.revoke');
+        Route::patch('/official-duty-requests/{duty}', [OfficialDutyController::class, 'correct'])
+            ->whereNumber('duty')->middleware(['permission:official-duty.requests.decide', 'throttle:10,1'])->name('api.v1.official-duty.correct');
+
         Route::get('/approvals', [CentralApprovalController::class, 'index'])->name('api.v1.approvals.index');
         Route::get('/approvals/counts', [CentralApprovalController::class, 'counts'])->name('api.v1.approvals.counts');
         Route::get('/approvals/{category}/{id}', [CentralApprovalController::class, 'show'])
-            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction'])->whereNumber('id')->name('api.v1.approvals.show');
+            ->whereIn('category', ['wfh', 'official_duty', 'overtime', 'attendance_correction', 'finance_expense', 'finance_invoice', 'finance_revenue'])->whereNumber('id')->name('api.v1.approvals.show');
         Route::post('/approvals/{category}/{id}/decision', [CentralApprovalController::class, 'decide'])
-            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction'])->whereNumber('id')
+            ->whereIn('category', ['wfh', 'official_duty', 'overtime', 'attendance_correction', 'finance_expense', 'finance_invoice', 'finance_revenue'])->whereNumber('id')
             ->middleware('throttle:20,1')->name('api.v1.approvals.decide');
+
+        Route::get('/finance/reports', [ProjectFinanceController::class, 'organizationReport'])
+            ->middleware('permission:finance.organization.view')->name('api.v1.finance.reports.index');
+        Route::patch('/finance/policy/monthly-cost-basis-hours', [ProjectFinanceController::class, 'configureCostBasis'])
+            ->middleware('permission:finance.policy.manage')->name('api.v1.finance.policy.cost-basis.update');
+        Route::get('/finance/expense-categories', [ProjectFinanceController::class, 'expenseCategories'])
+            ->middleware('permission:finance.project.view')->name('api.v1.finance.expense-categories.index');
+        Route::patch('/finance/expense-categories/{category}/allocation-method', [ProjectFinanceController::class, 'updateExpenseAllocationMethod'])
+            ->whereNumber('category')->middleware('permission:finance.policy.manage')->name('api.v1.finance.expense-categories.allocation-method.update');
+        Route::post('/finance/expenses', [ProjectFinanceController::class, 'submitExpense'])
+            ->middleware(['permission:finance.expenses.submit', 'throttle:20,1'])->name('api.v1.finance.expenses.store');
+        Route::post('/finance/expenses/{expense}/documents', [ProjectFinanceController::class, 'uploadExpenseDocument'])
+            ->whereNumber('expense')->middleware(['permission:finance.expenses.submit', 'throttle:10,1'])->name('api.v1.finance.expenses.documents.store');
+        Route::get('/finance/expenses/{expense}/documents/{document}', [ProjectFinanceController::class, 'downloadExpenseDocument'])
+            ->whereNumber('expense')->whereNumber('document')->middleware('permission:finance.project.view')->name('api.v1.finance.expenses.documents.show');
+        Route::post('/finance/expenses/{expense}/allocations', [ProjectFinanceController::class, 'allocateExpense'])
+            ->whereNumber('expense')->middleware('permission:finance.expense-allocations.manage')->name('api.v1.finance.expenses.allocations.store');
+
+        Route::get('/projects/{project}/finance', [ProjectFinanceController::class, 'report'])
+            ->whereNumber('project')->middleware('permission:finance.project.view')->name('api.v1.projects.finance.show');
+        Route::patch('/projects/{project}/finance/budget', [ProjectFinanceController::class, 'updateBudget'])
+            ->whereNumber('project')->middleware('permission:finance.revenue.manage')->name('api.v1.projects.finance.budget.update');
+        Route::post('/projects/{project}/finance/revenue-records', [ProjectFinanceController::class, 'submitRevenue'])
+            ->whereNumber('project')->middleware(['permission:finance.revenue.manage', 'throttle:20,1'])->name('api.v1.projects.finance.revenue.store');
+        Route::post('/projects/{project}/finance/revenue-records/{record}/reversal', [ProjectFinanceController::class, 'reverseRevenue'])
+            ->whereNumber('project')->whereNumber('record')->middleware(['permission:finance.revenue.manage', 'throttle:10,1'])->name('api.v1.projects.finance.revenue.reverse');
+        Route::post('/projects/{project}/finance/invoices', [ProjectFinanceController::class, 'submitInvoice'])
+            ->whereNumber('project')->middleware(['permission:finance.invoices.manage', 'throttle:20,1'])->name('api.v1.projects.finance.invoices.store');
+        Route::post('/projects/{project}/finance/invoices/{invoice}/payments', [ProjectFinanceController::class, 'recordPayment'])
+            ->whereNumber('project')->whereNumber('invoice')->middleware(['permission:finance.revenue.manage', 'throttle:30,1'])->name('api.v1.projects.finance.invoice-payments.store');
+        Route::post('/projects/{project}/finance/invoices/{invoice}/payments/{payment}/reversal', [ProjectFinanceController::class, 'reversePayment'])
+            ->whereNumber('project')->whereNumber('invoice')->whereNumber('payment')->middleware(['permission:finance.revenue.manage', 'throttle:10,1'])->name('api.v1.projects.finance.invoice-payments.reverse');
+        Route::post('/projects/{project}/finance/employee-cost-allocations', [ProjectFinanceController::class, 'allocateEmployeeCosts'])
+            ->whereNumber('project')->middleware(['permission:finance.employee-costs.manage', 'throttle:10,1'])->name('api.v1.projects.finance.employee-costs.allocate');
 
         Route::get('/employees/{employee}/office-assignments', [EmployeeOfficeAssignmentController::class, 'index'])
             ->whereNumber('employee')->name('api.v1.employees.office-assignments.index');
@@ -198,8 +285,28 @@ Route::prefix('v1')
             ->whereNumber('employee')->middleware('throttle:5,1')->name('api.v1.attendance.employees.activity-export');
         Route::get('/attendance/me/days/{date}/work-summary', [AttendanceWorkSummaryController::class, 'own'])
             ->name('api.v1.attendance.me.work-summary');
+        Route::get('/attendance/me/work-sessions/{session}/work-summary', [AttendanceWorkSummaryController::class, 'ownSession'])
+            ->whereNumber('session')->name('api.v1.attendance.me.session-work-summary');
+        Route::put('/attendance/me/work-sessions/{session}/work-summary', [AttendanceWorkSummaryController::class, 'saveSession'])
+            ->whereNumber('session')->middleware('throttle:20,1')->name('api.v1.attendance.me.session-work-summary.save');
+        Route::post('/attendance/me/work-sessions/{session}/work-summary/submit', [AttendanceWorkSummaryController::class, 'submitSession'])
+            ->whereNumber('session')->middleware('throttle:10,1')->name('api.v1.attendance.me.session-work-summary.submit');
         Route::post('/attendance/me/days/{date}/work-summary', [AttendanceWorkSummaryController::class, 'submit'])
             ->middleware('throttle:10,1')->name('api.v1.attendance.me.work-summary.submit');
+        Route::get('/attendance/me/task-time/current', [TaskTimeController::class, 'current'])
+            ->name('api.v1.attendance.me.task-time.current');
+        Route::get('/attendance/me/task-time/days/{date}', [TaskTimeController::class, 'day'])
+            ->where('date', '\\d{4}-\\d{2}-\\d{2}')->name('api.v1.attendance.me.task-time.day');
+        Route::post('/projects/{project}/tasks/{task}/task-time/start', [TaskTimeController::class, 'start'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.task-time.start');
+        Route::post('/projects/{project}/tasks/{task}/task-time/resume', [TaskTimeController::class, 'resume'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.task-time.resume');
+        Route::post('/projects/{project}/tasks/{task}/task-time/pause', [TaskTimeController::class, 'pause'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.task-time.pause');
+        Route::post('/projects/{project}/tasks/{task}/task-time/stop', [TaskTimeController::class, 'stop'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.task-time.stop');
+        Route::post('/projects/{project}/tasks/{task}/task-time/switch', [TaskTimeController::class, 'switch'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.task-time.switch');
         Route::get('/attendance/employees/{employee}/days/{date}/work-summary', [AttendanceWorkSummaryController::class, 'employee'])
             ->whereNumber('employee')->name('api.v1.attendance.employees.work-summary');
 

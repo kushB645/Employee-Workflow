@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Validation\ValidationException;
 
 #[Fillable(['attendance_day_id', 'employee_id', 'session_number', 'check_in_at_utc', 'check_in_source', 'check_in_punch_id', 'check_out_at_utc', 'check_out_source', 'check_out_punch_id', 'work_mode', 'office_id'])]
@@ -95,5 +96,10 @@ class AttendanceSession extends Model
     public function workModeIntervals(): HasMany
     {
         return $this->hasMany(AttendanceWorkModeInterval::class);
+    }
+
+    public function workSummary(): HasOne
+    {
+        return $this->hasOne(AttendanceSessionWorkSummary::class);
     }
 }

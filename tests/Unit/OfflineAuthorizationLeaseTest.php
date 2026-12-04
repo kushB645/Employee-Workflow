@@ -23,6 +23,7 @@ class OfflineAuthorizationLeaseTest extends TestCase
         $lease = $signer->issue([
             'device_id' => 3,
             'employee_id' => 11,
+            'system_access_session_id' => 13,
             'attendance_session_id' => 17,
             'attendance_day_id' => 19,
             'work_mode_interval_id' => 23,
