@@ -233,6 +233,7 @@ class RbacFoundationTest extends TestCase
             'salary.records.manage',
             'salary.records.view.all',
             'salary.records.view.own',
+            'system.configuration.manage',
             'tcr.manage.own',
             'tcr.review.direct',
             'tcr.review.team',
@@ -243,7 +244,11 @@ class RbacFoundationTest extends TestCase
         sort($expectedPermissions, SORT_STRING);
         $this->assertSame($expectedPermissions, $permissions);
         $this->assertSame(0, DB::table('model_has_roles')->count());
-        $this->assertSame(360, DB::table('role_has_permissions')->count());
+        $this->assertSame(361, DB::table('role_has_permissions')->count());
+        $this->assertTrue(Role::findByName('Admin', 'web')->hasPermissionTo('system.configuration.manage'));
+        foreach (['Employee', 'Team Leader', 'Manager', 'HR'] as $roleName) {
+            $this->assertFalse(Role::findByName($roleName, 'web')->hasPermissionTo('system.configuration.manage'));
+        }
         $this->assertTrue(Role::findByName('Manager', 'web')->hasPermissionTo('official-duty.requests.assign'));
         $this->assertTrue(Role::findByName('Team Leader', 'web')->hasPermissionTo('official-duty.requests.decide'));
         $this->assertFalse(Role::findByName('HR', 'web')->hasPermissionTo('official-duty.requests.decide'));

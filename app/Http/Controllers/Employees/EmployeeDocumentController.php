@@ -13,6 +13,17 @@ use Illuminate\Validation\ValidationException;
 
 class EmployeeDocumentController extends Controller
 {
+    public function onboardingInventory(Request $request, EmployeeDocumentService $service)
+    {
+        $data = $request->validate(['per_page' => ['sometimes', 'integer', 'min:1', 'max:100']]);
+        $page = $service->onboardingInventory($request->user(), (int) ($data['per_page'] ?? 30));
+
+        return response()->json([
+            'data' => $page->items(),
+            'meta' => ['current_page' => $page->currentPage(), 'last_page' => $page->lastPage(), 'total' => $page->total()],
+        ])->header('Cache-Control', 'private, no-store');
+    }
+
     public function reviewQueue(Request $request, EmployeeDocumentService $service)
     {
         $data = $request->validate(['per_page' => ['sometimes', 'integer', 'min:1', 'max:100']]);

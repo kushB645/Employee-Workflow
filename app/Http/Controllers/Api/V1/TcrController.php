@@ -42,6 +42,13 @@ class TcrController extends Controller
         return response()->json(['data' => $drafts->save($this->actor($request), $workDate, $data['entries'])]);
     }
 
+    public function prepare(Request $request, string $workDate, TcrDraftService $drafts): JsonResponse
+    {
+        validator(['work_date' => $workDate], ['work_date' => ['required', 'date_format:Y-m-d']])->validate();
+
+        return response()->json(['data' => $drafts->prepareFromEvidence($this->actor($request), $workDate)]);
+    }
+
     public function history(Request $request, TcrDraftService $drafts): JsonResponse
     {
         $data = $request->validate([

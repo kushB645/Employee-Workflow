@@ -1,0 +1,489 @@
+import { useEffect, useMemo, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link, NavLink, Route, Routes, useNavigate } from 'react-router-dom';
+import {
+  activateInvitation, ApiError, api, currentUser, issueDesktopHandoff, logout, onboardingStatus,
+  requestPasswordReset, resetPassword, safeDesktopLaunchUrl, safeDesktopShutdownUrl, signIn,
+  switchWorkspace, verifyMfa, type AuthenticationResponse, type CurrentUser, type DesktopHandoff,
+} from './api';
+import { captureLoginLocation, LocationCaptureError } from './auth';
+import { OnboardingWorkflow } from './OnboardingWorkflow';
+import { onboardingDashboardAllowed } from './onboarding';
+import { backgrounds, defaultTheme, glass, loadTheme, saveTheme, type ThemeChoice } from './theme';
+import { roleFromWorkspace, type Role } from './workspace';
+
+type NavItem = { label: string; path: string; icon: string; endpoint?: string };
+
+const navigation: Record<Role, NavItem[]> = {
+  Employee: [
+    { label: 'Dashboard', path: '/', icon: '⌂' }, { label: 'Attendance', path: '/attendance', icon: '▦' },
+    { label: 'Tasks', path: '/tasks', icon: '◇' }, { label: 'Meetings', path: '/meetings', icon: '♧' },
+    { label: 'Leave', path: '/leave', icon: '◒' }, { label: 'Overtime', path: '/overtime', icon: '◷' },
+    { label: 'On Duty', path: '/on-duty', icon: '▣' }, { label: 'Work Summary', path: '/work-summary', icon: '▥' },
+    { label: 'TCR', path: '/tcr', icon: '▤' }, { label: 'Notifications', path: '/notifications', icon: '♢', endpoint: '/api/v1/notifications' },
+    { label: 'Policies', path: '/policies', icon: '▧' },
+  ],
+  'Team Leader': [
+    { label: 'Dashboard', path: '/', icon: '⌂' }, { label: 'My Team', path: '/team', icon: '♧' },
+    { label: 'Assignments', path: '/assignments', icon: '▣' }, { label: 'Attendance', path: '/attendance', icon: '▦' },
+    { label: 'Tasks', path: '/tasks', icon: '◇' }, { label: 'Work Summaries', path: '/work-summary', icon: '▥' },
+    { label: 'TCR Review', path: '/tcr', icon: '▤' }, { label: 'Approvals', path: '/approvals', icon: '✓', endpoint: '/api/v1/approvals' },
+    { label: 'Meetings', path: '/meetings', icon: '♧' }, { label: 'Performance', path: '/performance', icon: '◈' },
+  ],
+  Manager: [
+    { label: 'Dashboard', path: '/', icon: '⌂' }, { label: 'My Team', path: '/team', icon: '♧' },
+    { label: 'Projects', path: '/projects', icon: '▣' }, { label: 'Tasks', path: '/tasks', icon: '◇' },
+    { label: 'Attendance', path: '/attendance', icon: '▦' }, { label: 'Work Summaries', path: '/work-summary', icon: '▥' },
+    { label: 'Finance', path: '/finance', icon: '◉' }, { label: 'Approvals', path: '/approvals', icon: '✓', endpoint: '/api/v1/approvals' },
+    { label: 'Leave', path: '/leave', icon: '◒' }, { label: 'Meetings', path: '/meetings', icon: '♧' },
+    { label: 'Performance', path: '/performance', icon: '◈' },
+  ],
+  HR: [
+    { label: 'Dashboard', path: '/', icon: '⌂' }, { label: 'Employees', path: '/employees', icon: '♧' },
+    { label: 'Onboarding', path: '/onboarding', icon: '⊕' }, { label: 'Attendance & TCR', path: '/attendance', icon: '▦' },
+    { label: 'Leave Management', path: '/leave', icon: '◒' }, { label: 'Performance', path: '/performance', icon: '◈' },
+    { label: 'Salary & Incentives', path: '/salary', icon: '◉' }, { label: 'Assets', path: '/assets', icon: '▣' },
+    { label: 'Employee Exit', path: '/exit', icon: '↗' }, { label: 'Bulk Import', path: '/import', icon: '⇧' },
+    { label: 'Directory', path: '/directory', icon: '▧' }, { label: 'Policies', path: '/policies', icon: '▥' },
+    { label: 'Reports', path: '/reports', icon: '▤' },
+  ],
+  Admin: [
+    { label: 'Dashboard', path: '/', icon: '⌂' }, { label: 'Employees', path: '/employees', icon: '♧' },
+    { label: 'Organization', path: '/organization', icon: '▣' }, { label: 'Offices', path: '/offices', icon: '▥' },
+    { label: 'Devices', path: '/devices', icon: '▤' }, { label: 'Permissions', path: '/permissions', icon: '◇' },
+    { label: 'Reports', path: '/reports', icon: '◈' }, { label: 'Settings', path: '/settings', icon: '⚙' },
+  ],
+};
+
+function themeStyles(theme: ThemeChoice): CSSProperties {
+  const b = backgrounds[theme.background] ?? backgrounds[defaultTheme.background];
+  const g = glass[theme.glass] ?? glass[defaultTheme.glass];
+  return {
+    '--b1': b.base, '--b2': b.wash, '--gl': b.glow, '--a': b.accent, '--sb': b.sidebar,
+    '--cd': g.card, '--pn': g.panel, '--ink': g.ink, '--mu': g.muted, '--ln': g.line,
+  } as CSSProperties;
+}
+
+function Card({ title, children, className = '' }: { title: string; children: ReactNode; className?: string }) {
+  return <section className={`glass-card ${className}`}><h2>{title}</h2>{children}</section>;
+}
+
+function Empty({ label }: { label: string }) {
+  return <div className="empty-state"><span aria-hidden="true">◌</span><p>{label}</p></div>;
+}
+
+function Metric({ title, value, detail, tone }: { title: string; value: string; detail: string; tone?: string }) {
+  return <div className="metric" style={{ '--metric-tone': tone ?? 'var(--a)' } as CSSProperties}>
+    <div className="metric-symbol" aria-hidden="true">↗</div><span>{title}</span><strong>{value}</strong><small>{detail}</small>
+  </div>;
+}
+
+function LiveNotifications({ unread, unavailable }: { unread?: number; unavailable?: boolean }) {
+  return <Metric title="Unread notifications" value={unread === undefined ? 'Unavailable' : String(unread)}
+    detail={unavailable ? 'Could not load notifications' : 'From your current workspace'} tone="#a977df" />;
+}
+
+function Dashboard({ user, role, unread, unavailable }: { user: CurrentUser; role: Role; unread?: number; unavailable?: boolean }) {
+  const employee = user.employee;
+  const name = user.name.split(' ')[0];
+  if (role === 'Employee') return <>
+    <div className="hero employee-hero"><div><div className="hero-kicker">Employee workspace</div><h1>Good morning, <span>{name}</span></h1>
+      <p>{employee?.designation ?? 'Your workday'}{employee?.department ? ` · ${employee.department}` : ''}</p></div>
+      <div className="hero-date">{new Intl.DateTimeFormat('en-IN', { dateStyle: 'full' }).format(new Date())}</div></div>
+      <div className="metrics four"><Metric title="Attendance" value="—" detail="Live summary not available" /><Metric title="Active task" value="—" detail="Task integration pending" />
+      <Metric title="Work today" value="—" detail="No inferred hours" /><LiveNotifications unread={unread} unavailable={unavailable} /></div>
+    <div className="dashboard-grid employee-grid"><Card title="Today's work"><Empty label="Start a work session from the attendance workflow when available." /></Card>
+      <Card title="Work activity"><Empty label="Desktop activity appears here after the authorized device integration." /></Card>
+      <Card title="Attendance & breaks"><Empty label="No attendance summary loaded." /></Card>
+      <Card title="My tasks"><Empty label="Task assignments will be connected to the authoritative project service." /></Card></div>
+  </>;
+  if (role === 'Team Leader') return <>
+    <div className="hero leader-hero"><div className="hero-kicker">Team Lead Dashboard</div><h1>Good morning, <span>{name}</span></h1><p>Manage your team's work, attendance and performance.</p></div>
+    <div className="metrics four"><Metric title="Team members present" value="—" detail="Scoped attendance pending" tone="#27b2a0" />
+      <Metric title="Active assignments" value="—" detail="Live summary pending" tone="#7cb9ef" /><Metric title="TCRs awaiting review" value="—" detail="K05 integration pending" tone="#e8ab5c" />
+      <Metric title="Pending approvals" value="—" detail="Review queue available" tone="#d78a93" /></div>
+    <div className="dashboard-grid leader-grid"><Card title="Team attendance (today)"><Empty label="Scoped attendance records will appear here." /></Card>
+      <Card title="Team workload"><Empty label="No live team workload aggregation available." /></Card><Card title="Assignment progress"><Empty label="No live assignment summary available." /></Card>
+      <Card title="Team activity"><Empty label="Activity is evidence, not a productivity score." /></Card></div>
+  </>;
+  if (role === 'Manager') return <>
+    <div className="hero manager-hero"><div><div className="hero-kicker">Manager workspace</div><h1>Good morning, <span>{name}</span></h1><p>Your team, projects and workforce overview.</p></div></div>
+    <div className="metrics four"><Metric title="Team attendance" value="—" detail="Scoped report pending" /><Metric title="Active projects" value="—" detail="Live summary pending" />
+      <Metric title="Overdue tasks" value="—" detail="Live summary pending" /><Metric title="Pending approvals" value="—" detail="Open review queue" /></div>
+    <div className="dashboard-grid manager-grid"><Card title="Projects overview"><Empty label="Project data will load from the authorized K04 contract." /></Card>
+      <Card title="My team"><Empty label="Only assigned reporting relationships may appear here." /></Card><Card title="Team workload"><Empty label="No scoped duration aggregation available." /></Card>
+      <Card title="TCR status"><Empty label="K05 approval integration pending." /></Card></div>
+  </>;
+  if (role === 'HR') return <>
+    <div className="hero hr-hero"><div><div className="hero-kicker">Human resources</div><h1><span>HR</span> Dashboard</h1><p>Manage people, policies and workforce operations.</p></div><div className="hero-illustration" aria-hidden="true">▥</div></div>
+    <div className="metrics five"><Metric title="Total employees" value="—" detail="Directory summary pending" tone="#a977df" />
+      <Metric title="Active employees" value="—" detail="Live summary pending" /><Metric title="Onboarding" value="—" detail="Review queue available" tone="#d8a843" />
+      <Metric title="On leave today" value="—" detail="Live summary pending" tone="#cc6a9c" /><LiveNotifications unread={unread} unavailable={unavailable} /></div>
+    <div className="dashboard-grid hr-grid"><Card title="Workforce overview"><Empty label="No live workforce aggregation available." /></Card>
+      <Card title="Attendance & leave trend"><Empty label="A scoped trend API is required for this chart." /></Card><Card title="Recent activity"><Empty label="No live activity feed available." /></Card>
+      <Card title="Pending approvals"><Empty label="Open the approvals workflow for live requests." /></Card></div>
+  </>;
+  return <>
+    <div className="hero admin-hero"><div><div className="hero-kicker">Administration</div><h1>Good morning, <span>{name}</span></h1><p>Organization control and security overview.</p></div></div>
+      <div className="metrics four"><Metric title="Employees" value="—" detail="Live summary pending" /><Metric title="Offices" value="—" detail="Live summary pending" />
+      <Metric title="Devices" value="—" detail="Live summary pending" /><LiveNotifications unread={unread} unavailable={unavailable} /></div>
+    <div className="dashboard-grid admin-grid"><Card title="Organization"><Empty label="Organization management is available through authorized APIs." /></Card>
+      <Card title="Security & approvals"><Empty label="No organization-wide dashboard aggregation available." /></Card>
+      <Card title="Automation control"><Empty label="Automation configuration integration pending." /></Card>
+      <Card title="Reports"><Empty label="Only permission-scoped reporting will be shown." /></Card></div>
+  </>;
+}
+
+function ResourcePage({ item }: { item: NavItem }) {
+  const query = useQuery({ queryKey: ['resource', item.endpoint], enabled: Boolean(item.endpoint), queryFn: () => api<{ data: unknown[] }>(item.endpoint!) });
+  return <div className="resource-page"><div className="hero compact"><div><div className="hero-kicker">Workspace</div><h1>{item.label}</h1></div></div>
+    <Card title={item.label}>{!item.endpoint ? <Empty label="This module's frontend integration is pending. No action has been simulated." />
+      : query.isPending ? <p className="status">Loading authorized records…</p>
+        : query.isError ? <p role="alert" className="status error">{query.error instanceof ApiError && query.error.status === 403 ? 'This workspace is not authorized for this page.' : 'Records could not be loaded.'}</p>
+          : !Array.isArray(query.data.data) || query.data.data.length === 0 ? <Empty label="No records available for this workspace." />
+            : <ul className="record-list">{query.data.data.map((record, index) => {
+              const row = record as Record<string, unknown>;
+              return <li key={String(row.id ?? index)}><strong>{String(row.title ?? row.category ?? 'Record')}</strong><small>{String(row.created_at ?? '')}</small></li>;
+            })}</ul>}</Card></div>;
+}
+
+function AuthPanel({ title, description, children }: { title: string; description: string; children: ReactNode }) {
+  return <div className="login-page"><section className="login-panel"><div className="brand-mark">E</div><h1>{title}</h1><p>{description}</p>{children}</section></div>;
+}
+
+function describeLocationFailure(reason: string): string {
+  const messages: Record<string, string> = {
+    denied: 'Browser location permission was denied. Allow location access for onsite sign-in.',
+    unavailable: 'Your device could not determine a location. Check location services and try again.',
+    timeout: 'Location lookup timed out. Move to a place with a clearer signal and retry.',
+    unsupported: 'This browser does not provide location. Use a supported browser or contact your administrator.',
+    invalid: 'The browser returned unusable location data. Try again with precise location enabled.',
+  };
+  return messages[reason] ?? 'Location could not be captured.';
+}
+
+function describeAuthFailure(error: unknown): string {
+  if (!(error instanceof ApiError)) return 'Connection failed. Check the server and try again.';
+  if (error.code === 'location_required') return 'Location is required for this sign-in. Allow precise location and retry. Any WFH exemption is checked by the server.';
+  if (error.code === 'location_invalid') return 'The server could not verify this location. Enable precise location, try within your assigned office, or contact an administrator. WFH eligibility is checked only by the server.';
+  if (error.code === 'mfa_challenge_expired' || error.code === 'mfa_challenge_invalid') return 'This MFA challenge expired. Sign in again to receive a new challenge.';
+  if (error.status === 419) return 'The secure session expired. Reload the page and try again.';
+  if (error.status >= 500) return 'Authentication is temporarily unavailable. Try again later.';
+  return error.message;
+}
+
+function queryCredential(name: string): string {
+  return typeof window === 'undefined' ? '' : new URL(window.location.href).searchParams.get(name) ?? '';
+}
+
+function removeCredentialQuery(): void {
+  const url = new URL(window.location.href);
+  if (url.searchParams.has('token') || url.searchParams.has('email')) {
+    window.history.replaceState(window.history.state, '', url.pathname);
+  }
+}
+
+function Login({ onSuccess, expiredMessage, shutdownUrl }: { onSuccess: (response: AuthenticationResponse) => Promise<void>; expiredMessage?: string; shutdownUrl?: string }) {
+  const [identity, setIdentity] = useState(''); const [password, setPassword] = useState('');
+  const [code, setCode] = useState(''); const [recoveryCode, setRecoveryCode] = useState('');
+  const [proofType, setProofType] = useState<'code' | 'recovery_code'>('code');
+  const [challenge, setChallenge] = useState<string | null>(null);
+  const [error, setError] = useState(''); const [locationNote, setLocationNote] = useState(''); const [working, setWorking] = useState(false);
+  async function submit(event: FormEvent) {
+    event.preventDefault(); setWorking(true); setError('');
+    try {
+      if (challenge) {
+        const proof = proofType === 'code' ? { code } : { recovery_code: recoveryCode };
+        await onSuccess(await verifyMfa(challenge, proof));
+      } else {
+        let location;
+        try {
+          location = await captureLoginLocation();
+          setLocationNote('Location captured. The server verifies the office boundary and any approved exemption.');
+        } catch (failure) {
+          const reason = failure instanceof LocationCaptureError ? failure.reason : 'unavailable';
+          setLocationNote(`${describeLocationFailure(reason)} The server will decide whether locationless sign-in is currently authorized.`);
+        }
+        const result = await signIn(identity.trim(), password, location);
+        if (result.code === 'mfa_required' && result.challenge_id) {
+          setChallenge(result.challenge_id); setPassword(''); setCode(''); setRecoveryCode(''); setLocationNote(''); return;
+        }
+        await onSuccess(result);
+      }
+    } catch (failure) {
+      setError(describeAuthFailure(failure));
+      if (failure instanceof ApiError && (failure.code === 'mfa_challenge_expired' || failure.code === 'mfa_challenge_invalid')) {
+        setChallenge(null); setPassword(''); setCode(''); setRecoveryCode('');
+      }
+    } finally { setWorking(false); }
+  }
+  return <AuthPanel title={challenge ? 'Verify your identity' : 'Welcome to EEV'}
+    description={challenge ? 'Complete the second factor to finish signing in.' : 'Use your official email or employee ID. Location and account eligibility are verified by the server.'}>
+    {expiredMessage && <p className="auth-notice" role="status">{expiredMessage}</p>}
+    <form className="auth-form" onSubmit={submit}>
+      {!challenge ? <>
+        <label htmlFor="identity">Official email or employee ID</label>
+        <input id="identity" value={identity} onChange={(event) => setIdentity(event.target.value)} autoComplete="username" required />
+        <label htmlFor="password">Password</label>
+        <input id="password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" required />
+      </> : <>
+        <div className="auth-choice" role="group" aria-label="MFA method">
+          <button type="button" aria-pressed={proofType === 'code'} onClick={() => setProofType('code')}>Authenticator</button>
+          <button type="button" aria-pressed={proofType === 'recovery_code'} onClick={() => setProofType('recovery_code')}>Recovery code</button>
+        </div>
+        {proofType === 'code' ? <>
+          <label htmlFor="mfa-code">6-digit authenticator code</label>
+          <input id="mfa-code" value={code} onChange={(event) => setCode(event.target.value)} inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" required />
+        </> : <>
+          <label htmlFor="recovery-code">One-time recovery code</label>
+          <input id="recovery-code" value={recoveryCode} onChange={(event) => setRecoveryCode(event.target.value)} autoComplete="off" required />
+        </>}
+      </>}
+      {locationNote && !challenge && <p className="auth-notice" role="status">{locationNote}</p>}
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <button className="primary-button" disabled={working}>{working ? 'Checking…' : challenge ? 'Verify and sign in' : 'Sign in'}</button>
+    </form>
+    {shutdownUrl && <a className="desktop-launch" href={shutdownUrl}>Notify the desktop companion to close</a>}
+    {challenge ? <button type="button" className="text-button" onClick={() => { setChallenge(null); setCode(''); setRecoveryCode(''); setError(''); }}>Start again</button>
+      : <div className="auth-links"><Link to="/activate-invitation">Activate an invitation</Link><Link to="/forgot-password">Forgot password?</Link></div>}
+  </AuthPanel>;
+}
+
+function InvitationActivation() {
+  const navigate = useNavigate(); const [token, setToken] = useState(queryCredential('token'));
+  const [password, setPassword] = useState(''); const [confirmation, setConfirmation] = useState('');
+  const [error, setError] = useState(''); const [complete, setComplete] = useState(false); const [working, setWorking] = useState(false);
+  useEffect(removeCredentialQuery, []);
+  async function submit(event: FormEvent) {
+    event.preventDefault(); setWorking(true); setError('');
+    try { await activateInvitation(token.trim(), password, confirmation); setComplete(true); setPassword(''); setConfirmation(''); }
+    catch (failure) { setError(failure instanceof ApiError && failure.status >= 500 ? 'Activation is temporarily unavailable. Try again later.' : failure instanceof ApiError ? failure.message : 'Activation could not be completed.'); }
+    finally { setWorking(false); }
+  }
+  if (complete) return <AuthPanel title="Account activated" description="Your invitation was accepted. Sign in using your official email or employee ID.">
+    <button className="primary-button" onClick={() => navigate('/', { replace: true })}>Go to sign in</button></AuthPanel>;
+  return <AuthPanel title="Create your password" description="Use the single-use invitation link sent to your official email.">
+    <form className="auth-form" onSubmit={submit}>
+      <label htmlFor="invite-token">Invitation token</label><input id="invite-token" value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" spellCheck={false} required />
+      <label htmlFor="new-password">New password</label><input id="new-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password" minLength={12} required />
+      <label htmlFor="confirm-password">Confirm password</label><input id="confirm-password" type="password" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="new-password" minLength={12} required />
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <button className="primary-button" disabled={working}>{working ? 'Activating…' : 'Activate account'}</button>
+    </form><Link to="/">Back to sign in</Link>
+  </AuthPanel>;
+}
+
+function PasswordRecovery({ reset = false }: { reset?: boolean }) {
+  const navigate = useNavigate(); const [email, setEmail] = useState(queryCredential('email')); const [token, setToken] = useState(queryCredential('token'));
+  const [password, setPassword] = useState(''); const [confirmation, setConfirmation] = useState('');
+  const [error, setError] = useState(''); const [complete, setComplete] = useState(false); const [working, setWorking] = useState(false);
+  useEffect(removeCredentialQuery, []);
+  async function submit(event: FormEvent) {
+    event.preventDefault(); setWorking(true); setError('');
+    try {
+      if (reset) { await resetPassword(email.trim(), token.trim(), password, confirmation); setPassword(''); setConfirmation(''); }
+      else await requestPasswordReset(email.trim());
+      setComplete(true);
+    } catch (failure) {
+      setError(failure instanceof ApiError && failure.status === 503 ? 'Password recovery is not configured right now. Contact HR or your administrator.'
+        : failure instanceof ApiError ? failure.message : 'The request could not be completed.');
+    } finally { setWorking(false); }
+  }
+  if (complete) return <AuthPanel title={reset ? 'Password updated' : 'Check your email'} description={reset ? 'Your password was updated. Any previous sessions and access tokens have been revoked.' : 'If the account is eligible, a recovery email will be sent.'}>
+    <button className="primary-button" onClick={() => navigate('/', { replace: true })}>Return to sign in</button></AuthPanel>;
+  return <AuthPanel title={reset ? 'Reset your password' : 'Recover your password'} description={reset ? 'Use the valid recovery link and choose a strong password.' : 'Enter your official email. The server does not reveal whether an account exists.'}>
+    <form className="auth-form" onSubmit={submit}>
+      <label htmlFor="recovery-email">Official email</label><input id="recovery-email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required />
+      {reset && <>
+        <label htmlFor="reset-token">Recovery token</label><input id="reset-token" value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" spellCheck={false} required />
+        <label htmlFor="reset-password">New password</label><input id="reset-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password" minLength={12} required />
+        <label htmlFor="reset-confirmation">Confirm password</label><input id="reset-confirmation" type="password" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="new-password" minLength={12} required />
+      </>}
+      {error && <p className="form-error" role="alert">{error}</p>}
+      <button className="primary-button" disabled={working}>{working ? 'Submitting…' : reset ? 'Update password' : 'Send recovery link'}</button>
+    </form><Link to="/">Back to sign in</Link>
+  </AuthPanel>;
+}
+
+function PublicAuthentication({ onAuthenticated, expiredMessage, shutdownUrl }: { onAuthenticated: (response: AuthenticationResponse) => Promise<void>; expiredMessage?: string; shutdownUrl?: string | null }) {
+  return <Routes>
+    <Route path="/activate-invitation" element={<InvitationActivation />} />
+    <Route path="/forgot-password" element={<PasswordRecovery />} />
+    <Route path="/reset-password" element={<PasswordRecovery reset />} />
+    <Route path="*" element={<Login onSuccess={onAuthenticated} expiredMessage={expiredMessage} shutdownUrl={shutdownUrl ?? undefined} />} />
+  </Routes>;
+}
+
+function WorkspaceSelection({ user, onSelect, busy }: { user: CurrentUser; onSelect: (workspaceId: number) => void; busy: boolean }) {
+  const [workspaceId, setWorkspaceId] = useState(String(user.workspaces[0]?.id ?? ''));
+  return <AuthPanel title="Choose a workspace" description="Only roles returned by the server are available for this account.">
+    {user.workspaces.length === 0 ? <p className="form-error" role="alert">No authorized workspace is available. Contact an administrator.</p> : <>
+      <label htmlFor="workspace-choice">Workspace</label><select id="workspace-choice" value={workspaceId} onChange={(event) => setWorkspaceId(event.target.value)}>
+        {user.workspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
+      </select><button className="primary-button" disabled={busy || !workspaceId} onClick={() => onSelect(Number(workspaceId))}>{busy ? 'Switching…' : 'Continue'}</button>
+    </>}
+  </AuthPanel>;
+}
+
+function DesktopHandoffNotice({ handoff, onRefresh, refreshing }: { handoff: DesktopHandoff | null; onRefresh: (deviceId?: number) => void; refreshing: boolean }) {
+  const [deviceId, setDeviceId] = useState('');
+  if (!handoff) return null;
+  const launchUrl = safeDesktopLaunchUrl(handoff.launch_url);
+  let message = 'Desktop status could not be confirmed. You can continue in the browser.';
+  if (handoff.status === 'not_paired') message = 'No active desktop device is paired. Browser sign-in remains available; ask an authorized administrator to pair a device.';
+  if (handoff.status === 'device_selection_required') message = 'Choose one of your paired devices to prepare a one-time desktop handoff.';
+  if (handoff.status === 'launch_ready') message = launchUrl ? 'A short-lived desktop handoff is ready. It is not a connection confirmation.' : 'The server returned an invalid desktop handoff. Request a fresh one or continue in the browser.';
+  if (handoff.status === 'unavailable') message = 'Desktop handoff is unavailable. Browser access remains active.';
+  return <section className="desktop-handoff" aria-label="Desktop companion status">
+    <div><strong>Desktop companion</strong><p role="status">{message}</p></div>
+    {handoff.status === 'device_selection_required' && <div className="desktop-actions">
+      <select aria-label="Paired desktop device" value={deviceId} onChange={(event) => setDeviceId(event.target.value)}>
+        <option value="">Select device</option>{handoff.devices?.map((device) => <option value={device.id} key={device.id}>{device.name}</option>)}
+      </select><button type="button" disabled={refreshing || !deviceId} onClick={() => onRefresh(Number(deviceId))}>Prepare handoff</button>
+    </div>}
+    {launchUrl && <a className="desktop-launch" href={launchUrl}>Open desktop companion</a>}
+    {handoff.status !== 'device_selection_required' && <button type="button" className="text-button" disabled={refreshing} onClick={() => onRefresh()}>{refreshing ? 'Checking…' : 'Check desktop availability'}</button>}
+    {handoff.status === 'launch_ready' && <small>If Windows has no registered companion, nothing is claimed as connected; continue in the browser or contact IT.</small>}
+  </section>;
+}
+
+export function App() {
+  const queryClient = useQueryClient(); const navigate = useNavigate();
+  const [theme, setTheme] = useState<ThemeChoice>(loadTheme); const [themeOpen, setThemeOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false); const [switchError, setSwitchError] = useState('');
+  const [logoutError, setLogoutError] = useState(''); const [authNotice, setAuthNotice] = useState('');
+  const [desktopHandoff, setDesktopHandoff] = useState<DesktopHandoff | null>(null);
+  const [desktopShutdownUrl, setDesktopShutdownUrl] = useState<string | null>(null);
+  const userQuery = useQuery({ queryKey: ['me'], queryFn: currentUser, staleTime: 0 });
+  const user = userQuery.data; const workspace = user?.active_workspace ?? null;
+  const role = roleFromWorkspace(workspace); const items = role ? navigation[role] : [];
+  const onboardingQuery = useQuery({ queryKey: ['onboarding'], queryFn: onboardingStatus, enabled: Boolean(user), staleTime: 0 });
+  const onboardingAllowed = onboardingDashboardAllowed(onboardingQuery.data?.stage ?? '');
+  const accessQuery = useQuery({
+    queryKey: ['portal-access', user?.id, workspace?.id],
+    queryFn: () => api<{ data: { unread: number } }>('/api/v1/notifications/counts'),
+    enabled: Boolean(user && role && onboardingAllowed), staleTime: 0,
+  });
+  const style = useMemo(() => themeStyles(theme), [theme]);
+  useEffect(() => { saveTheme(theme); }, [theme]);
+  useEffect(() => {
+    const expired = () => {
+      const hadVerifiedSession = Boolean(queryClient.getQueryData(['me']));
+      if (!hadVerifiedSession) return;
+      queryClient.clear(); setDesktopHandoff(null);
+      setAuthNotice((current) => current || 'Your session expired or access was revoked. Sign in again to continue.');
+    };
+    window.addEventListener('eev:session-expired', expired);
+    return () => window.removeEventListener('eev:session-expired', expired);
+  }, [queryClient]);
+
+  const changeWorkspace = useMutation({ mutationFn: switchWorkspace, onSuccess: async (active) => {
+    queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== 'me' });
+    queryClient.setQueryData<CurrentUser>(['me'], (previous) => previous ? { ...previous, active_workspace: active } : previous);
+    await queryClient.invalidateQueries({ queryKey: ['me'] }); navigate('/'); setSwitchError(''); setMenuOpen(false);
+  }, onError: () => setSwitchError('Workspace could not be changed. The server authorizes every workspace selection.') });
+  const refreshDesktop = useMutation({ mutationFn: (deviceId?: number) => issueDesktopHandoff(deviceId),
+    onSuccess: setDesktopHandoff, onError: () => setDesktopHandoff({ status: 'unavailable' }) });
+
+  async function completeAuthentication(response: AuthenticationResponse): Promise<void> {
+    queryClient.clear(); setAuthNotice(''); setDesktopShutdownUrl(null); setSwitchError(''); setLogoutError('');
+    const authenticatedUser = await currentUser();
+    queryClient.setQueryData(['me'], authenticatedUser);
+    const onboarding = await onboardingStatus();
+    queryClient.setQueryData(['onboarding'], onboarding);
+    if (['not_required', 'approved'].includes(onboarding.stage)) {
+      let handoff = response.desktop_companion ?? null;
+      if (!handoff) {
+        try { handoff = await issueDesktopHandoff(); }
+        catch (failure) {
+          if (failure instanceof ApiError && failure.status === 401) throw failure;
+          handoff = { status: 'unavailable' };
+        }
+      }
+      setDesktopHandoff(handoff);
+    } else {
+      setDesktopHandoff(null);
+    }
+    navigate('/', { replace: true });
+  }
+
+  async function signOut(): Promise<void> {
+    setLogoutError('');
+    try {
+      const result = await logout();
+      const shutdownUrl = safeDesktopShutdownUrl(result?.shutdown_url);
+      queryClient.clear(); setDesktopHandoff(null); setDesktopShutdownUrl(shutdownUrl);
+      setAuthNotice('You are signed out. Desktop synchronization or an unfinished work summary did not delay logout.');
+      navigate('/', { replace: true });
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 401) {
+        queryClient.clear(); setDesktopHandoff(null); setAuthNotice('Your session has ended. Sign in again to continue.');
+        navigate('/', { replace: true });
+      } else setLogoutError('Sign out could not be confirmed. Check the connection and retry.');
+    }
+  }
+
+  if (authNotice || (userQuery.isError && userQuery.error instanceof ApiError && userQuery.error.status === 401)) {
+    return <div className="auth-app" style={style}><PublicAuthentication onAuthenticated={completeAuthentication}
+      expiredMessage={authNotice || undefined} shutdownUrl={desktopShutdownUrl} /></div>;
+  }
+  if (userQuery.isPending) return <div className="app-loading" style={style}>Checking your secure session…</div>;
+  if (userQuery.isError) return <div className="app-loading" style={style}><div><p role="alert">Unable to verify your session. No dashboard data was opened.</p><button onClick={() => void userQuery.refetch()}>Retry</button></div></div>;
+  if (!user) return <div className="app-loading" style={style}><p role="alert">No authenticated user was returned.</p></div>;
+
+  if (!role) return <div className="auth-app" style={style}><WorkspaceSelection user={user} busy={changeWorkspace.isPending} onSelect={(id) => changeWorkspace.mutate(id)} />
+    {switchError && <p className="form-error" role="alert">{switchError}</p>}<button className="text-button" onClick={() => void signOut()}>Sign out</button></div>;
+
+  if (onboardingQuery.isPending) return <div className="app-loading" style={style}>Verifying onboarding and account eligibility…</div>;
+  if (onboardingQuery.isError) return <div className="auth-app" style={style}><AuthPanel title="Access is restricted" description="The server could not verify your onboarding status. Regular workspace data remains closed.">
+    <button className="primary-button" onClick={() => void onboardingQuery.refetch()}>Retry verification</button><button className="text-button" onClick={() => void signOut()}>Sign out</button>
+  </AuthPanel></div>;
+  if (!onboardingAllowed) return <div className="auth-app" style={style}><OnboardingWorkflow role={role} employeeId={user.employee?.id ?? null} /><button className="text-button" onClick={() => void signOut()}>Sign out</button></div>;
+
+  if (accessQuery.isPending) return <div className="app-loading" style={style}>Verifying start date and workspace access…</div>;
+  if (accessQuery.isError) {
+    if (accessQuery.error instanceof ApiError && accessQuery.error.code === 'employment_not_started') {
+      return <div className="auth-app" style={style}><AuthPanel title="Your joining date has not started" description="The server has not enabled regular workspace access yet. No client-side setting can change this date.">
+        <button className="primary-button" onClick={() => void accessQuery.refetch()}>Check eligibility again</button><button className="text-button" onClick={() => void signOut()}>Sign out</button>
+      </AuthPanel></div>;
+    }
+    if (accessQuery.error instanceof ApiError && accessQuery.error.code === 'onboarding_required') {
+      return <div className="auth-app" style={style}><OnboardingWorkflow role={role} employeeId={user.employee?.id ?? null} /><button className="text-button" onClick={() => void signOut()}>Sign out</button></div>;
+    }
+    return <div className="auth-app" style={style}><AuthPanel title="Access is restricted" description="The server could not verify this workspace. Dashboard data remains closed.">
+      <p className="form-error" role="alert">{accessQuery.error instanceof ApiError && accessQuery.error.status === 403 ? 'This account or workspace is not eligible.' : 'The secure access check failed.'}</p>
+      <button className="primary-button" onClick={() => void accessQuery.refetch()}>Retry verification</button><button className="text-button" onClick={() => void signOut()}>Sign out</button>
+    </AuthPanel></div>;
+  }
+
+  return <div className={`app-shell role-${role.toLowerCase().replace(' ', '-')}`} style={style}>
+    <button className="mobile-menu" aria-label="Open navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}>☰</button>
+    <aside className={`sidebar ${menuOpen ? 'open' : ''}`}><div className="brand"><span className="brand-mark">E</span><span><strong>EEV</strong><small>Workforce Portal</small></span></div>
+      <div className="sidebar-caption">{role} workspace</div>
+      <nav aria-label="Main navigation">{items.map((item) => <NavLink key={item.path} to={item.path} end={item.path === '/'} onClick={() => setMenuOpen(false)}
+        className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}><span className="nav-icon" aria-hidden="true">{item.icon}</span>{item.label}</NavLink>)}</nav>
+      <div className="sidebar-footer"><span className="avatar">{user.name.slice(0, 2).toUpperCase()}</span><span><strong>{user.name}</strong><small>{user.employee?.employee_number ?? role}</small></span></div>
+    </aside>
+    <div className="main-column"><header className="topbar"><div className="topbar-title"><strong>{role === 'HR' ? 'People & culture' : role === 'Admin' ? 'Organization control' : 'Workforce management'}</strong><small>EEV Workforce Portal</small></div>
+      <div className="topbar-actions"><label className="workspace-label" htmlFor="workspace">Workspace</label><select id="workspace" value={workspace!.id} disabled={changeWorkspace.isPending}
+        onChange={(event) => changeWorkspace.mutate(Number(event.target.value))}>{user.workspaces.map((choice) => <option key={choice.id} value={choice.id}>{choice.name}</option>)}</select>
+        <button className="icon-button" type="button" aria-label="Customize theme" onClick={() => setThemeOpen(true)}>◐</button>
+        <button className="signout-button" type="button" onClick={() => void signOut()}>Sign out</button></div></header>
+      {(switchError || logoutError) && <p className="inline-error" role="alert">{switchError || logoutError}</p>}
+      <main className="content-panel">
+        {desktopHandoff && <DesktopHandoffNotice handoff={desktopHandoff} refreshing={refreshDesktop.isPending} onRefresh={(id) => refreshDesktop.mutate(id)} />}
+        <Routes><Route path="/onboarding" element={<OnboardingWorkflow role={role} employeeId={user.employee?.id ?? null} />} />
+          <Route path="/" element={<Dashboard user={user} role={role} unread={accessQuery.data?.data.unread} unavailable={accessQuery.isError} />} />
+          {items.filter((item) => item.path !== '/').map((item) => <Route key={item.path} path={item.path} element={<ResourcePage item={item} />} />)}
+          <Route path="*" element={<Card title="Page unavailable"><Empty label="This page is not part of the active workspace." /></Card>} /></Routes>
+      </main>
+    </div>
+    {themeOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setThemeOpen(false); }}><div className="theme-dialog" role="dialog" aria-modal="true" aria-labelledby="theme-heading">
+      <div className="dialog-top"><div><h2 id="theme-heading">Customize your workspace</h2><p>{backgrounds.length * glass.length} background and glass combinations</p></div><button className="icon-button" aria-label="Close theme selector" onClick={() => setThemeOpen(false)}>×</button></div>
+      <h3>Background</h3><div className="theme-options">{backgrounds.map((choice, index) => <button key={choice.name} aria-pressed={theme.background === index}
+        onClick={() => setTheme({ ...theme, background: index })}><span className="swatch" style={{ background: `radial-gradient(circle at 80% 80%,${choice.glow},transparent 60%),linear-gradient(135deg,${choice.wash},${choice.base})` }} />{choice.name}</button>)}</div>
+      <h3>Glass treatment</h3><div className="theme-options">{glass.map((choice, index) => <button key={choice.name} aria-pressed={theme.glass === index}
+        onClick={() => setTheme({ ...theme, glass: index })}><span className="swatch" style={{ background: choice.card }} />{choice.name}</button>)}</div>
+    </div></div>}
+  </div>;
+}
