@@ -5,6 +5,7 @@ namespace App\Services\Desktop;
 use App\Models\DesktopDevice;
 use App\Models\Employee;
 use App\Models\User;
+use App\Services\Employees\EmployeeOnboardingService;
 use App\Services\Employees\MfaSessionVerifier;
 use App\Services\Employees\OrganizationAudit;
 use App\Services\Employees\SystemAccessSessionService;
@@ -26,6 +27,10 @@ class DesktopSessionHandoffService
     /** @return array<string, mixed>|null */
     public function issueForAuthenticatedSession(User $actor, Request $request): ?array
     {
+        if (! $this->isEligibleForDesktopAccess($actor, CarbonImmutable::now('UTC'))) {
+            return null;
+        }
+
         $employee = Employee::query()
             ->where('user_id', $actor->getKey())
             ->where('status', 'active')
@@ -50,6 +55,7 @@ class DesktopSessionHandoffService
     public function issue(User $actor, Request $request, ?int $deviceId = null): array
     {
         abort_unless($actor->canCompleteAuthentication(), 401);
+        abort_unless($this->isEligibleForDesktopAccess($actor, CarbonImmutable::now('UTC')), 403);
         $mfaConfirmedAt = $actor->two_factor_confirmed_at?->utc()->format('Y-m-d H:i:s.u');
         if ($mfaConfirmedAt !== null && (! $request->hasSession()
             || ! app(MfaSessionVerifier::class)->matches($actor, $request->session()->get('auth.mfa_verified')))) {
@@ -211,6 +217,7 @@ class DesktopSessionHandoffService
                 || (int) $device->access_token_id !== $accessTokenId
                 || $device->status !== 'active'
                 || ! $actor->canCompleteAuthentication()
+                || ! $this->isEligibleForDesktopAccess($actor, CarbonImmutable::now('UTC'))
                 || CarbonImmutable::parse((string) ($handoff['expires_at_utc'] ?? ''), 'UTC')->lessThanOrEqualTo(CarbonImmutable::now('UTC'))
             ) {
                 return null;
@@ -235,6 +242,7 @@ class DesktopSessionHandoffService
             $workspaceRoleId = (int) ($handoff['workspace_role_id'] ?? 0);
             $activeBinding = $cache->get($this->activeSessionKey((int) $device->getKey()));
             if ($employee === null || $currentUser === null || ! $currentUser->canCompleteAuthentication()
+                || ! $this->isEligibleForDesktopAccess($currentUser, CarbonImmutable::now('UTC'))
                 || $currentMfaConfirmedAt !== ($handoff['mfa_confirmed_at_utc'] ?? null)
                 || ! $this->mfaSnapshotMatches($currentUser, $handoff['mfa_secret_digest'] ?? null)
                 || $accessSession === null
@@ -305,6 +313,7 @@ class DesktopSessionHandoffService
         $user = $employee === null ? null : User::query()->find((int) $employee->user_id);
         if ($accessSession === null || $employee === null || $user === null
             || ! $user->canCompleteAuthentication()
+            || ! $this->isEligibleForDesktopAccess($user, $now)
             || (int) ($binding['user_id'] ?? 0) !== (int) $user->getKey()
             || ! $this->mfaSnapshotMatches($user, $binding['mfa_secret_digest'] ?? null)
             || ($binding['mfa_confirmed_at_utc'] ?? null) !== $user->two_factor_confirmed_at?->utc()->format('Y-m-d H:i:s.u')
@@ -318,6 +327,24 @@ class DesktopSessionHandoffService
         }
 
         return true;
+    }
+
+    public function isEligibleForDesktopAccess(User $actor, CarbonImmutable $now): bool
+    {
+        $user = User::query()->with('employee')->find((int) $actor->getKey());
+        if ($user === null || ! $user->canCompleteAuthentication() || $user->employee === null) {
+            return false;
+        }
+
+        $stage = app(EmployeeOnboardingService::class)->stage($user);
+        if (! in_array($stage, ['not_required', 'approved'], true)) {
+            return false;
+        }
+
+        $joiningDate = $user->employee->employment_started_at?->toDateString();
+        $businessDate = $now->setTimezone((string) config('app.business_timezone', 'Asia/Kolkata'))->toDateString();
+
+        return $joiningDate === null || $joiningDate <= $businessDate;
     }
 
     public function activeSystemAccessSessionId(DesktopDevice $device, User $actor, CarbonImmutable $now): ?int

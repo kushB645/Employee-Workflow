@@ -535,8 +535,11 @@ class AttendanceFoundationTest extends TestCase
         $this->testConnection->table('attendance_correction_requests')->where('id', $correction->id)
             ->update(['created_at' => CarbonImmutable::now('UTC')->subMinutes(12)]);
         $reminders = app(ApprovalReminderService::class);
-        $this->assertSame(1, $reminders->run());
+        $this->assertGreaterThanOrEqual(1, $reminders->run());
         $this->assertSame(0, $reminders->run());
+        $this->assertSame(1, $this->testConnection->table('notifications')
+            ->where('category', 'attendance_correction')->where('reference_type', 'attendance_correction_request')
+            ->where('reference_id', $correction->id)->where('notifiable_id', $context['otherUser']->id)->count());
 
         $this->grantWorkspace($context['user'], ['attendance.corrections.review.all']);
         $context['user']->forceFill([
@@ -1650,6 +1653,77 @@ class AttendanceFoundationTest extends TestCase
         }
     }
 
+    public function test_tcr_preparation_uses_submitted_session_summaries_and_preserves_employee_edits(): void
+    {
+        $context = $this->createContext();
+        $context['shift']->forceFill(['start_time' => '09:00:00', 'end_time' => '17:00:00'])->save();
+        $this->grantWorkspace($context['user'], [
+            'tcr.manage.own', 'tcr.view.own', 'attendance.history.view-own', 'attendance.work-summary.submit-own',
+        ]);
+        $day = AttendanceDay::query()->create([
+            'employee_id' => $context['employee']->id, 'shift_id' => $context['shift']->id,
+            'office_id' => $context['office']->id, 'work_date' => '2026-12-02', 'work_timezone' => 'Asia/Kolkata',
+        ]);
+        $eventId = DB::table('calendar_events')->insertGetId([
+            'created_by_user_id' => $context['user']->id, 'event_type' => 'meeting',
+            'title' => 'Synthetic attended work meeting', 'starts_at_utc' => '2026-12-02 09:30:00',
+            'ends_at_utc' => '2026-12-02 10:00:00', 'timezone' => 'Asia/Kolkata',
+            'is_private' => true, 'status' => 'completed', 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        $meetingId = DB::table('meetings')->insertGetId([
+            'calendar_event_id' => $eventId, 'organizer_user_id' => $context['user']->id,
+            'meeting_type' => 'team', 'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        $participantId = DB::table('meeting_participants')->insertGetId([
+            'meeting_id' => $meetingId, 'employee_id' => $context['employee']->id,
+            'participant_role' => 'required', 'response_status' => 'attended',
+            'created_at' => now('UTC'), 'updated_at' => now('UTC'),
+        ]);
+        foreach ([
+            [1, 'Completed customer onboarding review.', 30, 15, '2026-12-02 11:00:00', '2026-12-02 12:00:00'],
+            [2, 'Prepared the team delivery plan.', 45, 0, '2026-12-02 08:00:00', '2026-12-02 09:00:00'],
+        ] as [$number, $description, $regularMinutes, $afterHoursMinutes, $startedAt, $endedAt]) {
+            $session = AttendanceSession::query()->create([
+                'attendance_day_id' => $day->id, 'employee_id' => $context['employee']->id,
+                'session_number' => $number, 'check_in_at_utc' => $startedAt,
+                'check_out_at_utc' => $endedAt, 'check_in_source' => 'manual_entry',
+                'check_out_source' => 'manual_entry', 'work_mode' => 'office', 'office_id' => $context['office']->id,
+            ]);
+            app(AttendanceWorkSummaryService::class)->saveOwnSession($context['user'], (int) $session->id, [
+                'version' => 0, 'completed_work' => $description,
+                'regular_minutes' => $regularMinutes, 'after_hours_minutes' => $afterHoursMinutes,
+            ], true);
+        }
+
+        $drafts = app(TcrDraftService::class);
+        $prepared = $drafts->prepareFromEvidence($context['user'], '2026-12-02');
+        $this->assertTrue($prepared['preparation']['created']);
+        $this->assertSame(90, $prepared['total_minutes']);
+        $this->assertSame([30, 15, 45], array_map(
+            static fn (array $entry): int => $entry['hours'] * 60 + $entry['minutes'], $prepared['entries'],
+        ));
+        $this->assertSame(['Completed customer onboarding review.', 'Completed customer onboarding review.',
+            'Prepared the team delivery plan.'], array_column($prepared['entries'], 'work_description'));
+        $this->assertNull($prepared['entries'][0]['project_id']);
+        $this->assertNull($prepared['entries'][0]['project_task_id']);
+        $meetingEvidence = $prepared['work_evidence']['daily_reconciliation']['meeting_evidence'];
+        $this->assertCount(1, $meetingEvidence);
+        $this->assertSame($participantId, $meetingEvidence[0]['participant_id']);
+        $this->assertNull($meetingEvidence[0]['recorded_duration_seconds']);
+        $this->assertFalse($meetingEvidence[0]['counted_as_work']);
+        $this->assertSame(90, $prepared['total_minutes']);
+
+        $reportId = (int) $prepared['report']['id'];
+        $edited = $drafts->save($context['user'], '2026-12-02', [[
+            'work_description' => 'Employee revised the summary after review.', 'hours' => 1, 'minutes' => 20,
+        ]]);
+        $again = $drafts->prepareFromEvidence($context['user'], '2026-12-02');
+        $this->assertFalse($again['preparation']['created']);
+        $this->assertSame($reportId, $again['report']['id']);
+        $this->assertSame('Employee revised the summary after review.', $again['entries'][0]['work_description']);
+        $this->assertSame($edited['total_minutes'], $again['total_minutes']);
+    }
+
     public function test_work_mode_switches_suspend_for_breaks_and_close_with_the_attendance_session(): void
     {
         $context = $this->createContext();
@@ -2638,9 +2712,10 @@ class AttendanceFoundationTest extends TestCase
         $this->testConnection->table('approval_records')->where('request_type', 'overtime_request')
             ->where('request_id', $request->id)->update(['requested_at_utc' => CarbonImmutable::now('UTC')->subMinutes(12)]);
         $reminders = app(ApprovalReminderService::class);
-        $this->assertSame(1, $reminders->run());
+        $this->assertGreaterThanOrEqual(1, $reminders->run());
         $this->assertSame(0, $reminders->run());
         $this->assertSame(1, $this->testConnection->table('notifications')->where('category', 'overtime')
+            ->where('reference_type', 'overtime_request')->where('reference_id', $request->id)
             ->where('notifiable_id', $context['otherUser']->id)->count());
         $this->assertSame(1, $service->reviewQueue($context['otherUser'], 20)->total());
         $reviewRequest = Request::create('/api/v1/overtime/requests/review-queue', 'GET');
@@ -3152,6 +3227,37 @@ class AttendanceFoundationTest extends TestCase
         $this->assertThrowsHttpStatus(
             fn () => app(DesktopSessionHandoffService::class)->issue($context['user'], $request, 1),
             401,
+        );
+    }
+
+    public function test_desktop_handoff_requires_approved_onboarding_and_an_effective_joining_date(): void
+    {
+        $context = $this->createContext();
+        $context['user']->forceFill([
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+        $handoffs = app(DesktopSessionHandoffService::class);
+        $now = CarbonImmutable::now('UTC');
+        $this->assertTrue($handoffs->isEligibleForDesktopAccess($context['user'], $now));
+
+        $futureStart = $now->setTimezone((string) config('app.business_timezone', 'Asia/Kolkata'))->addDay()->toDateString();
+        $context['employee']->forceFill(['employment_started_at' => $futureStart])->save();
+        $this->assertFalse($handoffs->isEligibleForDesktopAccess($context['user'], $now));
+
+        $context['employee']->forceFill(['employment_started_at' => '2020-01-01'])->save();
+        DB::table('employee_onboarding_records')->insert([
+            'employee_id' => $context['employee']->id,
+            'created_by_user_id' => $context['user']->id,
+            'status' => 'draft',
+            'submission_version' => 1,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+        $this->assertFalse($handoffs->isEligibleForDesktopAccess($context['user'], $now));
+        $this->assertThrowsHttpStatus(
+            fn () => $handoffs->issue($context['user'], $this->newBrowserSessionRequest()),
+            403,
         );
     }
 

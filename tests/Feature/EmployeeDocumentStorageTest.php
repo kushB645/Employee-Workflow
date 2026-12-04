@@ -2320,6 +2320,38 @@ class EmployeeDocumentStorageTest extends TestCase
         ])->assertForbidden();
     }
 
+    public function test_onboarding_review_details_are_scoped_and_exclude_salary_and_private_storage_fields(): void
+    {
+        $employee = $this->owner();
+        $this->draft($employee);
+        $employee->personalDetails()->create([
+            'father_name' => 'Synthetic Guardian', 'mobile_number' => '9876543210',
+        ]);
+        DB::table('employee_onboarding_records')->where('employee_id', $employee->id)->update([
+            'status' => 'submitted', 'submitted_at_utc' => now('UTC'),
+        ]);
+
+        $hr = $this->owner('HR');
+        $this->authenticate($hr, 'HR');
+        $this->getJson('/api/v1/employees/'.$employee->id.'/onboarding/review-details')->assertOk()
+            ->assertJsonPath('data.employee.id', $employee->id)
+            ->assertJsonPath('data.personal_information.father_name', 'Synthetic Guardian')
+            ->assertJsonPath('data.submission.version', 1);
+        $response = $this->getJson('/api/v1/employees/'.$employee->id.'/onboarding/review-details')->assertOk();
+        $this->assertStringNotContainsString('last_drawn_annual_ctc', $response->getContent());
+        $this->assertStringNotContainsString('storage_key', $response->getContent());
+        $this->getJson('/api/v1/onboarding/documents')->assertOk()->assertJsonPath('data', []);
+
+        $manager = $this->owner('Manager');
+        $this->authenticate($manager, 'Manager');
+        $this->getJson('/api/v1/employees/'.$employee->id.'/onboarding/review-details')->assertForbidden();
+        $this->getJson('/api/v1/onboarding/documents')->assertOk()->assertJsonPath('data', []);
+
+        $this->authenticate($employee);
+        $this->getJson('/api/v1/employees/'.$employee->id.'/onboarding/review-details')->assertForbidden();
+        $this->getJson('/api/v1/onboarding/documents')->assertOk();
+    }
+
     public function test_onboarding_submission_notifies_authorized_hr_without_profile_details(): void
     {
         $employee = $this->owner();

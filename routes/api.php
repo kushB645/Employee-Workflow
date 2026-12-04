@@ -1,7 +1,9 @@
 <?php
 
+use App\Http\Controllers\Api\V1\AdminConfigurationController;
 use App\Http\Controllers\Api\V1\AssetController;
 use App\Http\Controllers\Api\V1\AttendanceCorrectionController;
+use App\Http\Controllers\Api\V1\AttendanceDiscrepancyController;
 use App\Http\Controllers\Api\V1\AttendanceQueryController;
 use App\Http\Controllers\Api\V1\AttendanceReconciliationController;
 use App\Http\Controllers\Api\V1\AttendanceSessionController;
@@ -49,6 +51,7 @@ use App\Http\Controllers\Api\V1\TaskTimeController;
 use App\Http\Controllers\Api\V1\TcrController;
 use App\Http\Controllers\Api\V1\WorkModeController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
+use App\Http\Controllers\Api\V1\WorkspaceDashboardController;
 use App\Http\Controllers\Employees\EmployeeDocumentController;
 use App\Http\Controllers\Employees\OnboardingAddressController;
 use App\Http\Controllers\Employees\OnboardingEducationController;
@@ -107,10 +110,29 @@ Route::prefix('v1/desktop')
 Route::prefix('v1')
     ->middleware(['auth:sanctum', 'account.eligible', 'workspace.context'])
     ->group(function (): void {
+        Route::get('/admin/system-settings', [AdminConfigurationController::class, 'settings'])
+            ->name('api.v1.admin.system-settings.index');
+        Route::get('/admin/notification-rules', [AdminConfigurationController::class, 'rules'])
+            ->name('api.v1.admin.notification-rules.index');
+        Route::get('/admin/notification-rules/{event}/history', [AdminConfigurationController::class, 'history'])
+            ->where('event', '[a-z_]+\.[a-z_]+')->name('api.v1.admin.notification-rules.history');
+        Route::put('/admin/notification-rules/{event}', [AdminConfigurationController::class, 'update'])
+            ->where('event', '[a-z_]+\.[a-z_]+')->middleware('throttle:10,1')
+            ->name('api.v1.admin.notification-rules.update');
+        Route::get('/admin/automations', [AdminConfigurationController::class, 'automations'])
+            ->name('api.v1.admin.automations.index');
+        Route::get('/admin/automations/executions', [AdminConfigurationController::class, 'automationExecutions'])
+            ->middleware('throttle:30,1')->name('api.v1.admin.automations.executions');
+        Route::put('/admin/automations/{type}', [AdminConfigurationController::class, 'updateAutomation'])
+            ->where('type', '[a-z_]+')->middleware('throttle:10,1')->name('api.v1.admin.automations.update');
+        Route::post('/admin/automations/executions/{execution}/retry', [AdminConfigurationController::class, 'retryAutomation'])
+            ->whereNumber('execution')->middleware('throttle:5,1')->name('api.v1.admin.automations.retry');
         Route::post('/employees/{employee}/documents', [EmployeeDocumentController::class, 'store'])
             ->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.employee-documents.store');
         Route::get('/onboarding/document-review-queue', [EmployeeDocumentController::class, 'reviewQueue'])
             ->middleware('throttle:30,1')->name('api.v1.employee-documents.review-queue');
+        Route::get('/onboarding/documents', [EmployeeDocumentController::class, 'onboardingInventory'])
+            ->middleware('throttle:30,1')->name('api.v1.onboarding.documents.index');
         Route::get('/employees/{employee}/documents/{document}/download', [EmployeeDocumentController::class, 'download'])
             ->whereNumber(['employee', 'document'])->middleware('throttle:30,1')->name('api.v1.employee-documents.download');
         Route::put('/employees/{employee}/documents/{document}/review', [EmployeeDocumentController::class, 'review'])
@@ -147,6 +169,8 @@ Route::prefix('v1')
         Route::get('/onboarding', [EmployeeOnboardingController::class, 'show'])->name('api.v1.onboarding.show');
         Route::post('/onboarding/profile-submit', [EmployeeOnboardingController::class, 'profile'])->middleware('throttle:10,1')->name('api.v1.onboarding.profile');
         Route::post('/onboarding/submit', [EmployeeOnboardingController::class, 'submit'])->middleware('throttle:10,1')->name('api.v1.onboarding.submit');
+        Route::get('/employees/{employee}/onboarding/review-details', [EmployeeOnboardingController::class, 'reviewDetails'])
+            ->whereNumber('employee')->middleware('throttle:20,1')->name('api.v1.onboarding.review-details');
         Route::post('/employees/{employee}/onboarding/review', [EmployeeOnboardingController::class, 'review'])->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.onboarding.review');
         Route::get('/onboarding/review-queue', [EmployeeOnboardingController::class, 'reviewQueue'])
             ->middleware('throttle:30,1')->name('api.v1.onboarding.review-queue');
@@ -328,6 +352,8 @@ Route::prefix('v1')
 
         Route::get('/attendance/me/days', [AttendanceQueryController::class, 'ownHistory'])->name('api.v1.attendance.me.days');
         Route::get('/attendance/me/summary', [AttendanceQueryController::class, 'ownSummary'])->name('api.v1.attendance.me.summary');
+        Route::get('/attendance/discrepancies', [AttendanceDiscrepancyController::class, 'index'])
+            ->name('api.v1.attendance.discrepancies.index');
         Route::get('/attendance/employees/{employee}/days', [AttendanceQueryController::class, 'history'])
             ->whereNumber('employee')->name('api.v1.attendance.employees.days');
         Route::get('/attendance/employees/{employee}/summary', [AttendanceQueryController::class, 'summary'])
@@ -359,6 +385,7 @@ Route::prefix('v1')
             ->whereNumber('overtimeRequest')->middleware('throttle:10,1')->name('api.v1.overtime.requests.cancel');
 
         Route::get('/me/workspaces', [WorkspaceController::class, 'index'])->name('api.v1.me.workspaces');
+        Route::get('/dashboard', WorkspaceDashboardController::class)->name('api.v1.dashboard.show');
         Route::get('/me/workspace', [WorkspaceController::class, 'active'])->name('api.v1.me.workspace.active');
         Route::put('/me/workspace', [WorkspaceController::class, 'update'])
             ->middleware('throttle:10,1')->block(10, 10)->name('api.v1.me.workspace.switch');
@@ -450,6 +477,8 @@ Route::prefix('v1')
             ->where('workDate', '[0-9]{4}-[0-9]{2}-[0-9]{2}')->name('api.v1.tcr.daily.show');
         Route::put('/tcr/daily/{workDate}', [TcrController::class, 'save'])
             ->where('workDate', '[0-9]{4}-[0-9]{2}-[0-9]{2}')->middleware('throttle:30,1')->name('api.v1.tcr.daily.save');
+        Route::post('/tcr/daily/{workDate}/prepare', [TcrController::class, 'prepare'])
+            ->where('workDate', '[0-9]{4}-[0-9]{2}-[0-9]{2}')->middleware('throttle:10,1')->name('api.v1.tcr.daily.prepare');
         Route::get('/tcr/history', [TcrController::class, 'history'])->name('api.v1.tcr.history');
         Route::post('/tcr/reports/{report}/submit', [TcrController::class, 'submit'])
             ->whereNumber('report')->middleware('throttle:10,1')->name('api.v1.tcr.reports.submit');

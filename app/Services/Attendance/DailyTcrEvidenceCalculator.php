@@ -34,7 +34,9 @@ class DailyTcrEvidenceCalculator
         $modes = $this->ordered($evidence['modes'] ?? []);
         $desktop = $this->ordered($evidence['desktop'] ?? []);
         $duty = $this->ordered($evidence['official_duty'] ?? []);
+        $taskIntervals = $this->ordered($evidence['task_time_intervals'] ?? []);
         $summaries = $this->ordered($evidence['session_summaries'] ?? []);
+        $meetingEvidence = $this->ordered($evidence['meeting_evidence'] ?? []);
         $overtime = $this->ordered($evidence['overtime'] ?? []);
         $punches = $this->ordered($evidence['biometric_punches'] ?? []);
         $wfh = $this->ordered($evidence['wfh_requests'] ?? []);
@@ -45,6 +47,7 @@ class DailyTcrEvidenceCalculator
         $modeRanges = $this->ranges($modes, 'started_at_utc', 'ended_at_utc', $asOfUtc);
         $desktopRanges = $this->ranges($desktop, 'started_at_utc', 'ended_at_utc', $asOfUtc);
         $dutyRanges = $this->ranges($duty, 'starts_at_utc', 'ends_at_utc', $asOfUtc);
+        $taskRanges = $this->ranges($taskIntervals, 'started_at_utc', 'ended_at_utc', $asOfUtc);
         $attendanceUnion = $this->time->union($attendanceRanges);
         foreach ([$breakRanges, $modeRanges, $desktopRanges] as $category) {
             foreach ($category as $range) {
@@ -57,6 +60,14 @@ class DailyTcrEvidenceCalculator
         $breakUnion = $this->time->union($breakRanges);
         $candidate = $this->time->durations($coverage, $breakUnion, [])['eligible_seconds'];
         $dutySeconds = $this->time->durations($dutyRanges, [], [])['eligible_seconds'];
+        $taskDurations = null;
+        if ($taskRanges !== []) {
+            try {
+                $taskDurations = $this->time->durations($coverage, $breakUnion, $taskRanges);
+            } catch (InvalidArgumentException) {
+                $discrepancies[] = 'task_time_unreconciled';
+            }
+        }
         $approvedMinutes = 0;
         $requestedMinutes = 0;
         foreach ($overtime as $request) {
@@ -133,6 +144,8 @@ class DailyTcrEvidenceCalculator
             'work_mode_interval_ids' => array_column($modes, 'id'),
             'desktop_activity_interval_ids' => array_column($desktop, 'id'),
             'official_duty_interval_ids' => array_column($duty, 'id'),
+            'task_time_interval_ids' => array_column($taskIntervals, 'id'),
+            'meeting_participant_ids' => array_column($meetingEvidence, 'participant_id'),
             'wfh_request_ids' => array_column($wfh, 'id'),
             'overtime_request_ids' => array_column($overtime, 'id'),
             'attendance_correction_request_ids' => array_column($corrections, 'id'),
@@ -148,11 +161,13 @@ class DailyTcrEvidenceCalculator
             'recorded_attendance_seconds' => $activity['net_recorded_seconds'],
             'recorded_duty_seconds' => $dutySeconds,
             'candidate_covered_seconds' => $candidate,
-            'eligible_work_seconds' => null,
-            'task_allocated_seconds' => null,
-            'unallocated_seconds' => null,
-            'pending_allocation_seconds' => $candidate,
-            'approved_tcr_seconds' => null,
+            'eligible_work_seconds' => $taskDurations['eligible_seconds'] ?? null,
+            'task_allocated_seconds' => $taskDurations['allocated_seconds'] ?? null,
+            'unallocated_seconds' => $taskDurations['unallocated_seconds'] ?? null,
+            'pending_allocation_seconds' => $taskDurations === null ? $candidate : $taskDurations['unallocated_seconds'],
+            'approved_tcr_seconds' => $evidence['tcr']['approved_minutes'] === null
+                ? null : (int) $evidence['tcr']['approved_minutes'] * 60,
+            'task_time_intervals' => $taskIntervals,
             'declared_session_regular_seconds' => $declaredRegular,
             'declared_session_after_hours_seconds' => $declaredAfterHours,
             'declared_daily_regular_seconds' => $dailySummary === null ? null : (int) $dailySummary['regular_minutes'] * 60,
@@ -163,6 +178,7 @@ class DailyTcrEvidenceCalculator
             'disconnected_seconds' => null,
             'local_calendar_coverage_seconds' => $calendarSeconds,
             'session_summaries' => $summaries,
+            'meeting_evidence' => $meetingEvidence,
             'daily_summary' => $dailySummary,
             'official_duty' => $duty,
             'biometric_punches' => $punches,
@@ -172,7 +188,9 @@ class DailyTcrEvidenceCalculator
             'discrepancies' => $discrepancies,
             'tcr' => $evidence['tcr'] ?? ['status' => 'missing', 'report_id' => null],
         ];
-        $result['evidence_fingerprint'] = hash('sha256', json_encode([$result, $sessions, $breaks, $modes, $desktop, $overtime], JSON_THROW_ON_ERROR));
+        $result['evidence_fingerprint'] = hash('sha256', json_encode([
+            $result, $sessions, $breaks, $modes, $desktop, $overtime, $meetingEvidence,
+        ], JSON_THROW_ON_ERROR));
 
         return $result;
     }
