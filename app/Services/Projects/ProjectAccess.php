@@ -71,6 +71,29 @@ class ProjectAccess
         });
     }
 
+    public function visibleTasks(User $actor, Builder $visibleProjects): Builder
+    {
+        $query = DB::table('project_tasks')->whereIn('project_id', $visibleProjects->select('projects.id'));
+        if ($this->allowed($actor, 'projects.view.all')) {
+            return $query;
+        }
+
+        $employeeId = $this->employeeId($actor);
+        if ($employeeId === null) {
+            return $query->whereRaw('1 = 0');
+        }
+
+        $at = CarbonImmutable::now('UTC');
+
+        return $query->where(function (Builder $scope) use ($employeeId, $at): void {
+            $scope->whereIn('project_id', DB::table('projects')->where('project_manager_employee_id', $employeeId)->select('id'))
+                ->orWhereIn('assigned_team_id', DB::table('team_lead_assignments')
+                    ->select('team_id')->where('employee_id', $employeeId)->where('status', 'active')
+                    ->where('effective_from', '<=', $at)
+                    ->where(fn (Builder $period) => $period->whereNull('effective_to')->orWhere('effective_to', '>', $at)));
+        });
+    }
+
     public function canManage(User $actor, Project $project): bool
     {
         if ($this->allowed($actor, 'projects.manage.all')) {

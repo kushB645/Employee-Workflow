@@ -1,0 +1,423 @@
+<?php
+
+namespace App\Services\Employees;
+
+use App\Models\User;
+use App\Services\Attendance\AttendanceAuthorization;
+use App\Services\Attendance\AttendanceQueryService;
+use App\Services\Attendance\WorkModeService;
+use App\Services\Projects\EmployeeTaskTimeTrackingService;
+use App\Services\Projects\ProjectAccess;
+use App\Services\Projects\ProjectFinanceService;
+use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\DB;
+
+class WorkspaceDashboardService
+{
+    public function __construct(
+        private readonly EmployeeScopedAuthorization $scope,
+        private readonly AttendanceAuthorization $attendanceAuthorization,
+        private readonly AttendanceQueryService $attendance,
+        private readonly WorkModeService $workModes,
+        private readonly EmployeeTaskTimeTrackingService $taskTime,
+        private readonly ProjectAccess $projects,
+        private readonly ProjectFinanceService $finance,
+        private readonly CentralApprovalService $approvals,
+        private readonly EmployeeOfficeAssignmentResolver $offices,
+    ) {}
+
+    /** @return array<string, mixed> */
+    public function forWorkspace(User $actor, string $workspace, string $from, string $to): array
+    {
+        $sections = match ($workspace) {
+            'Employee' => $this->employee($actor, $from, $to),
+            'Team Leader', 'Manager' => $this->team($actor, $workspace, $from, $to),
+            'HR', 'Admin' => $this->organization($actor, $workspace, $from, $to),
+            default => abort(403),
+        };
+
+        return [
+            'workspace' => $workspace,
+            'range' => ['from' => $from, 'to' => $to, 'basis' => 'attendance_work_date'],
+            'generated_at_utc' => CarbonImmutable::now('UTC')->toIso8601String(),
+            'sections' => $sections,
+        ];
+    }
+
+    /** @return array<string, mixed> */
+    private function employee(User $actor, string $from, string $to): array
+    {
+        abort_unless($this->scope->hasPermission($actor, 'attendance.history.view-own'), 403);
+        $employee = $this->scope->employees($actor, 'attendance.history.view-own', ['self'])
+            ->with('designation.department')->firstOrFail();
+        $employeeId = (int) $employee->getKey();
+        $day = $this->attendance->summary($actor, $employeeId, $to);
+        $canViewProjects = $this->projects->allowed($actor, 'projects.view.own');
+        $timer = $canViewProjects ? $this->taskTime->current($actor) : null;
+        $activity = $this->workModes->activityReport($actor, $employeeId, $from, $to, 31);
+        $activeBreak = DB::table('attendance_break_sessions as breaks')
+            ->join('attendance_sessions as sessions', 'sessions.id', '=', 'breaks.attendance_session_id')
+            ->join('attendance_days as days', 'days.id', '=', 'sessions.attendance_day_id')
+            ->where('days.employee_id', $employeeId)->where('days.work_date', $to)
+            ->where('sessions.status', 'active')->whereNull('sessions.check_out_at_utc')
+            ->where('breaks.status', 'active')->whereNull('breaks.ended_at_utc')->exists();
+        $taskDay = $canViewProjects ? $this->taskTime->daily($actor, $to) : null;
+        $attendanceSummary = $day['summary'];
+        $breakAllowance = $attendanceSummary['scheduled_break_minutes'];
+        $recordedBreak = (int) $attendanceSummary['recorded_break_minutes'];
+        $workDateIsToday = $to === CarbonImmutable::now((string) config('app.business_timezone', 'Asia/Kolkata'))->toDateString();
+        $openSessions = (int) $attendanceSummary['open_session_count'];
+        $currentWorkState = ! $workDateIsToday ? 'not_current_work_date'
+            : ($openSessions === 0 ? ($day['attendance_day_status'] === null ? 'no_recorded_session' : 'not_in_session')
+                : ($activeBreak ? 'on_break' : 'in_session'));
+
+        $sections = [
+            'profile' => $this->ready([
+                'employee_id' => $employeeId, 'employee_number' => $employee->employee_number,
+                'designation' => $employee->designation?->name,
+                'department' => $employee->designation?->department?->name,
+                'current_office' => $this->offices->officeAt($employee, CarbonImmutable::now('UTC'))?->name,
+            ]),
+            'attendance_today' => $this->ready($day, '/api/v1/attendance/me/summary'),
+            'current_work_state' => $this->ready([
+                'work_date' => $to,
+                'state' => $currentWorkState,
+                'open_session_count' => $openSessions,
+                'active_break' => $workDateIsToday ? $activeBreak : null,
+            ]),
+            'break_summary' => $this->ready([
+                'work_date' => $to,
+                'scheduled_allowance_minutes' => $breakAllowance,
+                'recorded_minutes' => $recordedBreak,
+                'remaining_allowance_minutes' => $breakAllowance === null ? null : max(0, (int) $breakAllowance - $recordedBreak),
+            ]),
+            'attendance_trend' => $this->ready($this->attendanceTrend(
+                $this->scope->employees($actor, 'attendance.history.view-own', ['self']), $from, $to,
+            )),
+            'activity_summary' => $this->ready($this->workModes->dailySummary($actor, $employeeId, $to),
+                '/api/v1/attendance/me/days/'.$to.'/work-mode-summary'),
+            'activity_trend' => $this->ready([
+                'days' => $activity->items(),
+                'recorded_day_count' => $activity->total(),
+                'basis' => 'completed_attendance_sessions_and_recorded_activity_evidence',
+            ], '/api/v1/attendance/me/activity-report'),
+            'task_time_day' => $taskDay === null ? $this->unavailable('permission_required') : $this->ready([
+                'work_date' => $taskDay['work_date'], 'work_timezone' => $taskDay['work_timezone'],
+                'eligible_work_seconds' => $taskDay['eligible_work_seconds'],
+                'recorded_task_seconds' => $taskDay['recorded_task_seconds'],
+                'unallocated_work_seconds' => $taskDay['unallocated_work_seconds'],
+                'duration_notice' => $taskDay['duration_notice'],
+            ], '/api/v1/attendance/me/task-time/days/'.$to),
+            'task_timer' => $this->ready($timer === null ? null : [
+                'id' => (int) $timer->getKey(), 'project_id' => (int) $timer->project_id,
+                'task_id' => (int) $timer->project_task_id,
+                'started_at_utc' => $timer->started_at_utc?->toIso8601String(),
+            ], '/api/v1/attendance/me/task-time/current'),
+            'projects' => $canViewProjects
+                ? $this->ready(['count' => $this->projects->visible($actor)->count()], '/api/v1/project-dashboard/employee')
+                : $this->unavailable('permission_required'),
+            'work_summaries' => $this->ready([
+                'pending' => DB::table('attendance_session_work_summaries as summaries')
+                    ->join('attendance_days as days', 'days.id', '=', 'summaries.attendance_day_id')
+                    ->where('summaries.employee_id', $employeeId)->whereBetween('days.work_date', [$from, $to])
+                    ->where('summaries.status', 'draft')->count(),
+            ]),
+            'notifications' => $this->ready([
+                'unread_count' => DB::table('notifications')->where('notifiable_type', User::class)
+                    ->where('notifiable_id', $actor->getKey())->whereNull('read_at')->count(),
+            ], '/api/v1/notifications/counts'),
+            'pending_requests' => $this->ready($this->ownPendingRequests($employeeId)),
+            'wfh_requests' => $this->ready(null, '/api/v1/wfh-requests'),
+            'overtime_requests' => $this->ready(null, '/api/v1/overtime/me/requests'),
+            'official_duty_requests' => $this->ready(null, '/api/v1/official-duty-requests'),
+            'desktop_presence' => $this->scope->hasPermission($actor, 'desktop.presence.view-own')
+                ? $this->ready(null, '/api/v1/desktop/presence') : $this->unavailable('permission_required'),
+            'approved_overtime' => $this->ready([
+                'minutes' => (int) DB::table('overtime_requests')->where('employee_id', $employeeId)
+                    ->whereBetween('work_date', [$from, $to])->where('status', 'approved')
+                    ->sum('approved_minutes'),
+            ], '/api/v1/overtime/me/requests'),
+        ];
+
+        return $sections + $this->dependentSections();
+    }
+
+    /** @return array<string, mixed> */
+    private function team(User $actor, string $workspace, string $from, string $to): array
+    {
+        $permission = $workspace === 'Manager' ? 'attendance.history.view.department' : 'attendance.history.view.team';
+        abort_unless($this->scope->hasPermission($actor, $permission), 403);
+        $employees = $workspace === 'Manager'
+            ? $this->scope->employees($actor, $permission, ['direct_reports', 'indirect_reports'])
+            : $this->attendanceAuthorization->viewableEmployees($actor);
+        $actorEmployeeId = $this->scope->activeEmployeeId($actor);
+        if ($actorEmployeeId !== null) {
+            $employees->where('employees.id', '<>', $actorEmployeeId);
+        }
+        $canViewProjectTasks = $this->projects->allowed($actor, 'projects.dashboard.team');
+        $recordedTaskDuration = $canViewProjectTasks
+            ? $this->recordedTaskDuration(clone $employees, $actor, $from, $to)
+            : $this->unavailable('permission_required');
+        $sections = [
+            'team' => $this->ready(['employee_count' => (clone $employees)->count()]),
+            'current_work_status' => $this->ready($this->currentWorkStatus(clone $employees)),
+            'attendance_trend' => $this->ready($this->attendanceTrend(clone $employees, $from, $to)),
+            'attendance_discrepancies' => $this->ready([
+                'open_count' => $this->exceptionCount(clone $employees, $from, $to),
+            ], '/api/v1/attendance/discrepancies'),
+            'projects' => $canViewProjectTasks
+                ? $this->ready(['status_counts' => $this->projectStatusCounts($actor)],
+                    '/api/v1/project-dashboard/team') : $this->unavailable('permission_required'),
+            'project_task_workload' => $canViewProjectTasks
+                ? $this->ready($this->projectTaskWorkload($actor), '/api/v1/project-dashboard/team')
+                : $this->unavailable('permission_required'),
+            'recorded_task_duration' => $canViewProjectTasks
+                ? $this->ready($recordedTaskDuration)
+                : $recordedTaskDuration,
+            'approvals' => $this->ready($this->approvals->counts($actor), '/api/v1/approvals'),
+            'work_summaries' => $this->ready([
+                'submitted_count' => DB::table('attendance_session_work_summaries as summaries')
+                    ->join('attendance_days as days', 'days.id', '=', 'summaries.attendance_day_id')
+                    ->whereIn('summaries.employee_id', (clone $employees)->select('employees.id'))
+                    ->whereBetween('days.work_date', [$from, $to])->where('summaries.status', 'submitted')->count(),
+            ]),
+            'activity_reports' => $this->ready(null, '/api/v1/attendance/employees/{employee}/activity-report'),
+        ];
+        $sections['project_finance'] = $workspace === 'Manager' && $this->scope->hasPermission($actor, 'finance.project.view')
+            ? $this->ready(null, '/api/v1/projects/{project}/finance') : $this->unavailable('permission_required');
+
+        return $sections + $this->dependentSections();
+    }
+
+    /** @return array<string, mixed> */
+    private function organization(User $actor, string $workspace, string $from, string $to): array
+    {
+        abort_unless($this->scope->hasPermission($actor, 'attendance.history.view.all'), 403);
+        $employees = $this->scope->employees($actor, 'attendance.history.view.all', ['organization']);
+        $statusRows = DB::table('employees')->select('status')->selectRaw('COUNT(*) AS total')
+            ->groupBy('status')->get()->mapWithKeys(fn ($row) => [$row->status => (int) $row->total])->all();
+        $departments = DB::table('employees as staff')->join('designations', 'designations.id', '=', 'staff.designation_id')
+            ->join('departments', 'departments.id', '=', 'designations.department_id')
+            ->where('staff.status', 'active')->whereNull('staff.archived_at')->whereNull('staff.employment_ended_at')
+            ->select('departments.id', 'departments.name')->selectRaw('COUNT(*) AS employee_count')
+            ->groupBy('departments.id', 'departments.name')->orderByDesc('employee_count')->limit(50)->get();
+
+        $designationDistribution = DB::table('employees as staff')->join('designations', 'designations.id', '=', 'staff.designation_id')
+            ->where('staff.status', 'active')->whereNull('staff.archived_at')->whereNull('staff.employment_ended_at')
+            ->select('designations.id', 'designations.name')->selectRaw('COUNT(*) AS employee_count')
+            ->groupBy('designations.id', 'designations.name')->orderByDesc('employee_count')->limit(100)->get();
+        $sections = [
+            'workforce' => $this->ready(['status_counts' => $statusRows, 'departments' => $departments,
+                'designations' => $designationDistribution]),
+            'attendance_trend' => $this->ready($this->attendanceTrend(clone $employees, $from, $to)),
+            'attendance_discrepancies' => $this->ready(['open_count' => $this->exceptionCount(clone $employees, $from, $to)],
+                '/api/v1/attendance/discrepancies'),
+            'projects' => $this->scope->hasPermission($actor, 'projects.view.all')
+                ? $this->ready(['status_counts' => $this->projectStatusCounts($actor)],
+                    '/api/v1/project-dashboard/team') : $this->unavailable('permission_required'),
+            'approvals' => $this->ready($this->approvals->counts($actor), '/api/v1/approvals'),
+            'invitations' => $this->scope->hasPermission($actor, 'employees.provision')
+                ? $this->ready(['pending_count' => DB::table('employee_invitations')->where('status', 'pending')
+                    ->where('expires_at', '>', CarbonImmutable::now('UTC'))->count()]) : $this->unavailable('permission_required'),
+            'onboarding' => $this->scope->hasPermission($actor, 'employees.provision')
+                ? $this->ready(['status_counts' => DB::table('employee_onboarding_records')->select('status')
+                    ->selectRaw('COUNT(*) AS total')->groupBy('status')->get()
+                    ->mapWithKeys(fn ($row) => [$row->status => (int) $row->total])->all()],
+                    '/api/v1/onboarding/review-queue') : $this->unavailable('permission_required'),
+            'documents' => $this->scope->hasPermission($actor, 'employees.documents.review.all')
+                ? $this->ready(['pending_verification_count' => DB::table('employee_documents')
+                    ->where('verification_status', 'pending')->count()], '/api/v1/onboarding/document-review-queue')
+                : $this->unavailable('permission_required'),
+            'policy_compliance' => $this->scope->hasPermission($actor, 'employees.provision')
+                ? $this->ready($this->policyCompliance($employees), '/api/v1/onboarding/policies')
+                : $this->unavailable('permission_required'),
+            'orientation_completion' => $this->unavailable('no_authoritative_mandatory_orientation_catalog'),
+            'notifications' => $this->ready([
+                'unread_count' => DB::table('notifications')->where('notifiable_type', User::class)
+                    ->where('notifiable_id', $actor->getKey())->whereNull('read_at')->count(),
+            ], '/api/v1/notifications'),
+            'activity_reports' => $this->ready(null, '/api/v1/attendance/employees/{employee}/activity-report'),
+            'recent_activity' => $this->unavailable('no_reviewed_admin_activity_feed_contract'),
+            'desktop_connectivity' => $this->scope->hasPermission($actor, 'desktop.presence.view.all')
+                ? $this->ready([
+                    'active_devices' => DB::table('desktop_devices')->where('status', 'active')->count(),
+                    'recent_heartbeat_devices' => DB::table('desktop_devices')->where('status', 'active')
+                        ->where('last_heartbeat_at_utc', '>=', CarbonImmutable::now('UTC')
+                            ->subSeconds((int) config('desktop.presence_online_seconds', 180)))->count(),
+                ], '/api/v1/desktop/presence') : $this->unavailable('permission_required'),
+        ];
+        if ($workspace === 'Admin') {
+            $sections['archived_employees'] = $this->scope->hasPermission($actor, 'employees.lifecycle.manage')
+                ? $this->ready(['count' => (int) ($statusRows['archived'] ?? 0)], '/api/v1/employees/archived')
+                : $this->unavailable('permission_required');
+            $sections['system_health'] = $this->unavailable('no_authoritative_system_health_provider');
+        }
+        $sections['finance'] = $this->scope->hasPermission($actor, 'finance.organization.view')
+            ? $this->ready($this->finance->organizationReport($actor, ['from' => $from, 'to' => $to, 'per_page' => 10]),
+                '/api/v1/finance/reports') : $this->unavailable('permission_required');
+
+        return $sections + $this->dependentSections();
+    }
+
+    /** @return list<array{work_date: string, recorded_days: int, recorded_sessions: int}> */
+    private function attendanceTrend(Builder $employees, string $from, string $to): array
+    {
+        return DB::table('attendance_days as days')
+            ->whereIn('days.employee_id', $employees->select('employees.id'))
+            ->whereBetween('days.work_date', [$from, $to])
+            ->leftJoin('attendance_sessions as sessions', 'sessions.attendance_day_id', '=', 'days.id')
+            ->select('days.work_date')
+            ->selectRaw('COUNT(DISTINCT days.id) AS recorded_days, COUNT(sessions.id) AS recorded_sessions')
+            ->groupBy('days.work_date')->orderBy('days.work_date')->get()
+            ->map(fn ($row) => ['work_date' => $row->work_date, 'recorded_days' => (int) $row->recorded_days,
+                'recorded_sessions' => (int) $row->recorded_sessions])->all();
+    }
+
+    private function exceptionCount(Builder $employees, string $from, string $to): int
+    {
+        return DB::table('attendance_exceptions as exceptions')
+            ->join('attendance_days as days', 'days.id', '=', 'exceptions.attendance_day_id')
+            ->whereIn('exceptions.employee_id', $employees->select('employees.id'))
+            ->whereBetween('days.work_date', [$from, $to])->whereIn('exceptions.status', ['open', 'under_review'])->count();
+    }
+
+    /** @return array<string, int> */
+    private function ownPendingRequests(int $employeeId): array
+    {
+        return [
+            'wfh' => DB::table('employee_wfh_requests')->where('employee_id', $employeeId)->where('status', 'pending')->count(),
+            'overtime' => DB::table('overtime_requests')->where('employee_id', $employeeId)->where('status', 'submitted')->count(),
+            'official_duty' => DB::table('official_duty_requests')->where('employee_id', $employeeId)->where('status', 'pending')->count(),
+            'attendance_corrections' => DB::table('attendance_correction_requests')->where('employee_id', $employeeId)->where('status', 'pending')->count(),
+        ];
+    }
+
+    /** @return list<array{work_date: string, in_session: int, on_break: int}> */
+    private function currentWorkStatus(Builder $employees): array
+    {
+        $today = CarbonImmutable::now((string) config('app.business_timezone', 'Asia/Kolkata'))->toDateString();
+        $now = CarbonImmutable::now('UTC');
+        $rows = DB::table('attendance_sessions as sessions')->join('attendance_days as days', 'days.id', '=', 'sessions.attendance_day_id')
+            ->whereIn('sessions.employee_id', $employees->select('employees.id'))->where('days.work_date', $today)
+            ->where('sessions.status', 'active')->whereNotNull('sessions.check_in_at_utc')->where('sessions.check_in_at_utc', '<=', $now)
+            ->where(fn ($query) => $query->whereNull('sessions.check_out_at_utc')->orWhere('sessions.check_out_at_utc', '>', $now))
+            ->select('sessions.employee_id')
+            ->selectRaw('MAX(CASE WHEN EXISTS (SELECT 1 FROM attendance_break_sessions AS breaks WHERE breaks.attendance_session_id = sessions.id AND breaks.status = ? AND breaks.ended_at_utc IS NULL) THEN 1 ELSE 0 END) AS on_break', ['active'])
+            ->groupBy('sessions.employee_id')->get();
+
+        return [['work_date' => $today, 'in_session' => $rows->where('on_break', 0)->count(), 'on_break' => $rows->where('on_break', 1)->count()]];
+    }
+
+    /** @return array<string, int> */
+    private function projectStatusCounts(User $actor): array
+    {
+        return $this->projects->visible($actor)->select('projects.status')->selectRaw('COUNT(*) AS total')
+            ->groupBy('projects.status')->get()->mapWithKeys(fn ($row) => [$row->status => (int) $row->total])->all();
+    }
+
+    /** @return array<string, mixed> */
+    private function projectTaskWorkload(User $actor): array
+    {
+        $projects = $this->projects->visible($actor)->whereNotIn('projects.status', ['cancelled', 'archived']);
+        $tasks = $this->projects->visibleTasks($actor, (clone $projects)->select('projects.id'));
+        $today = CarbonImmutable::now((string) config('app.business_timezone', 'Asia/Kolkata'))->toDateString();
+        $statusCounts = (clone $tasks)->select('status')->selectRaw('COUNT(*) AS total')->groupBy('status')
+            ->get()->mapWithKeys(fn ($row) => [$row->status => (int) $row->total])->all();
+        $activeTasks = (clone $tasks)->whereNotIn('status', ['completed', 'cancelled']);
+
+        return [
+            'project_count' => (clone $projects)->count(),
+            'task_status_counts' => $statusCounts,
+            'active_task_count' => (clone $activeTasks)->count(),
+            'pending_review_count' => (clone $tasks)->where('status', 'pending_review')->count(),
+            'overdue_task_count' => (clone $tasks)->whereNotNull('due_on')->where('due_on', '<', $today)
+                ->whereNotIn('status', ['completed', 'cancelled', 'on_hold'])->count(),
+            'assigned_employee_count' => (clone $activeTasks)->whereNotNull('assigned_employee_id')->distinct()->count('assigned_employee_id'),
+            'workload_basis' => 'currently_visible_projects_and_authorized_project_tasks',
+        ];
+    }
+
+    /** @return array{recorded_seconds:int, closed_interval_count:int, employee_count:int, basis:string, duration_notice:string} */
+    private function recordedTaskDuration(Builder $employees, User $actor, string $from, string $to): array
+    {
+        $visibleProjects = $this->projects->visible($actor);
+        $visibleTasks = $this->projects->visibleTasks($actor, $visibleProjects);
+        $scopedIntervals = DB::table('employee_task_time_intervals as intervals')
+            ->leftJoin('attendance_days as days', 'days.id', '=', 'intervals.attendance_day_id')
+            ->leftJoin('official_duty_requests as duties', function ($join): void {
+                $join->on('duties.id', '=', 'intervals.official_duty_request_id')
+                    ->on('duties.employee_id', '=', 'intervals.employee_id');
+            })
+            ->whereIn('intervals.employee_id', $employees->select('employees.id'))
+            ->whereIn('intervals.project_task_id', $visibleTasks->select('project_tasks.id'))
+            ->whereNotNull('intervals.ended_at_utc')
+            ->where(function ($query) use ($from, $to): void {
+                $query->whereBetween('days.work_date', [$from, $to])
+                    ->orWhere(function ($dutyOnly) use ($from, $to): void {
+                        $dutyOnly->whereNull('intervals.attendance_day_id')
+                            ->whereBetween('duties.duty_date', [$from, $to]);
+                    });
+            })
+            ->select('intervals.employee_id', 'intervals.started_at_utc', 'intervals.ended_at_utc');
+        $orderedIntervals = DB::query()->fromSub($scopedIntervals, 'scoped_intervals')
+            ->select('employee_id', 'started_at_utc', 'ended_at_utc')
+            ->selectRaw('MAX(ended_at_utc) OVER (PARTITION BY employee_id ORDER BY started_at_utc, ended_at_utc ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS previous_ended_at_utc');
+        $totals = DB::query()->fromSub($orderedIntervals, 'ordered_intervals')
+            ->selectRaw('COALESCE(SUM(GREATEST(0, TIMESTAMPDIFF(MICROSECOND, CASE WHEN previous_ended_at_utc IS NULL OR previous_ended_at_utc < started_at_utc THEN started_at_utc ELSE previous_ended_at_utc END, ended_at_utc))), 0) AS elapsed_microseconds')
+            ->selectRaw('COUNT(*) AS interval_count')
+            ->selectRaw('COUNT(DISTINCT employee_id) AS employee_count')
+            ->selectRaw('COALESCE(SUM(CASE WHEN previous_ended_at_utc > started_at_utc THEN 1 ELSE 0 END), 0) AS overlap_interval_count')
+            ->first();
+
+        return [
+            'recorded_seconds' => intdiv((int) $totals->elapsed_microseconds, 1_000_000),
+            'closed_interval_count' => (int) $totals->interval_count,
+            'overlap_interval_count' => (int) $totals->overlap_interval_count,
+            'employee_count' => (int) $totals->employee_count,
+            'basis' => 'closed_task_timer_intervals_within_current_reporting_and_project_scope',
+            'duration_notice' => 'Recorded task time is not proof of task completion, approved TCR time, billable time, or payroll time. Open timers are excluded and overlapping timer ranges are unioned to avoid double counting.',
+        ];
+    }
+
+    /** @return array{active_required_policies: int, employee_acceptances: int, missing_acceptances: int} */
+    private function policyCompliance(Builder $employees): array
+    {
+        $now = CarbonImmutable::now('UTC');
+        $policies = DB::table('policy_documents')->where('status', 'published')->where('mandatory', true)
+            ->where('effective_from_utc', '<=', $now)->where(fn ($query) => $query->whereNull('retired_at_utc')->orWhere('retired_at_utc', '>', $now));
+        $policyCount = (clone $policies)->count();
+        $employeeIds = (clone $employees)->select('employees.id');
+        $employeeCount = DB::table('employees')->whereIn('id', $employeeIds)->count();
+        $acceptanceCount = DB::table('employee_policy_acceptances as acceptances')
+            ->joinSub(clone $policies->select('id'), 'required_policies', 'required_policies.id', '=', 'acceptances.policy_document_id')
+            ->whereIn('acceptances.employee_id', (clone $employees)->select('employees.id'))->count();
+
+        return ['active_required_policies' => $policyCount, 'employee_acceptances' => $acceptanceCount,
+            'missing_acceptances' => max(0, ($employeeCount * $policyCount) - $acceptanceCount)];
+    }
+
+    /** @return array<string, mixed> */
+    private function dependentSections(): array
+    {
+        return [
+            'tcr' => $this->unavailable('k05_contract_pending'),
+            'leave' => $this->unavailable('reviewed_backend_contract_pending'),
+            'meetings' => $this->unavailable('reviewed_backend_contract_pending'),
+            'performance' => $this->unavailable('reviewed_backend_contract_pending'),
+            'assets' => $this->unavailable('reviewed_backend_contract_pending'),
+        ];
+    }
+
+    /** @return array{availability: string, data: mixed, endpoint: ?string} */
+    private function ready(mixed $data, ?string $endpoint = null): array
+    {
+        return ['availability' => $data === null ? 'link_only' : 'available', 'data' => $data, 'endpoint' => $endpoint];
+    }
+
+    /** @return array{availability: string, reason: string} */
+    private function unavailable(string $reason): array
+    {
+        return ['availability' => 'unavailable', 'reason' => $reason];
+    }
+}

@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\V1\AttendanceCorrectionController;
+use App\Http\Controllers\Api\V1\AttendanceDiscrepancyController;
 use App\Http\Controllers\Api\V1\AttendanceQueryController;
 use App\Http\Controllers\Api\V1\AttendanceReconciliationController;
 use App\Http\Controllers\Api\V1\AttendanceSessionController;
@@ -35,6 +36,7 @@ use App\Http\Controllers\Api\V1\ShiftScheduleController;
 use App\Http\Controllers\Api\V1\TaskTimeController;
 use App\Http\Controllers\Api\V1\WorkModeController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
+use App\Http\Controllers\Api\V1\WorkspaceDashboardController;
 use App\Http\Controllers\Employees\EmployeeDocumentController;
 use App\Http\Controllers\Employees\OnboardingAddressController;
 use App\Http\Controllers\Employees\OnboardingEducationController;
@@ -312,6 +314,8 @@ Route::prefix('v1')
 
         Route::get('/attendance/me/days', [AttendanceQueryController::class, 'ownHistory'])->name('api.v1.attendance.me.days');
         Route::get('/attendance/me/summary', [AttendanceQueryController::class, 'ownSummary'])->name('api.v1.attendance.me.summary');
+        Route::get('/attendance/discrepancies', [AttendanceDiscrepancyController::class, 'index'])
+            ->name('api.v1.attendance.discrepancies.index');
         Route::get('/attendance/employees/{employee}/days', [AttendanceQueryController::class, 'history'])
             ->whereNumber('employee')->name('api.v1.attendance.employees.days');
         Route::get('/attendance/employees/{employee}/summary', [AttendanceQueryController::class, 'summary'])
@@ -343,6 +347,7 @@ Route::prefix('v1')
             ->whereNumber('overtimeRequest')->middleware('throttle:10,1')->name('api.v1.overtime.requests.cancel');
 
         Route::get('/me/workspaces', [WorkspaceController::class, 'index'])->name('api.v1.me.workspaces');
+        Route::get('/dashboard', WorkspaceDashboardController::class)->name('api.v1.dashboard.show');
         Route::get('/me/workspace', [WorkspaceController::class, 'active'])->name('api.v1.me.workspace.active');
         Route::put('/me/workspace', [WorkspaceController::class, 'update'])
             ->middleware('throttle:10,1')->block(10, 10)->name('api.v1.me.workspace.switch');

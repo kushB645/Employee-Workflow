@@ -68,18 +68,8 @@ class ProjectDashboardController extends Controller
             'projects.completion_percent'])->whereNotIn('projects.status', ['cancelled', 'archived'])
             ->orderBy('projects.id')->paginate((int) ($data['per_page'] ?? 20));
         $ids = collect($projects->items())->pluck('id')->all();
-        $work = DB::table('project_tasks')->whereIn('project_id', $ids);
-        if (! $access->allowed($actor, 'projects.view.all') && $employeeId !== null) {
-            $work->where(function (Builder $q) use ($employeeId): void {
-                $q->whereIn('project_id', DB::table('projects')->select('id')
-                    ->where('project_manager_employee_id', $employeeId))
-                    ->orWhereIn('assigned_team_id', DB::table('team_lead_assignments')
-                        ->select('team_id')->where('employee_id', $employeeId)->where('status', 'active')
-                        ->where('effective_from', '<=', now('UTC'))
-                        ->where(fn (Builder $period) => $period->whereNull('effective_to')
-                            ->orWhere('effective_to', '>', now('UTC'))));
-            });
-        }
+        $visibleProjects = DB::table('projects')->whereIn('id', $ids)->select('projects.id');
+        $work = $access->visibleTasks($actor, $visibleProjects);
         $pendingReviews = $ids === [] ? collect() : (clone $work)
             ->where('status', 'pending_review')
             ->select(['id', 'project_id', 'milestone_id', 'title', 'assigned_employee_id',
