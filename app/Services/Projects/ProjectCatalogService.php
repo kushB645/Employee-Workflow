@@ -128,7 +128,13 @@ class ProjectCatalogService
                     ->where('status', '!=', 'completed')->exists())) {
                 throw new ConflictHttpException('Complete project tasks and milestones first.');
             }
-            DB::table('projects')->where('id', $id)->update(['status' => $status, 'updated_at' => CarbonImmutable::now('UTC')]);
+            $now = CarbonImmutable::now('UTC');
+            if ($status !== 'active') {
+                app(EmployeeTaskTimeTrackingService::class)->closeProjectWithinTransaction(
+                    $id, $now, 'project_closed', (int) $actor->getKey(),
+                );
+            }
+            DB::table('projects')->where('id', $id)->update(['status' => $status, 'updated_at' => $now]);
             $this->audit->record($actor, 'projects.status.changed', 'project', $id,
                 ['status' => $project->status], ['status' => $status]);
 
@@ -145,7 +151,11 @@ class ProjectCatalogService
                 ->whereIn('status', ['in_progress', 'pending_review'])->exists()) {
                 throw new ConflictHttpException('Resolve active task work before archiving this project.');
             }
-            DB::table('projects')->where('id', $id)->update(['status' => 'archived', 'updated_at' => CarbonImmutable::now('UTC')]);
+            $now = CarbonImmutable::now('UTC');
+            app(EmployeeTaskTimeTrackingService::class)->closeProjectWithinTransaction(
+                $id, $now, 'project_closed', (int) $actor->getKey(),
+            );
+            DB::table('projects')->where('id', $id)->update(['status' => 'archived', 'updated_at' => $now]);
             $this->audit->record($actor, 'projects.archived', 'project', $id,
                 ['status' => $project->status], ['status' => 'archived']);
 

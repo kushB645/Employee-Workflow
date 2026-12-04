@@ -31,6 +31,7 @@ use App\Http\Controllers\Api\V1\ProjectFinanceController;
 use App\Http\Controllers\Api\V1\ProjectMembershipController;
 use App\Http\Controllers\Api\V1\ProjectWorkController;
 use App\Http\Controllers\Api\V1\ShiftScheduleController;
+use App\Http\Controllers\Api\V1\TaskTimeController;
 use App\Http\Controllers\Api\V1\WorkModeController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
 use App\Http\Controllers\Employees\EmployeeDocumentController;
@@ -67,12 +68,24 @@ Route::prefix('v1/desktop')
         Route::post('/activity-batches', [DesktopActivityController::class, 'sync'])->middleware('throttle:30,1')->name('api.v1.desktop.activity-batches.sync');
         Route::post('/device/credentials/rotate', [DesktopDeviceController::class, 'rotate'])->middleware('throttle:5,1')->name('api.v1.desktop.device.credentials.rotate');
         Route::post('/device/revoke', [DesktopDeviceController::class, 'revokeCurrent'])->middleware('throttle:5,1')->name('api.v1.desktop.device.revoke');
+        Route::get('/task-time/current', [TaskTimeController::class, 'current'])->name('api.v1.desktop.task-time.current');
+        Route::get('/task-time/days/{date}', [TaskTimeController::class, 'day'])->where('date', '\\d{4}-\\d{2}-\\d{2}')->name('api.v1.desktop.task-time.day');
+        Route::post('/projects/{project}/tasks/{task}/task-time/start', [TaskTimeController::class, 'start'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.desktop.task-time.start');
+        Route::post('/projects/{project}/tasks/{task}/task-time/resume', [TaskTimeController::class, 'resume'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.desktop.task-time.resume');
+        Route::post('/projects/{project}/tasks/{task}/task-time/pause', [TaskTimeController::class, 'pause'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.desktop.task-time.pause');
+        Route::post('/projects/{project}/tasks/{task}/task-time/stop', [TaskTimeController::class, 'stop'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.desktop.task-time.stop');
+        Route::post('/projects/{project}/tasks/{task}/task-time/switch', [TaskTimeController::class, 'switch'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.desktop.task-time.switch');
     });
 
 Route::prefix('v1/desktop')
     ->middleware(['auth:sanctum', 'account.eligible'])
     ->group(function (): void {
-        Route::post('/session-handoffs', [DesktopSessionLifecycleController::class, 'issue'])->middleware('throttle:10,1')->name('api.v1.desktop.session-handoffs.issue');
+        Route::post('/session-handoffs', [DesktopSessionLifecycleController::class, 'issue'])->middleware(['workspace.context', 'throttle:10,1'])->name('api.v1.desktop.session-handoffs.issue');
         Route::post('/session-pulse', [DesktopSessionLifecycleController::class, 'pulse'])->middleware('throttle:120,1')->name('api.v1.desktop.session-pulse');
     });
 
@@ -268,6 +281,20 @@ Route::prefix('v1')
             ->whereNumber('session')->middleware('throttle:10,1')->name('api.v1.attendance.me.session-work-summary.submit');
         Route::post('/attendance/me/days/{date}/work-summary', [AttendanceWorkSummaryController::class, 'submit'])
             ->middleware('throttle:10,1')->name('api.v1.attendance.me.work-summary.submit');
+        Route::get('/attendance/me/task-time/current', [TaskTimeController::class, 'current'])
+            ->name('api.v1.attendance.me.task-time.current');
+        Route::get('/attendance/me/task-time/days/{date}', [TaskTimeController::class, 'day'])
+            ->where('date', '\\d{4}-\\d{2}-\\d{2}')->name('api.v1.attendance.me.task-time.day');
+        Route::post('/projects/{project}/tasks/{task}/task-time/start', [TaskTimeController::class, 'start'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.task-time.start');
+        Route::post('/projects/{project}/tasks/{task}/task-time/resume', [TaskTimeController::class, 'resume'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.task-time.resume');
+        Route::post('/projects/{project}/tasks/{task}/task-time/pause', [TaskTimeController::class, 'pause'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.task-time.pause');
+        Route::post('/projects/{project}/tasks/{task}/task-time/stop', [TaskTimeController::class, 'stop'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.task-time.stop');
+        Route::post('/projects/{project}/tasks/{task}/task-time/switch', [TaskTimeController::class, 'switch'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.task-time.switch');
         Route::get('/attendance/employees/{employee}/days/{date}/work-summary', [AttendanceWorkSummaryController::class, 'employee'])
             ->whereNumber('employee')->name('api.v1.attendance.employees.work-summary');
 

@@ -5,6 +5,7 @@ namespace App\Services\Employees;
 use App\Models\Employee;
 use App\Models\User;
 use App\Services\Attendance\WorkModeLifecycleService;
+use App\Services\Projects\EmployeeTaskTimeTrackingService;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Facades\DB;
@@ -52,6 +53,8 @@ class EmployeeArchiveService
                 $actor,
                 'account_inactive',
             );
+            app(EmployeeTaskTimeTrackingService::class)
+                ->closeEmployeeWithinTransaction($employeeId, $at, 'account_inactive', $actor?->getKey());
             $user->account_status = 'disabled';
             $user->save();
 

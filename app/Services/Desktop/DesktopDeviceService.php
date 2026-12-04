@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Services\Employees\EmployeeScopedAuthorization;
 use App\Services\Employees\OrganizationAudit;
 use App\Services\Employees\WfhEligibilityResolver;
+use App\Services\Projects\EmployeeTaskTimeTrackingService;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -457,6 +458,11 @@ class DesktopDeviceService
                 'revoked_by_user_id' => $user->getKey(),
             ]);
             $this->clearLease($locked);
+            app(EmployeeTaskTimeTrackingService::class)
+                ->closeEmployeeWithinTransaction(
+                    (int) $employee->getKey(), $now, 'device_revoked', (int) $user->getKey(),
+                    deviceId: (int) $locked->getKey(),
+                );
             $locked->save();
 
             $this->audit->record($user, 'desktop.device.revoked', 'desktop_device', (int) $locked->getKey(), $before, [

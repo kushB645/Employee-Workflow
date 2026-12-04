@@ -4,6 +4,7 @@ namespace App\Http\Middleware;
 
 use App\Models\DesktopDevice;
 use App\Models\User;
+use App\Services\Desktop\DesktopSessionHandoffService;
 use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Http\Request;
@@ -50,6 +51,13 @@ class AuthenticateDesktopDevice
         }
 
         $request->attributes->set('desktop.device', $device);
+        $workspaceRoleId = app(DesktopSessionHandoffService::class)
+            ->activeWorkspaceRoleIdForDevice($device, $user, CarbonImmutable::now('UTC'));
+        if ($workspaceRoleId !== null) {
+            $request->attributes->set('workspace.user_id', (int) $user->getKey());
+            $request->attributes->set('workspace.role_id', $workspaceRoleId);
+            $request->attributes->set('workspace.invalidated', false);
+        }
 
         return $next($request);
     }

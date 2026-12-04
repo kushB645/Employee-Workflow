@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Services\Employees\EmployeeScopedAuthorization;
 use App\Services\Employees\NotificationPublisher;
 use App\Services\Employees\OrganizationAudit;
+use App\Services\Projects\EmployeeTaskTimeTrackingService;
 use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Builder;
@@ -180,7 +181,17 @@ class OfficialDutyService
             if ($record->status !== 'approved') {
                 throw ValidationException::withMessages(['status' => 'Only approved official duty may be revoked.']);
             }
-            $record->forceFill(['status' => 'revoked', 'field_access_approved' => false])->save();
+            $now = CarbonImmutable::now('UTC');
+            $record->forceFill([
+                'status' => 'revoked', 'field_access_approved' => false,
+                'decided_by_user_id' => $actor->id, 'decided_at_utc' => $now,
+                'decision_reason' => trim($reason),
+            ])->save();
+            app(EmployeeTaskTimeTrackingService::class)
+                ->closeEmployeeWithinTransaction(
+                    (int) $employee->id, $now, 'official_duty_ended', (int) $actor->id,
+                    officialDutyRequestId: $id,
+                );
             $this->audit->record($actor, 'official_duty.revoked', 'official_duty_request', $id,
                 ['status' => 'approved', 'field_access_approved' => true],
                 ['status' => 'revoked', 'field_access_approved' => false, 'reason' => trim($reason)]);

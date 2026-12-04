@@ -5,6 +5,7 @@ namespace App\Services\Employees;
 use App\Models\Employee;
 use App\Models\User;
 use App\Services\Attendance\WorkModeService;
+use App\Services\Projects\EmployeeTaskTimeTrackingService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -108,6 +109,16 @@ class SystemAccessSessionService
                     'status' => 'closed',
                     'updated_at' => $now,
                 ]);
+
+            try {
+                app(EmployeeTaskTimeTrackingService::class)
+                    ->closeEmployeeWithinTransaction(
+                        (int) $employee->getKey(), $now, 'access_session_ended', null,
+                        accessSessionId: (int) $accessSession->id,
+                    );
+            } catch (\Throwable) {
+                // Secure logout must finish even if optional task-time evidence cannot be closed here.
+            }
 
             $hasAnotherActiveSession = DB::table('system_access_sessions')
                 ->where('employee_id', $employee->getKey())

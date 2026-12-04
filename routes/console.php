@@ -12,6 +12,7 @@ Artisan::command('inspire', function () {
 })->purpose('Display an inspiring quote');
 
 Schedule::command('attendance:reconcile-expired-work-modes')->everyMinute()->withoutOverlapping();
+Schedule::command('task-time:reconcile-expired')->everyMinute()->withoutOverlapping();
 
 Artisan::command('notifications:dispatch', function (): void {
     if (config('queue.default') !== 'database') {

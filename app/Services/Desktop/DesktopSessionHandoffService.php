@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Services\Employees\MfaSessionVerifier;
 use App\Services\Employees\OrganizationAudit;
 use App\Services\Employees\SystemAccessSessionService;
+use App\Services\Employees\WorkspaceContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -54,6 +55,15 @@ class DesktopSessionHandoffService
             || ! app(MfaSessionVerifier::class)->matches($actor, $request->session()->get('auth.mfa_verified')))) {
             abort(401);
         }
+        $workspaces = app(WorkspaceContext::class);
+        $workspace = $workspaces->activeWorkspace($request, $actor);
+        if ($workspace === null && ! $workspaces->hasInvalidatedWorkspace($request, $actor)) {
+            $workspaces->initialize($request, $actor);
+            $workspace = $workspaces->activeWorkspace($request, $actor);
+        }
+        $workspaceRoleId = $workspace['id'] ?? null;
+        abort_if($workspaceRoleId === null || ! $actor->roles()->whereKey($workspaceRoleId)
+            ->where('roles.guard_name', 'web')->exists(), 409, 'Select an active workspace before connecting the desktop app.');
         $employee = Employee::query()
             ->where('user_id', $actor->getKey())
             ->where('status', 'active')
@@ -123,6 +133,7 @@ class DesktopSessionHandoffService
             $accessSession,
             $handoffHash,
             $sessionRef,
+            $workspaceRoleId,
             $mfaConfirmedAt,
             $mfaSecretDigest,
             $systemSession,
@@ -134,6 +145,7 @@ class DesktopSessionHandoffService
                 'employee_id' => (int) $employee->getKey(),
                 'system_access_session_id' => $accessSession['system_access_session_id'],
                 'session_ref' => $sessionRef,
+                'workspace_role_id' => (int) $workspaceRoleId,
                 'mfa_confirmed_at_utc' => $mfaConfirmedAt,
                 'mfa_secret_digest' => $mfaSecretDigest,
                 'expires_at_utc' => $expiresAt->format('Y-m-d\TH:i:s.u\Z'),
@@ -145,6 +157,7 @@ class DesktopSessionHandoffService
                     'system_access_session_id' => $accessSession['system_access_session_id'],
                     'employee_id' => (int) $employee->getKey(),
                     'user_id' => (int) $employee->user_id,
+                    'workspace_role_id' => (int) $workspaceRoleId,
                     'mfa_confirmed_at_utc' => $mfaConfirmedAt,
                     'mfa_secret_digest' => $mfaSecretDigest,
                 ],
@@ -171,7 +184,7 @@ class DesktopSessionHandoffService
     }
 
     /** @param array{handoff_code: string} $data
-     * @return array{device_id: int, employee_id: int, system_access_session_id: int, session_ref: string, server_now_utc: string}
+     * @return array{device_id: int, employee_id: int, system_access_session_id: int, session_ref: string, workspace_role_id: int, server_now_utc: string}
      */
     public function consume(User $actor, DesktopDevice $device, array $data, int $accessTokenId): array
     {
@@ -219,6 +232,7 @@ class DesktopSessionHandoffService
                 ->first(['logged_in_at_utc', 'session_fingerprint']);
 
             $currentMfaConfirmedAt = $currentUser?->two_factor_confirmed_at?->utc()->format('Y-m-d H:i:s.u');
+            $workspaceRoleId = (int) ($handoff['workspace_role_id'] ?? 0);
             $activeBinding = $cache->get($this->activeSessionKey((int) $device->getKey()));
             if ($employee === null || $currentUser === null || ! $currentUser->canCompleteAuthentication()
                 || $currentMfaConfirmedAt !== ($handoff['mfa_confirmed_at_utc'] ?? null)
@@ -228,6 +242,8 @@ class DesktopSessionHandoffService
                 || (int) ($activeBinding['system_access_session_id'] ?? 0) !== $accessSessionId
                 || (int) ($activeBinding['employee_id'] ?? 0) !== (int) $employee->getKey()
                 || (int) ($activeBinding['user_id'] ?? 0) !== (int) $currentUser->getKey()
+                || (int) ($activeBinding['workspace_role_id'] ?? 0) !== $workspaceRoleId
+                || ! $currentUser->roles()->whereKey($workspaceRoleId)->where('roles.guard_name', 'web')->exists()
                 || ($activeBinding['mfa_confirmed_at_utc'] ?? null) !== $currentMfaConfirmedAt
                 || ($activeBinding['mfa_secret_digest'] ?? null) !== ($handoff['mfa_secret_digest'] ?? null)
                 || ! $this->isLiveBrowserSession((int) $currentUser->getKey(), (string) $accessSession->session_fingerprint, CarbonImmutable::now('UTC'))
@@ -248,6 +264,7 @@ class DesktopSessionHandoffService
                 'employee_id' => (int) $employee->getKey(),
                 'system_access_session_id' => $accessSessionId,
                 'session_ref' => $handoff['session_ref'],
+                'workspace_role_id' => $workspaceRoleId,
                 'server_now_utc' => CarbonImmutable::now('UTC')->format('Y-m-d\TH:i:s.u\Z'),
             ];
         });
@@ -292,6 +309,8 @@ class DesktopSessionHandoffService
             || ! $this->mfaSnapshotMatches($user, $binding['mfa_secret_digest'] ?? null)
             || ($binding['mfa_confirmed_at_utc'] ?? null) !== $user->two_factor_confirmed_at?->utc()->format('Y-m-d H:i:s.u')
             || ! $this->withinMaximumSessionDuration($accessSession->logged_in_at_utc, $now)
+            || ! $user->roles()->whereKey((int) ($binding['workspace_role_id'] ?? 0))
+                ->where('roles.guard_name', 'web')->exists()
             || ! $this->isLiveBrowserSession((int) $user->getKey(), (string) $accessSession->session_fingerprint, $now)) {
             $cache->forget($this->activeSessionKey($deviceId));
 
@@ -299,6 +318,44 @@ class DesktopSessionHandoffService
         }
 
         return true;
+    }
+
+    public function activeSystemAccessSessionId(DesktopDevice $device, User $actor, CarbonImmutable $now): ?int
+    {
+        $binding = Cache::store('database')->get($this->activeSessionKey((int) $device->getKey()));
+        if (! is_array($binding)
+            || (int) ($binding['employee_id'] ?? 0) !== (int) $device->employee_id
+            || (int) ($binding['user_id'] ?? 0) !== (int) $actor->getKey()
+            || (int) ($binding['workspace_role_id'] ?? 0) !== (int) request()->attributes->get('workspace.role_id', 0)) {
+            return null;
+        }
+        $sessionId = (int) ($binding['system_access_session_id'] ?? 0);
+
+        return $sessionId > 0 && $this->isBoundSessionActive(
+            (int) $device->getKey(), (int) $device->employee_id, $sessionId, $now,
+        ) ? $sessionId : null;
+    }
+
+    public function activeWorkspaceRoleIdForDevice(DesktopDevice $device, User $actor, CarbonImmutable $now): ?int
+    {
+        $binding = Cache::store('database')->get($this->activeSessionKey((int) $device->getKey()));
+        if (! is_array($binding)
+            || (int) ($binding['employee_id'] ?? 0) !== (int) $device->employee_id
+            || (int) ($binding['user_id'] ?? 0) !== (int) $actor->getKey()) {
+            return null;
+        }
+        $roleId = (int) ($binding['workspace_role_id'] ?? 0);
+        $sessionId = (int) ($binding['system_access_session_id'] ?? 0);
+
+        return $roleId > 0 && $sessionId > 0 && $this->isBoundSessionActive(
+            (int) $device->getKey(), (int) $device->employee_id, $sessionId, $now,
+        ) ? $roleId : null;
+    }
+
+    public function clearBindingsForAccessSession(int $employeeId, int $accessSessionId): void
+    {
+        DesktopDevice::query()->where('employee_id', $employeeId)->orderBy('id')->pluck('id')
+            ->each(fn ($deviceId) => $this->clearDeviceBinding((int) $deviceId, $accessSessionId));
     }
 
     public function clearDeviceBinding(int $deviceId, int $accessSessionId): void

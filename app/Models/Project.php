@@ -35,6 +35,11 @@ class Project extends Model
         return $this->hasMany(ProjectTask::class);
     }
 
+    public function taskTimeIntervals(): HasMany
+    {
+        return $this->hasMany(EmployeeTaskTimeInterval::class);
+    }
+
     public function revenueRecords(): HasMany
     {
         return $this->hasMany(ProjectRevenueRecord::class);
