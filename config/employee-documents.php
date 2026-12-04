@@ -60,15 +60,17 @@ return [
     'types' => array_merge([
         'identity', 'pan_card', 'masked_aadhaar', 'passport_identity', 'voter_identity', 'driving_licence',
         'address_proof', 'education_certificate', 'education_marksheet', 'passport_photo', 'bank_account_proof',
+        'salary_slip', 'form16',
     ], array_keys($employmentEvidence)),
     'employment_evidence' => $employmentEvidence,
     'latest_employer_evidence_types' => $latestEmployerEvidenceTypes,
     'salary_slip_type' => 'employment_salary_slip',
+    'current_salary_slip_type' => 'salary_slip',
     'salary_evidence_types' => [
         'employment_salary_slip', 'employment_previous_offer', 'employment_appointment_letter',
         'employment_contract_excerpt', 'employment_salary_revision', 'employment_full_and_final',
         'employment_salary_certificate', 'employment_salary_tds_declaration', 'employment_annual_salary_tds_certificate',
-        'bank_account_proof',
+        'bank_account_proof', 'salary_slip', 'form16',
     ],
     'requirements' => $requirements,
     'exception_reason_codes' => ['not_issued', 'pending_issuance', 'unavailable'],

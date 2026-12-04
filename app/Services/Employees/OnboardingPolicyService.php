@@ -5,7 +5,9 @@ namespace App\Services\Employees;
 use App\Models\Employee;
 use App\Models\User;
 use Carbon\CarbonImmutable;
+use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Storage;
@@ -34,7 +36,7 @@ class OnboardingPolicyService
         private readonly OrganizationAudit $audit,
     ) {}
 
-    public function current(User $actor): array
+    public function current(User $actor, ?Request $request = null): array
     {
         $employee = Employee::query()->where('user_id', $actor->id)->firstOrFail();
         Gate::forUser($actor)->authorize('viewProfile', $employee);
@@ -50,6 +52,7 @@ class OnboardingPolicyService
             'id' => (int) $policy->id, 'policy_type' => $policy->policy_type, 'version' => $policy->version,
             'title' => $policy->title, 'sha256' => $policy->sha256, 'mandatory' => (bool) $policy->mandatory,
             'accepted' => in_array((int) $policy->id, $accepted, true),
+            'read_completed' => $this->hasReadCompleted($request, (int) $employee->id, (int) $policy->id, (string) $policy->sha256),
             'content_url' => route('api.v1.onboarding.policies.content', ['policy' => $policy->id]),
         ])->all()];
     }
@@ -63,15 +66,67 @@ class OnboardingPolicyService
         return $this->verifiedPath($policy);
     }
 
+    public function rememberContentOpened(User $actor, int $policyId, Request $request): void
+    {
+        if (! $request->hasSession()) {
+            throw new ServiceUnavailableHttpException(null, 'The authenticated onboarding session is unavailable.');
+        }
+        $employee = Employee::query()->where('user_id', $actor->id)->firstOrFail();
+        Gate::forUser($actor)->authorize('viewProfile', $employee);
+        $policy = $this->currentPublishedPolicy($policyId);
+        $this->verifiedPath($policy);
+        $request->session()->put($this->readSessionKey((int) $employee->id, $policyId, (string) $policy->sha256), [
+            'opened_at_utc' => CarbonImmutable::now('UTC')->toISOString(), 'read_completed' => false,
+        ]);
+    }
+
+    /** @return array{policy_id: int, read_completed: bool, read_at_utc: string} */
+    public function recordRead(User $actor, int $policyId, array $input, Request $request): array
+    {
+        if (array_diff(array_keys($input), ['scroll_acknowledged']) !== []) {
+            throw ValidationException::withMessages(['policy' => 'Provide only the scroll acknowledgement.']);
+        }
+        Validator::make($input, ['scroll_acknowledged' => ['required', 'accepted']])->validate();
+        if (! $request->hasSession()) {
+            throw new ServiceUnavailableHttpException(null, 'The authenticated onboarding session is unavailable.');
+        }
+        $employee = Employee::query()->where('user_id', $actor->id)->firstOrFail();
+        Gate::forUser($actor)->authorize('viewProfile', $employee);
+        $policy = $this->currentPublishedPolicy($policyId);
+        $key = $this->readSessionKey((int) $employee->id, $policyId, (string) $policy->sha256);
+        $state = $request->session()->get($key);
+        if (! is_array($state) || ! isset($state['opened_at_utc'])) {
+            throw ValidationException::withMessages(['policy' => 'Open this policy in the current onboarding session before marking it read.']);
+        }
+        if (($state['read_completed'] ?? false) === true) {
+            return ['policy_id' => $policyId, 'read_completed' => true, 'read_at_utc' => (string) $state['read_at_utc']];
+        }
+
+        $readAt = CarbonImmutable::now('UTC');
+        $state['read_completed'] = true;
+        $state['read_at_utc'] = $readAt->toISOString();
+        $request->session()->put($key, $state);
+        $this->audit->record($actor, 'onboarding.policy_read_completed', 'policy_document', $policyId, null, [
+            'policy_type' => $policy->policy_type, 'version' => $policy->version, 'policy_sha256' => $policy->sha256,
+            'evidence' => 'authenticated_client_scroll_acknowledgement',
+        ]);
+
+        return ['policy_id' => $policyId, 'read_completed' => true, 'read_at_utc' => $readAt->toISOString()];
+    }
+
     /** @return array{policy_id: int, accepted: bool, accepted_at_utc: string} */
-    public function accept(User $actor, int $policyId, array $input): array
+    public function accept(User $actor, int $policyId, array $input, Request $request): array
     {
         if (array_diff(array_keys($input), ['scroll_acknowledged']) !== []) {
             throw ValidationException::withMessages(['policy' => 'Provide only the scroll acknowledgement.']);
         }
         Validator::make($input, ['scroll_acknowledged' => ['required', 'accepted']])->validate();
 
-        return DB::transaction(function () use ($actor, $policyId): array {
+        if (! $request->hasSession()) {
+            throw new ServiceUnavailableHttpException(null, 'The authenticated onboarding session is unavailable.');
+        }
+
+        return DB::transaction(function () use ($actor, $policyId, $request): array {
             $employee = Employee::query()->where('user_id', $actor->id)->lockForUpdate()->firstOrFail();
             $user = User::query()->whereKey($actor->id)->lockForUpdate()->firstOrFail();
             $this->onboarding->assertEditable($user, $employee);
@@ -81,11 +136,23 @@ class OnboardingPolicyService
                 || ($policy->retired_at_utc !== null && CarbonImmutable::parse($policy->retired_at_utc, 'UTC')->lessThanOrEqualTo(CarbonImmutable::now('UTC')))) {
                 throw new NotFoundHttpException;
             }
-            $this->verifiedPath($policy);
             $existing = DB::table('employee_policy_acceptances')->where('employee_id', $employee->id)
                 ->where('policy_document_id', $policyId)->lockForUpdate()->first();
             if ($existing !== null) {
                 return ['policy_id' => $policyId, 'accepted' => true, 'accepted_at_utc' => (string) $existing->accepted_at_utc];
+            }
+            $this->verifiedPath($policy);
+            $currentPolicies = $this->publishedPolicies();
+            if ($currentPolicies->isEmpty()) {
+                throw ValidationException::withMessages(['policy' => 'No current policy documents are available to accept.']);
+            }
+            foreach ($currentPolicies as $currentPolicy) {
+                $readState = $request->session()->get($this->readSessionKey(
+                    (int) $employee->id, (int) $currentPolicy->id, (string) $currentPolicy->sha256,
+                ));
+                if (! is_array($readState) || ($readState['read_completed'] ?? false) !== true) {
+                    throw ValidationException::withMessages(['policy' => 'Read every current policy before accepting any policy.']);
+                }
             }
             $now = CarbonImmutable::now('UTC');
             DB::table('employee_policy_acceptances')->insert([
@@ -212,6 +279,31 @@ class OnboardingPolicyService
         }
 
         return $policy;
+    }
+
+    private function publishedPolicies(): Collection
+    {
+        $now = CarbonImmutable::now('UTC');
+
+        return DB::table('policy_documents')->where('status', 'published')
+            ->where('effective_from_utc', '<=', $now)
+            ->where(fn ($query) => $query->whereNull('retired_at_utc')->orWhere('retired_at_utc', '>', $now))
+            ->orderBy('id')->get(['id', 'policy_type', 'version', 'sha256']);
+    }
+
+    private function readSessionKey(int $employeeId, int $policyId, string $sha256): string
+    {
+        return 'onboarding.policy_read.'.$employeeId.'.'.$policyId.'.'.strtolower($sha256);
+    }
+
+    private function hasReadCompleted(?Request $request, int $employeeId, int $policyId, string $sha256): bool
+    {
+        if ($request === null || ! $request->hasSession()) {
+            return false;
+        }
+        $state = $request->session()->get($this->readSessionKey($employeeId, $policyId, $sha256));
+
+        return is_array($state) && ($state['read_completed'] ?? false) === true;
     }
 
     private function verifiedPath(object $policy): string

@@ -26,6 +26,7 @@ use Carbon\CarbonImmutable;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -132,6 +133,22 @@ class EmployeeFoundationTest extends TestCase
     {
         if ($this->testConnection !== null) {
             $employeeIds = $this->created['employees'];
+
+            if ($this->created['users'] !== []) {
+                $batches = $this->testConnection->table('employee_import_batches')
+                    ->whereIn('issued_by_user_id', $this->created['users'])
+                    ->get(['id', 'storage_disk', 'storage_key']);
+                foreach ($batches as $batch) {
+                    if ($batch->storage_disk === 'private') {
+                        Storage::disk('private')->delete($batch->storage_key);
+                    }
+                }
+                $batchIds = $batches->pluck('id');
+                if ($batchIds->isNotEmpty()) {
+                    $this->testConnection->table('employee_import_rows')->whereIn('employee_import_batch_id', $batchIds)->delete();
+                    $this->testConnection->table('employee_import_batches')->whereIn('id', $batchIds)->delete();
+                }
+            }
 
             if ($employeeIds !== []) {
                 $this->testConnection->table('employee_onboarding_records')->whereIn('employee_id', $employeeIds)->delete();
@@ -335,6 +352,116 @@ class EmployeeFoundationTest extends TestCase
             DB::table('employee_policy_acceptances')->where('employee_id', $employee->id)->delete();
             DB::table('policy_documents')->where('id', $policyId)->delete();
         }
+    }
+
+    public function test_employee_import_previews_duplicates_then_creates_only_pending_onboarding_accounts_once(): void
+    {
+        Storage::fake('private');
+        Mail::fake();
+        config([
+            'app.invitation_url' => 'https://portal.example.test/activate',
+            'mail.default' => 'array',
+            'auth.employee_invitation_expire_minutes' => 1440,
+        ]);
+        $this->seed(DatabaseSeeder::class);
+        $organization = $this->createOrganization();
+        $manager = $this->createEmployee($organization['designation'], $organization['office']);
+        $managerUser = $manager->user()->firstOrFail();
+        $managerUser->forceFill([
+            'account_status' => 'active',
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'must_change_password' => false,
+        ])->save();
+        $managerUser->assignRole(Role::findByName('Employee', 'web'));
+
+        $existing = $this->createEmployee($organization['designation'], $organization['office']);
+        $existingUser = $existing->user()->firstOrFail();
+        $existingUser->forceFill([
+            'account_status' => 'active',
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'must_change_password' => false,
+        ])->save();
+        $existingUser->assignRole(Role::findByName('Employee', 'web'));
+
+        $employeeActor = $this->createEmployee($organization['designation'], $organization['office']);
+        $employeeUser = $employeeActor->user()->firstOrFail();
+        $employeeUser->forceFill([
+            'account_status' => 'active',
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'must_change_password' => false,
+        ])->save();
+        $employeeUser->assignRole(Role::findByName('Employee', 'web'));
+
+        $hr = $this->createEmployee($organization['designation'], $organization['office']);
+        $hrUser = $hr->user()->firstOrFail();
+        $hrUser->forceFill([
+            'account_status' => 'active',
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'must_change_password' => false,
+        ])->save();
+        $hrUser->assignRole(Role::findByName('HR', 'web'));
+
+        $events = 0;
+        Event::listen(EmployeeInvitationIssued::class, static function () use (&$events): void {
+            $events++;
+        });
+        $headers = ['full_name', 'official_email', 'mobile_number', 'department_id', 'designation_id', 'office_id',
+            'reporting_manager_employee_id', 'team_id', 'joining_date', 'pre_onboarding_date', 'employment_type'];
+        $email = 'import-'.strtolower(bin2hex(random_bytes(5))).'@example.test';
+        $joining = CarbonImmutable::now('UTC')->toDateString();
+        $prior = CarbonImmutable::now('UTC')->subDay()->toDateString();
+        $validRow = ['Imported Synthetic Employee', $email, '+91 12345 67890', (string) $organization['department']->id,
+            (string) $organization['designation']->id, (string) $organization['office']->id, (string) $manager->id,
+            (string) $organization['team']->id, $joining, $prior, 'Full-time'];
+        $duplicateRow = ['Duplicate Synthetic Employee', $existingUser->email, '+91 12345 67891',
+            (string) $organization['department']->id, (string) $organization['designation']->id,
+            (string) $organization['office']->id, (string) $manager->id, '', $joining, $prior, 'Full-time'];
+        $encodeRow = static fn (array $cells): string => implode(',', array_map(
+            static fn (string $cell): string => '"'.str_replace('"', '""', $cell).'"',
+            $cells,
+        ));
+        $csv = implode("\r\n", [$encodeRow($headers), $encodeRow($validRow), $encodeRow($duplicateRow)])."\r\n";
+
+        $this->selectWorkspaceForTest($employeeUser->fresh(), 'Employee');
+        Sanctum::actingAs($employeeUser->fresh(), [], 'web');
+        $this->post('/api/v1/employee-imports/preview', [
+            'file' => UploadedFile::fake()->createWithContent('employees.csv', $csv),
+        ], ['Accept' => 'application/json'])->assertForbidden();
+
+        Auth::forgetGuards();
+        $this->selectWorkspaceForTest($hrUser->fresh(), 'HR');
+        Sanctum::actingAs($hrUser->fresh(), [], 'web');
+        $preview = $this->post('/api/v1/employee-imports/preview', [
+            'file' => UploadedFile::fake()->createWithContent('employees.csv', $csv),
+        ], ['Accept' => 'application/json'])->assertCreated()
+            ->assertJsonPath('data.valid_rows', 1)
+            ->assertJsonPath('data.rejected_rows', 1)
+            ->assertJsonPath('rows.1.errors.official_email.0', 'invalid_or_duplicate_value')
+            ->json();
+        $batchId = $preview['data']['id'];
+        $this->assertArrayNotHasKey('storage_key', $preview['data']);
+        $this->assertStringNotContainsString($email, json_encode($preview, JSON_THROW_ON_ERROR));
+
+        $result = $this->postJson('/api/v1/employee-imports/'.$batchId.'/confirm')
+            ->assertOk()
+            ->assertJsonPath('data.status', 'completed_with_errors')
+            ->assertJsonPath('data.created_rows', 1)
+            ->assertJsonPath('data.rejected_rows', 1);
+        $createdId = $result->json('rows.0.employee_id');
+        $this->assertNotNull($createdId);
+        $createdEmployee = Employee::query()->findOrFail($createdId);
+        $this->created['employees'][] = (int) $createdEmployee->id;
+        $this->created['users'][] = (int) $createdEmployee->user_id;
+        $this->assertSame('pending', $createdEmployee->user()->value('account_status'));
+        $this->assertSame('draft', $this->testConnection->table('employee_onboarding_records')
+            ->where('employee_id', $createdId)->value('status'));
+        $this->assertSame(1, $events);
+
+        $this->postJson('/api/v1/employee-imports/'.$batchId.'/confirm')->assertOk()
+            ->assertJsonPath('data.created_rows', 1);
+        $this->assertSame(1, $events);
+        $this->getJson('/api/v1/employee-imports/'.$batchId)->assertOk()
+            ->assertJsonPath('data.status', 'completed_with_errors');
     }
 
     public function test_employee_provisioning_requires_hr_permission_and_rejects_escalation_and_invalid_references(): void

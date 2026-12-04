@@ -29,20 +29,27 @@ class CentralApprovalController extends Controller
     public function decide(Request $request, string $category, string $id, CentralApprovalService $approvals): JsonResponse
     {
         $data = $request->validate([
-            'decision' => ['required', Rule::in(['approved', 'rejected'])],
+            'decision' => ['required', Rule::in($category === 'tcr'
+                ? ['approved', 'rejected', 'clarification_requested', 'modified']
+                : ($category === 'leave' ? ['approved', 'rejected', 'clarification_requested'] : ['approved', 'rejected']))],
             'reason' => ['required', 'string', 'min:3', 'max:2000'],
             'approved_minutes' => [$category === 'overtime' ? 'required_if:decision,approved' : 'prohibited', 'nullable', 'integer', 'min:1', 'max:65535'],
+            'entry_adjustments' => [$category === 'tcr' ? 'sometimes' : 'prohibited', 'array', 'max:50'],
+            'entry_adjustments.*' => ['required', 'array:entry_id,hours,minutes'],
+            'entry_adjustments.*.entry_id' => ['required', 'integer', 'min:1'],
+            'entry_adjustments.*.hours' => ['required', 'integer', 'min:0', 'max:24'],
+            'entry_adjustments.*.minutes' => ['required', 'integer', 'min:0', 'max:59'],
         ]);
 
         return response()->json(['data' => $approvals->decide($this->actor($request), $category, (int) $id,
-            $data['decision'], $data['reason'] ?? null, $data['approved_minutes'] ?? null)]);
+            $data['decision'], $data['reason'] ?? null, $data['approved_minutes'] ?? null, $data['entry_adjustments'] ?? [])]);
     }
 
     private function filters(Request $request): array
     {
         $data = $request->validate([
-            'category' => ['sometimes', Rule::in(['wfh', 'overtime', 'attendance_correction'])],
-            'status' => ['sometimes', Rule::in(['pending', 'approved', 'rejected', 'cancelled', 'withdrawn'])],
+            'category' => ['sometimes', Rule::in(['wfh', 'overtime', 'attendance_correction', 'tcr', 'incentive', 'leave'])],
+            'status' => ['sometimes', Rule::in(['pending', 'approved', 'rejected', 'cancelled', 'withdrawn', 'clarification_requested', 'locked'])],
             'from' => ['sometimes', 'date_format:Y-m-d'],
             'to' => ['sometimes', 'date_format:Y-m-d', 'after_or_equal:from'],
             'per_page' => ['sometimes', 'integer', 'min:1', 'max:100'],

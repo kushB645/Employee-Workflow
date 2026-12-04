@@ -11,6 +11,7 @@ use App\Models\Office;
 use App\Models\Team;
 use App\Models\User;
 use Carbon\CarbonImmutable;
+use Closure;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
@@ -48,13 +49,13 @@ class EmployeeProvisioningService
      * }  $data
      * @return array{employee: Employee, user: User, invitation: EmployeeInvitation}
      */
-    public function provision(User $actor, array $data): array
+    public function provision(User $actor, array $data, ?Closure $onProvisioned = null): array
     {
         $data = $this->validateProvisioningInput($data);
         $this->invitationDelivery->assertAvailable();
 
         try {
-            return $this->structureLock->run(function () use ($actor, $data): array {
+            return $this->structureLock->run(function () use ($actor, $data, $onProvisioned): array {
                 $provisioner = User::query()->whereKey($actor->getKey())->lockForUpdate()->firstOrFail();
                 $this->authorizeProvisioner($provisioner);
                 $this->assertReferencesAreCurrent($data);
@@ -153,6 +154,7 @@ class EmployeeProvisioningService
                     'created_at' => now('UTC'),
                     'updated_at' => now('UTC'),
                 ]);
+                $onProvisioned?->__invoke($employee, $user, $issued['invitation']);
                 Event::dispatch(new EmployeeInvitationIssued($issued['invitation'], $issued['token']));
 
                 return [
@@ -176,7 +178,7 @@ class EmployeeProvisioningService
     /**
      * @param  array<string, mixed>  $data
      */
-    private function assertReferencesAreCurrent(array $data): void
+    public function assertReferencesAreCurrent(array $data): void
     {
         $department = Department::query()
             ->whereKey((int) $data['department_id'])
@@ -254,7 +256,7 @@ class EmployeeProvisioningService
      * @param  array<string, mixed>  $data
      * @return array<string, mixed>
      */
-    private function validateProvisioningInput(array $data): array
+    public function validateProvisioningInput(array $data): array
     {
         $rules = [
             'full_name' => ['required', 'string', 'max:255'],

@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\V1\AssetController;
 use App\Http\Controllers\Api\V1\AttendanceCorrectionController;
 use App\Http\Controllers\Api\V1\AttendanceQueryController;
 use App\Http\Controllers\Api\V1\AttendanceReconciliationController;
@@ -7,27 +8,40 @@ use App\Http\Controllers\Api\V1\AttendanceSessionController;
 use App\Http\Controllers\Api\V1\AttendanceWorkSummaryController;
 use App\Http\Controllers\Api\V1\BiometricDeviceIngestionController;
 use App\Http\Controllers\Api\V1\BiometricManagementController;
+use App\Http\Controllers\Api\V1\CalendarController;
 use App\Http\Controllers\Api\V1\CentralApprovalController;
+use App\Http\Controllers\Api\V1\CompensationController;
 use App\Http\Controllers\Api\V1\DesktopActivityController;
 use App\Http\Controllers\Api\V1\DesktopDeviceController;
 use App\Http\Controllers\Api\V1\DesktopPresenceController;
+use App\Http\Controllers\Api\V1\EmployeeDirectoryController;
+use App\Http\Controllers\Api\V1\EmployeeExitController;
+use App\Http\Controllers\Api\V1\EmployeeImportController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationActivationController;
 use App\Http\Controllers\Api\V1\EmployeeInvitationController;
 use App\Http\Controllers\Api\V1\EmployeeOfficeAssignmentController;
 use App\Http\Controllers\Api\V1\EmployeeOnboardingController;
 use App\Http\Controllers\Api\V1\EmployeeProvisioningController;
 use App\Http\Controllers\Api\V1\EmployeeWfhRequestController;
+use App\Http\Controllers\Api\V1\HolidayManagementController;
+use App\Http\Controllers\Api\V1\LeaveManagementController;
 use App\Http\Controllers\Api\V1\MeController;
+use App\Http\Controllers\Api\V1\MeetingController;
 use App\Http\Controllers\Api\V1\MfaController;
+use App\Http\Controllers\Api\V1\NoticeController;
 use App\Http\Controllers\Api\V1\NotificationController;
 use App\Http\Controllers\Api\V1\OrganizationCatalogController;
 use App\Http\Controllers\Api\V1\OrganizationStructureController;
 use App\Http\Controllers\Api\V1\OvertimeRequestController;
+use App\Http\Controllers\Api\V1\PerformanceManagementController;
+use App\Http\Controllers\Api\V1\PerformanceRecordController;
 use App\Http\Controllers\Api\V1\ProjectCatalogController;
 use App\Http\Controllers\Api\V1\ProjectDashboardController;
 use App\Http\Controllers\Api\V1\ProjectMembershipController;
 use App\Http\Controllers\Api\V1\ProjectWorkController;
+use App\Http\Controllers\Api\V1\SalaryDocumentController;
 use App\Http\Controllers\Api\V1\ShiftScheduleController;
+use App\Http\Controllers\Api\V1\TcrController;
 use App\Http\Controllers\Api\V1\WorkModeController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
 use App\Http\Controllers\Employees\EmployeeDocumentController;
@@ -115,6 +129,8 @@ Route::prefix('v1')
         Route::get('/onboarding/policies', [OnboardingPolicyController::class, 'index'])->name('api.v1.onboarding.policies.index');
         Route::get('/onboarding/policies/{policy}/content', [OnboardingPolicyController::class, 'content'])
             ->whereNumber('policy')->middleware('throttle:20,1')->name('api.v1.onboarding.policies.content');
+        Route::post('/onboarding/policies/{policy}/read', [OnboardingPolicyController::class, 'read'])
+            ->whereNumber('policy')->middleware('throttle:20,1')->name('api.v1.onboarding.policies.read');
         Route::post('/onboarding/policies/{policy}/accept', [OnboardingPolicyController::class, 'accept'])
             ->whereNumber('policy')->middleware('throttle:10,1')->name('api.v1.onboarding.policies.accept');
         Route::post('/onboarding/policies', [OnboardingPolicyController::class, 'upload'])
@@ -148,9 +164,9 @@ Route::prefix('v1')
         Route::get('/approvals', [CentralApprovalController::class, 'index'])->name('api.v1.approvals.index');
         Route::get('/approvals/counts', [CentralApprovalController::class, 'counts'])->name('api.v1.approvals.counts');
         Route::get('/approvals/{category}/{id}', [CentralApprovalController::class, 'show'])
-            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction'])->whereNumber('id')->name('api.v1.approvals.show');
+            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction', 'tcr', 'incentive'])->whereNumber('id')->name('api.v1.approvals.show');
         Route::post('/approvals/{category}/{id}/decision', [CentralApprovalController::class, 'decide'])
-            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction'])->whereNumber('id')
+            ->whereIn('category', ['wfh', 'overtime', 'attendance_correction', 'tcr', 'incentive'])->whereNumber('id')
             ->middleware('throttle:20,1')->name('api.v1.approvals.decide');
 
         Route::get('/employees/{employee}/office-assignments', [EmployeeOfficeAssignmentController::class, 'index'])
@@ -322,6 +338,141 @@ Route::prefix('v1')
             ->middleware(['permission:wfh.requests.manage-own', 'throttle:10,1'])->whereNumber('wfhRequest')->name('api.v1.wfh-requests.cancel');
         Route::post('/wfh-requests/{wfhRequest}/revoke', [EmployeeWfhRequestController::class, 'revoke'])
             ->middleware(['permission:wfh.requests.decide', 'throttle:20,1'])->whereNumber('wfhRequest')->name('api.v1.wfh-requests.revoke');
+
+        Route::get('/tcr/daily/{workDate}', [TcrController::class, 'show'])
+            ->where('workDate', '[0-9]{4}-[0-9]{2}-[0-9]{2}')->name('api.v1.tcr.daily.show');
+        Route::put('/tcr/daily/{workDate}', [TcrController::class, 'save'])
+            ->where('workDate', '[0-9]{4}-[0-9]{2}-[0-9]{2}')->middleware('throttle:30,1')->name('api.v1.tcr.daily.save');
+        Route::get('/tcr/history', [TcrController::class, 'history'])->name('api.v1.tcr.history');
+        Route::post('/tcr/reports/{report}/submit', [TcrController::class, 'submit'])
+            ->whereNumber('report')->middleware('throttle:10,1')->name('api.v1.tcr.reports.submit');
+        Route::post('/tcr/reports/{report}/revisions', [TcrController::class, 'revise'])
+            ->whereNumber('report')->middleware('throttle:10,1')->name('api.v1.tcr.reports.revisions.store');
+
+        Route::get('/leave/types', [LeaveManagementController::class, 'types'])->name('api.v1.leave.types.index');
+        Route::get('/leave/applications', [LeaveManagementController::class, 'applications'])->name('api.v1.leave.applications.index');
+        Route::post('/leave/applications', [LeaveManagementController::class, 'apply'])
+            ->middleware('throttle:10,1')->name('api.v1.leave.applications.store');
+        Route::get('/leave/applications/{application}', [LeaveManagementController::class, 'showApplication'])
+            ->whereNumber('application')->name('api.v1.leave.applications.show');
+        Route::post('/leave/applications/{application}/cancel', [LeaveManagementController::class, 'cancelApplication'])
+            ->whereNumber('application')->middleware('throttle:10,1')->name('api.v1.leave.applications.cancel');
+        Route::post('/leave/applications/{application}/clarification-response', [LeaveManagementController::class, 'respondToClarification'])
+            ->whereNumber('application')->middleware('throttle:10,1')->name('api.v1.leave.applications.respond');
+        Route::post('/leave/types', [LeaveManagementController::class, 'storeType'])
+            ->middleware('throttle:20,1')->name('api.v1.leave.types.store');
+        Route::get('/leave/policies', [LeaveManagementController::class, 'policies'])->name('api.v1.leave.policies.index');
+        Route::post('/leave/policies', [LeaveManagementController::class, 'storePolicy'])
+            ->middleware('throttle:10,1')->name('api.v1.leave.policies.store');
+        Route::post('/leave/policies/{policy}/activate', [LeaveManagementController::class, 'activatePolicy'])
+            ->whereNumber('policy')->middleware('throttle:10,1')->name('api.v1.leave.policies.activate');
+        Route::get('/leave/balances', [LeaveManagementController::class, 'balances'])->name('api.v1.leave.balances.index');
+        Route::post('/leave/balances/opening-adjustments', [LeaveManagementController::class, 'adjustOpeningBalance'])
+            ->middleware('throttle:10,1')->name('api.v1.leave.balances.opening-adjustments');
+
+        Route::get('/meetings', [MeetingController::class, 'index'])->name('api.v1.meetings.index');
+        Route::post('/meetings', [MeetingController::class, 'store'])
+            ->middleware('throttle:20,1')->name('api.v1.meetings.store');
+        Route::get('/meetings/{meeting}', [MeetingController::class, 'show'])
+            ->whereNumber('meeting')->name('api.v1.meetings.show');
+        Route::patch('/meetings/{meeting}', [MeetingController::class, 'update'])
+            ->whereNumber('meeting')->middleware('throttle:20,1')->name('api.v1.meetings.update');
+        Route::post('/meetings/{meeting}/cancel', [MeetingController::class, 'cancel'])
+            ->whereNumber('meeting')->middleware('throttle:10,1')->name('api.v1.meetings.cancel');
+
+        Route::get('/calendar', [CalendarController::class, 'index'])->name('api.v1.calendar.index');
+        Route::post('/calendar/custom-events', [CalendarController::class, 'storeCustomEvent'])
+            ->middleware('throttle:10,1')->name('api.v1.calendar.custom-events.store');
+
+        Route::get('/performance/kpi-templates', [PerformanceManagementController::class, 'templates'])->name('api.v1.performance.kpi-templates.index');
+        Route::post('/performance/kpi-templates', [PerformanceManagementController::class, 'storeTemplate'])
+            ->middleware('throttle:10,1')->name('api.v1.performance.kpi-templates.store');
+        Route::post('/performance/kpi-templates/{template}/activate', [PerformanceManagementController::class, 'activateTemplate'])
+            ->whereNumber('template')->middleware('throttle:10,1')->name('api.v1.performance.kpi-templates.activate');
+        Route::get('/performance/cycles', [PerformanceManagementController::class, 'cycles'])->name('api.v1.performance.cycles.index');
+        Route::post('/performance/cycles', [PerformanceManagementController::class, 'storeCycle'])
+            ->middleware('throttle:10,1')->name('api.v1.performance.cycles.store');
+        Route::post('/performance/cycles/{cycle}/open', [PerformanceManagementController::class, 'openCycle'])
+            ->whereNumber('cycle')->middleware('throttle:10,1')->name('api.v1.performance.cycles.open');
+        Route::get('/performance/cycles/{cycle}/kpis', [PerformanceManagementController::class, 'records'])
+            ->whereNumber('cycle')->name('api.v1.performance.cycles.kpis.index');
+        Route::post('/performance/kpis', [PerformanceManagementController::class, 'assignKpi'])
+            ->middleware('throttle:20,1')->name('api.v1.performance.kpis.store');
+        Route::put('/performance/kpis/{record}/actual', [PerformanceManagementController::class, 'submitActual'])
+            ->whereNumber('record')->middleware('throttle:20,1')->name('api.v1.performance.kpis.actual.update');
+        Route::post('/performance/cycles/{cycle}/submit', [PerformanceManagementController::class, 'submitCycle'])
+            ->whereNumber('cycle')->middleware('throttle:10,1')->name('api.v1.performance.cycles.submit');
+        Route::post('/performance/kpis/{record}/review', [PerformanceManagementController::class, 'reviewKpi'])
+            ->whereNumber('record')->middleware('throttle:10,1')->name('api.v1.performance.kpis.review');
+
+        Route::get('/performance/records', [PerformanceRecordController::class, 'index'])->name('api.v1.performance.records.index');
+        Route::post('/performance/records', [PerformanceRecordController::class, 'issue'])
+            ->middleware('throttle:10,1')->name('api.v1.performance.records.store');
+        Route::post('/performance/records/{record}/acknowledge', [PerformanceRecordController::class, 'acknowledge'])
+            ->whereNumber('record')->middleware('throttle:10,1')->name('api.v1.performance.records.acknowledge');
+        Route::post('/performance/records/{record}/transition', [PerformanceRecordController::class, 'transition'])
+            ->whereNumber('record')->middleware('throttle:10,1')->name('api.v1.performance.records.transition');
+
+        Route::get('/salary/history', [CompensationController::class, 'salaryHistory'])->name('api.v1.salary.history');
+        Route::post('/salary/records', [CompensationController::class, 'createSalaryDraft'])
+            ->middleware('throttle:10,1')->name('api.v1.salary.records.store');
+        Route::post('/salary/records/{record}/activate', [CompensationController::class, 'activateSalary'])
+            ->whereNumber('record')->middleware('throttle:10,1')->name('api.v1.salary.records.activate');
+        Route::post('/incentives', [CompensationController::class, 'requestIncentive'])
+            ->middleware('throttle:10,1')->name('api.v1.incentives.store');
+
+        Route::get('/employees/{employee}/salary-documents', [SalaryDocumentController::class, 'index'])
+            ->whereNumber('employee')->name('api.v1.employees.salary-documents.index');
+        Route::post('/employees/{employee}/salary-slips', [SalaryDocumentController::class, 'uploadSlip'])
+            ->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.employees.salary-slips.store');
+        Route::post('/employees/{employee}/form16-documents', [SalaryDocumentController::class, 'uploadForm16'])
+            ->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.employees.form16-documents.store');
+        Route::get('/employees/{employee}/salary-documents/{kind}/{document}/download', [SalaryDocumentController::class, 'download'])
+            ->whereNumber(['employee', 'document'])->name('api.v1.employees.salary-documents.download');
+
+        Route::get('/assets', [AssetController::class, 'index'])->name('api.v1.assets.index');
+        Route::post('/assets', [AssetController::class, 'store'])->middleware('throttle:20,1')->name('api.v1.assets.store');
+        Route::post('/assets/{asset}/issue', [AssetController::class, 'issue'])
+            ->whereNumber('asset')->middleware('throttle:20,1')->name('api.v1.assets.issue');
+        Route::post('/asset-assignments/{assignment}/transfer', [AssetController::class, 'transfer'])
+            ->whereNumber('assignment')->middleware('throttle:20,1')->name('api.v1.asset-assignments.transfer');
+        Route::post('/asset-assignments/{assignment}/return', [AssetController::class, 'return'])
+            ->whereNumber('assignment')->middleware('throttle:20,1')->name('api.v1.asset-assignments.return');
+
+        Route::get('/employees/{employee}/exits', [EmployeeExitController::class, 'index'])
+            ->whereNumber('employee')->name('api.v1.employees.exits.index');
+        Route::post('/employee-exits', [EmployeeExitController::class, 'start'])
+            ->middleware('throttle:10,1')->name('api.v1.employee-exits.store');
+        Route::post('/employee-exits/{exit}/complete', [EmployeeExitController::class, 'complete'])
+            ->whereNumber('exit')->middleware('throttle:10,1')->name('api.v1.employee-exits.complete');
+
+        Route::get('/employee-directory', [EmployeeDirectoryController::class, 'index'])
+            ->name('api.v1.employee-directory.index');
+        Route::post('/employee-imports/preview', [EmployeeImportController::class, 'preview'])
+            ->middleware('throttle:5,1')->name('api.v1.employee-imports.preview');
+        Route::post('/employee-imports/{batch}/confirm', [EmployeeImportController::class, 'confirm'])
+            ->whereNumber('batch')->middleware('throttle:5,1')->name('api.v1.employee-imports.confirm');
+        Route::get('/employee-imports/{batch}', [EmployeeImportController::class, 'show'])
+            ->whereNumber('batch')->name('api.v1.employee-imports.show');
+
+        Route::get('/notices', [NoticeController::class, 'index'])->name('api.v1.notices.index');
+        Route::get('/hr/notices', [NoticeController::class, 'manageIndex'])->name('api.v1.hr.notices.index');
+        Route::post('/notices', [NoticeController::class, 'store'])
+            ->middleware('throttle:10,1')->name('api.v1.notices.store');
+        Route::post('/notices/{notice}/publish', [NoticeController::class, 'publish'])
+            ->whereNumber('notice')->middleware('throttle:10,1')->name('api.v1.notices.publish');
+        Route::post('/notices/{notice}/withdraw', [NoticeController::class, 'withdraw'])
+            ->whereNumber('notice')->middleware('throttle:10,1')->name('api.v1.notices.withdraw');
+        Route::post('/notices/{notice}/read', [NoticeController::class, 'markRead'])
+            ->whereNumber('notice')->middleware('throttle:30,1')->name('api.v1.notices.read');
+
+        Route::get('/hr/holidays', [HolidayManagementController::class, 'index'])->name('api.v1.hr.holidays.index');
+        Route::post('/hr/holidays', [HolidayManagementController::class, 'store'])
+            ->middleware('throttle:20,1')->name('api.v1.hr.holidays.store');
+        Route::patch('/hr/holidays/{holiday}', [HolidayManagementController::class, 'update'])
+            ->whereNumber('holiday')->middleware('throttle:20,1')->name('api.v1.hr.holidays.update');
+        Route::post('/hr/holidays/{holiday}/cancel', [HolidayManagementController::class, 'cancel'])
+            ->whereNumber('holiday')->middleware('throttle:10,1')->name('api.v1.hr.holidays.cancel');
 
         foreach (['departments', 'designations', 'offices', 'teams'] as $resource) {
             Route::get('/organization/'.$resource, [OrganizationCatalogController::class, 'index'])

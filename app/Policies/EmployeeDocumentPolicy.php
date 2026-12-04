@@ -65,6 +65,13 @@ class EmployeeDocumentPolicy
             && $this->scope->containsEmployee($actor, 'employees.documents.salary.manage', (int) $employee->id, ['organization']);
     }
 
+    public function uploadCurrentSalary(User $actor, Employee $employee): bool
+    {
+        return $this->isHrWorkspace($actor)
+            && $this->scope->containsEmployee($actor, 'employees.documents.upload.all', (int) $employee->id, ['organization'])
+            && $this->scope->containsEmployee($actor, 'employees.documents.salary.manage', (int) $employee->id, ['organization']);
+    }
+
     public function review(User $actor, EmployeeDocument $document, Employee $employee): bool
     {
         if ((int) $document->employee_id !== (int) $employee->id
