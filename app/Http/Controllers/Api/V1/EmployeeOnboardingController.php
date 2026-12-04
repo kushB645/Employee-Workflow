@@ -45,6 +45,12 @@ class EmployeeOnboardingController extends Controller
         return response()->json(['message' => 'Onboarding reviewed.']);
     }
 
+    public function reviewDetails(Request $request, int $employee, EmployeeOnboardingService $onboarding): JsonResponse
+    {
+        return response()->json(['data' => $onboarding->reviewDetails($request->user(), $employee)])
+            ->header('Cache-Control', 'private, no-store');
+    }
+
     public function reviewQueue(Request $request, EmployeeOnboardingService $onboarding): JsonResponse
     {
         $data = $request->validate(['per_page' => ['sometimes', 'integer', 'min:1', 'max:100']]);

@@ -3230,6 +3230,37 @@ class AttendanceFoundationTest extends TestCase
         );
     }
 
+    public function test_desktop_handoff_requires_approved_onboarding_and_an_effective_joining_date(): void
+    {
+        $context = $this->createContext();
+        $context['user']->forceFill([
+            'email_verified_at' => CarbonImmutable::now('UTC'),
+            'password_changed_at' => CarbonImmutable::now('UTC'),
+        ])->save();
+        $handoffs = app(DesktopSessionHandoffService::class);
+        $now = CarbonImmutable::now('UTC');
+        $this->assertTrue($handoffs->isEligibleForDesktopAccess($context['user'], $now));
+
+        $futureStart = $now->setTimezone((string) config('app.business_timezone', 'Asia/Kolkata'))->addDay()->toDateString();
+        $context['employee']->forceFill(['employment_started_at' => $futureStart])->save();
+        $this->assertFalse($handoffs->isEligibleForDesktopAccess($context['user'], $now));
+
+        $context['employee']->forceFill(['employment_started_at' => '2020-01-01'])->save();
+        DB::table('employee_onboarding_records')->insert([
+            'employee_id' => $context['employee']->id,
+            'created_by_user_id' => $context['user']->id,
+            'status' => 'draft',
+            'submission_version' => 1,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+        $this->assertFalse($handoffs->isEligibleForDesktopAccess($context['user'], $now));
+        $this->assertThrowsHttpStatus(
+            fn () => $handoffs->issue($context['user'], $this->newBrowserSessionRequest()),
+            403,
+        );
+    }
+
     public function test_eligible_browser_login_issues_a_one_time_handoff_for_a_paired_desktop(): void
     {
         $context = $this->createContext();

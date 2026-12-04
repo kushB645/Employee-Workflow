@@ -177,6 +177,96 @@ class EmployeeOnboardingService
             ->paginate(min(max($perPage, 1), 100));
     }
 
+    public function reviewDetails(User $actor, int $employeeId): array
+    {
+        $reviewer = User::query()->with('employee')->findOrFail($actor->getKey());
+        $this->assertEligible($reviewer);
+        Gate::forUser($reviewer)->authorize('provision', Employee::class);
+        abort_unless(in_array(app(WorkspaceContext::class)->activeRoleName($reviewer), ['HR', 'Admin'], true), 403);
+        abort_if((int) $reviewer->employee?->id === $employeeId, 403);
+        abort_unless(app(EmployeeScopedAuthorization::class)->containsEmployee(
+            $reviewer, 'employees.provision', $employeeId, ['organization'],
+        ), 404);
+
+        $employee = Employee::query()->with([
+            'user:id,name,email,account_status,deleted_at', 'personalDetails', 'addresses',
+            'emergencyContacts', 'educationRecords', 'employmentHistory', 'documents',
+        ])->whereKey($employeeId)->firstOrFail();
+        abort_if($employee->archived_at !== null || $employee->status !== 'active'
+            || $employee->user === null || $employee->user->account_status !== 'active'
+            || $employee->user->deleted_at !== null, 404);
+
+        $onboarding = DB::table('employee_onboarding_records')->where('employee_id', $employeeId)
+            ->orderByDesc('submission_version')->first();
+        abort_unless($onboarding !== null && $onboarding->status === 'submitted', 404);
+
+        $documents = $employee->documents->filter(fn ($document): bool => Gate::forUser($reviewer)
+            ->allows('download', [$document, $employee]))->map(static fn ($document): array => [
+                'id' => (int) $document->id,
+                'document_type' => $document->document_type,
+                'verification_status' => $document->verification_status,
+                'employment_history_id' => $document->employment_history_id === null ? null : (int) $document->employment_history_id,
+                'employment_evidence_period' => $document->employment_evidence_period?->toDateString(),
+                'size_bytes' => (int) $document->size_bytes,
+                'uploaded_at_utc' => $document->uploaded_at_utc,
+            ])->values()->all();
+
+        $policyAcceptances = DB::table('employee_policy_acceptances as acceptance')
+            ->join('policy_documents as policy', 'policy.id', '=', 'acceptance.policy_document_id')
+            ->where('acceptance.employee_id', $employeeId)
+            ->orderBy('policy.policy_type')->orderBy('policy.version')
+            ->get(['policy.policy_type', 'policy.version', 'acceptance.accepted_at_utc'])
+            ->map(static fn ($row): array => [
+                'policy_type' => $row->policy_type, 'version' => $row->version,
+                'accepted_at_utc' => $row->accepted_at_utc,
+            ])->all();
+
+        $orientationVersion = (string) config('onboarding.orientation_version', '');
+        $orientation = DB::table('employee_orientation_video_progress')->where('employee_id', $employeeId)
+            ->where('content_version', $orientationVersion)->first([
+                'content_version', 'duration_seconds', 'watched_seconds', 'completed_at_utc', 'tracking_state',
+            ]);
+
+        return [
+            'employee' => [
+                'id' => (int) $employee->id,
+                'employee_number' => $employee->employee_number,
+                'name' => $employee->user->name,
+                'official_email' => $employee->user->email,
+                'joining_date' => $employee->employment_started_at?->toDateString(),
+                'employment_category' => $employee->employment_category,
+                'declared_experience_years' => $employee->declared_experience_years,
+                'declared_experience_months' => $employee->declared_experience_months,
+                'previous_employer_count' => $employee->previous_employer_count,
+            ],
+            'submission' => [
+                'version' => (int) $onboarding->submission_version,
+                'submitted_at_utc' => $onboarding->submitted_at_utc,
+            ],
+            'personal_information' => $employee->personalDetails?->only([
+                'father_name', 'mother_name', 'date_of_birth', 'gender', 'personal_email', 'mobile_number', 'alternate_number',
+            ]),
+            'addresses' => $employee->addresses->whereNull('effective_to')->map(static fn ($address): array => $address->only([
+                'address_type', 'line_1', 'line_2', 'locality', 'city', 'district', 'state', 'postal_code', 'country_code', 'proof_document_id',
+            ]))->values()->all(),
+            'emergency_contacts' => $employee->emergencyContacts->whereNull('effective_to')->map(static fn ($contact): array => $contact->only([
+                'contact_name', 'relationship', 'phone_number', 'alternate_phone_number', 'is_primary',
+            ]))->values()->all(),
+            'education_records' => $employee->educationRecords->map(static fn ($record): array => $record->only([
+                'id', 'qualification', 'course', 'institution', 'board_or_university', 'passing_year', 'score_type',
+                'score_value', 'score_max', 'specialization', 'qualification_status', 'verification_status',
+                'certificate_document_id', 'marksheet_document_id',
+            ]))->values()->all(),
+            'employment_history' => $employee->employmentHistory->map(static fn ($record): array => $record->only([
+                'id', 'company_name', 'company_address', 'joined_on', 'left_on', 'designation', 'department',
+                'reporting_manager_name', 'experience_kind', 'onboarding_sort_order',
+            ]))->values()->all(),
+            'documents' => $documents,
+            'policy_acceptances' => $policyAcceptances,
+            'orientation' => $orientation === null ? null : (array) $orientation,
+        ];
+    }
+
     private function notifyReviewers(User $employeeUser, int $employeeId, object $record, \DateTimeInterface $submittedAt): void
     {
         $reviewerIds = User::query()->where('users.account_status', 'active')->whereNull('users.deleted_at')

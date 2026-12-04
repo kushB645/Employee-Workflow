@@ -1,0 +1,178 @@
+export type Workspace = { id: number; name: string; permissions: string[] };
+export type CurrentUser = {
+  id: number;
+  name: string;
+  email: string;
+  workspaces: Workspace[];
+  active_workspace: Workspace | null;
+  employee: { id: number; employee_number: string; designation: string | null; department: string | null; office: string | null } | null;
+};
+
+export type LoginLocation = {
+  latitude: number;
+  longitude: number;
+  accuracy_meters: number;
+  captured_at: string;
+};
+
+export type DesktopHandoff = {
+  status: string;
+  launch_url?: string;
+  shutdown_url?: string;
+  expires_at_utc?: string;
+  devices?: Array<{ id: number; name: string }>;
+};
+
+export type AuthenticationResponse = {
+  message: string;
+  code?: string;
+  challenge_id?: string;
+  expires_at?: string;
+  desktop_companion?: DesktopHandoff;
+};
+
+export type OnboardingStatus = {
+  stage: string;
+  review_notes: string | null;
+};
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string, public code?: string) { super(message); }
+}
+
+function xsrfToken(): string | undefined {
+  const value = document.cookie.split('; ').find((item) => item.startsWith('XSRF-TOKEN='))?.slice(11);
+  return value ? decodeURIComponent(value) : undefined;
+}
+
+export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  if (!path.startsWith('/') || path.startsWith('//')) throw new Error('Invalid API path.');
+  const response = await fetch(path, {
+    ...init,
+    credentials: 'same-origin',
+    headers: {
+      Accept: 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+      ...(init.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      ...(xsrfToken() && init.method && init.method !== 'GET' ? { 'X-XSRF-TOKEN': xsrfToken()! } : {}),
+      ...init.headers,
+    },
+  });
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    if (response.status === 401 && path.startsWith('/api/v1/') && path !== '/api/v1/invitations/activate') {
+      window.dispatchEvent(new Event('eev:session-expired'));
+    }
+    const message = payload && typeof payload === 'object' && 'message' in payload && typeof payload.message === 'string'
+      ? payload.message : `Request failed (${response.status}).`;
+    const code = payload && typeof payload === 'object' && 'code' in payload && typeof payload.code === 'string'
+      ? payload.code : undefined;
+    throw new ApiError(response.status, message, code);
+  }
+  return payload as T;
+}
+
+export async function apiBlob(path: string): Promise<Blob> {
+  if (!path.startsWith('/api/v1/') || path.startsWith('//')) throw new Error('Invalid protected content path.');
+  const response = await fetch(path, {
+    credentials: 'same-origin',
+    headers: { Accept: 'application/pdf, video/*, application/octet-stream', 'X-Requested-With': 'XMLHttpRequest' },
+  });
+  if (!response.ok) {
+    if (response.status === 401) window.dispatchEvent(new Event('eev:session-expired'));
+    const payload: unknown = await response.json().catch(() => null);
+    const message = payload && typeof payload === 'object' && 'message' in payload && typeof payload.message === 'string'
+      ? payload.message : `Request failed (${response.status}).`;
+    const code = payload && typeof payload === 'object' && 'code' in payload && typeof payload.code === 'string'
+      ? payload.code : undefined;
+    throw new ApiError(response.status, message, code);
+  }
+  return response.blob();
+}
+
+export async function csrfCookie(): Promise<void> {
+  await api('/sanctum/csrf-cookie');
+}
+
+export async function signIn(identity: string, password: string, location?: LoginLocation): Promise<AuthenticationResponse> {
+  await csrfCookie();
+  return api('/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: identity, password, ...(location ? { location } : {}) }),
+  });
+}
+
+export async function verifyMfa(challengeId: string, proof: { code: string } | { recovery_code: string }): Promise<AuthenticationResponse> {
+  await csrfCookie();
+  return api('/two-factor-challenge', {
+    method: 'POST',
+    body: JSON.stringify({ challenge_id: challengeId, ...proof }),
+  });
+}
+
+export async function onboardingStatus(): Promise<OnboardingStatus> {
+  return (await api<{ data: OnboardingStatus }>('/api/v1/onboarding')).data;
+}
+
+export async function activateInvitation(token: string, password: string, passwordConfirmation: string): Promise<void> {
+  await csrfCookie();
+  await api('/api/v1/invitations/activate', {
+    method: 'POST',
+    body: JSON.stringify({ token, password, password_confirmation: passwordConfirmation }),
+  });
+}
+
+export async function requestPasswordReset(email: string): Promise<void> {
+  await csrfCookie();
+  await api('/forgot-password', { method: 'POST', body: JSON.stringify({ email }) });
+}
+
+export async function resetPassword(email: string, token: string, password: string, passwordConfirmation: string): Promise<void> {
+  await csrfCookie();
+  await api('/reset-password', {
+    method: 'POST',
+    body: JSON.stringify({ email, token, password, password_confirmation: passwordConfirmation }),
+  });
+}
+
+export async function issueDesktopHandoff(deviceId?: number): Promise<DesktopHandoff> {
+  return (await api<{ data: DesktopHandoff }>('/api/v1/desktop/session-handoffs', {
+    method: 'POST', body: JSON.stringify(deviceId ? { device_id: deviceId } : {}),
+  })).data;
+}
+
+export function safeDesktopLaunchUrl(value: string | undefined): string | null {
+  return safeDesktopProtocolUrl(value, '/start', 'handoff');
+}
+
+export function safeDesktopShutdownUrl(value: string | undefined): string | null {
+  return safeDesktopProtocolUrl(value, '/end', 'session_ref');
+}
+
+function safeDesktopProtocolUrl(value: string | undefined, path: string, parameter: string): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    const entries = [...url.searchParams.entries()];
+    if (url.protocol !== 'eevworkforce:' || url.hostname !== 'session' || url.pathname !== path
+      || url.username || url.password || url.port || url.hash || entries.length !== 1
+      || entries[0][0] !== parameter || !/^[a-f0-9]{64}$/i.test(entries[0][1])) return null;
+    return url.toString();
+  } catch { return null; }
+}
+
+export async function currentUser(): Promise<CurrentUser> {
+  return (await api<{ data: CurrentUser }>('/api/v1/me')).data;
+}
+
+export async function switchWorkspace(workspaceId: number): Promise<Workspace> {
+  return (await api<{ data: { active_workspace: Workspace } }>('/api/v1/me/workspace', {
+    method: 'PUT', body: JSON.stringify({ workspace_id: workspaceId }),
+  })).data.active_workspace;
+}
+
+export async function logout(): Promise<DesktopHandoff | null> {
+  await csrfCookie();
+  const result = await api<{ desktop_companion?: DesktopHandoff }>('/logout', { method: 'POST' });
+  return result.desktop_companion ?? null;
+}

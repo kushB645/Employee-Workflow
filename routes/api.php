@@ -131,6 +131,8 @@ Route::prefix('v1')
             ->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.employee-documents.store');
         Route::get('/onboarding/document-review-queue', [EmployeeDocumentController::class, 'reviewQueue'])
             ->middleware('throttle:30,1')->name('api.v1.employee-documents.review-queue');
+        Route::get('/onboarding/documents', [EmployeeDocumentController::class, 'onboardingInventory'])
+            ->middleware('throttle:30,1')->name('api.v1.onboarding.documents.index');
         Route::get('/employees/{employee}/documents/{document}/download', [EmployeeDocumentController::class, 'download'])
             ->whereNumber(['employee', 'document'])->middleware('throttle:30,1')->name('api.v1.employee-documents.download');
         Route::put('/employees/{employee}/documents/{document}/review', [EmployeeDocumentController::class, 'review'])
@@ -167,6 +169,8 @@ Route::prefix('v1')
         Route::get('/onboarding', [EmployeeOnboardingController::class, 'show'])->name('api.v1.onboarding.show');
         Route::post('/onboarding/profile-submit', [EmployeeOnboardingController::class, 'profile'])->middleware('throttle:10,1')->name('api.v1.onboarding.profile');
         Route::post('/onboarding/submit', [EmployeeOnboardingController::class, 'submit'])->middleware('throttle:10,1')->name('api.v1.onboarding.submit');
+        Route::get('/employees/{employee}/onboarding/review-details', [EmployeeOnboardingController::class, 'reviewDetails'])
+            ->whereNumber('employee')->middleware('throttle:20,1')->name('api.v1.onboarding.review-details');
         Route::post('/employees/{employee}/onboarding/review', [EmployeeOnboardingController::class, 'review'])->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.onboarding.review');
         Route::get('/onboarding/review-queue', [EmployeeOnboardingController::class, 'reviewQueue'])
             ->middleware('throttle:30,1')->name('api.v1.onboarding.review-queue');

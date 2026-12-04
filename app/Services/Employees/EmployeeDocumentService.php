@@ -651,6 +651,25 @@ class EmployeeDocumentService
             ]);
     }
 
+    public function onboardingInventory(User $actor, int $perPage = 30): LengthAwarePaginator
+    {
+        $employee = Employee::query()->where('user_id', $actor->getKey())->firstOrFail();
+        Gate::forUser($actor)->authorize('viewProfile', $employee);
+
+        return EmployeeDocument::query()->where('employee_id', $employee->getKey())
+            ->orderByDesc('uploaded_at_utc')->orderByDesc('id')
+            ->paginate(min(max($perPage, 1), 100))
+            ->through(static fn (EmployeeDocument $document): array => [
+                'id' => (int) $document->id,
+                'document_type' => $document->document_type,
+                'verification_status' => $document->verification_status,
+                'employment_history_id' => $document->employment_history_id === null ? null : (int) $document->employment_history_id,
+                'employment_evidence_period' => $document->employment_evidence_period?->toDateString(),
+                'size_bytes' => (int) $document->size_bytes,
+                'uploaded_at_utc' => $document->uploaded_at_utc,
+            ]);
+    }
+
     public function assertRequirementsReady(Employee $employee): void
     {
         if (DB::transactionLevel() === 0) {

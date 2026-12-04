@@ -43,6 +43,7 @@ class AuthenticateDesktopDevice
             || $device->employee->archived_at !== null
             || $device->employee->employment_ended_at !== null
             || ! $user->canCompleteAuthentication()
+            || ! $this->hasEligibleOnboardingAndJoiningDate($user)
             || $device->credential_expires_at_utc === null
             || $device->credential_expires_at_utc->lessThanOrEqualTo(CarbonImmutable::now('UTC'))
             || ($token->expires_at !== null && $token->expires_at->lessThanOrEqualTo(CarbonImmutable::now('UTC')))
@@ -60,5 +61,15 @@ class AuthenticateDesktopDevice
         }
 
         return $next($request);
+    }
+
+    private function hasEligibleOnboardingAndJoiningDate(User $user): bool
+    {
+        try {
+            return app(DesktopSessionHandoffService::class)
+                ->isEligibleForDesktopAccess($user, CarbonImmutable::now('UTC'));
+        } catch (\Throwable) {
+            return false;
+        }
     }
 }
