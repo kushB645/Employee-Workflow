@@ -264,7 +264,8 @@ class EmployeeWfhFoundationTest extends TestCase
         $this->assertSame($managerUser->id, $interval->fresh()->ended_by_user_id);
         $this->assertNull($session->fresh()->check_out_at_utc);
         $this->assertSame(['created', 'approved'], $request->approvalRecord()->firstOrFail()->history()->pluck('event_type')->all());
-        $this->assertSame(3, $this->connection->table('audit_logs')->where('entity_id', $request->id)->count());
+        $this->assertSame(3, $this->connection->table('audit_logs')
+            ->where('entity_type', 'employee_wfh_request')->where('entity_id', $request->id)->count());
     }
 
     public function test_central_wfh_queue_and_decision_keep_domain_approval_history_authoritative(): void

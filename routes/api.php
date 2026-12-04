@@ -25,10 +25,23 @@ use App\Http\Controllers\Api\V1\OfficialDutyController;
 use App\Http\Controllers\Api\V1\OrganizationCatalogController;
 use App\Http\Controllers\Api\V1\OrganizationStructureController;
 use App\Http\Controllers\Api\V1\OvertimeRequestController;
+use App\Http\Controllers\Api\V1\ProjectCatalogController;
+use App\Http\Controllers\Api\V1\ProjectDashboardController;
 use App\Http\Controllers\Api\V1\ProjectFinanceController;
+use App\Http\Controllers\Api\V1\ProjectMembershipController;
+use App\Http\Controllers\Api\V1\ProjectWorkController;
 use App\Http\Controllers\Api\V1\ShiftScheduleController;
 use App\Http\Controllers\Api\V1\WorkModeController;
 use App\Http\Controllers\Api\V1\WorkspaceController;
+use App\Http\Controllers\Employees\EmployeeDocumentController;
+use App\Http\Controllers\Employees\OnboardingAddressController;
+use App\Http\Controllers\Employees\OnboardingEducationController;
+use App\Http\Controllers\Employees\OnboardingEmploymentClassificationController;
+use App\Http\Controllers\Employees\OnboardingEmploymentHistoryController;
+use App\Http\Controllers\Employees\OnboardingOrientationController;
+use App\Http\Controllers\Employees\OnboardingPayrollBankController;
+use App\Http\Controllers\Employees\OnboardingPersonalInformationController;
+use App\Http\Controllers\Employees\OnboardingPolicyController;
 use App\Http\Middleware\AuthenticateDesktopDevice;
 use App\Http\Middleware\RequireDesktopTls;
 use Illuminate\Support\Facades\Route;
@@ -66,11 +79,74 @@ Route::prefix('v1/desktop')
 Route::prefix('v1')
     ->middleware(['auth:sanctum', 'account.eligible', 'workspace.context'])
     ->group(function (): void {
+        Route::post('/employees/{employee}/documents', [EmployeeDocumentController::class, 'store'])
+            ->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.employee-documents.store');
+        Route::get('/onboarding/document-review-queue', [EmployeeDocumentController::class, 'reviewQueue'])
+            ->middleware('throttle:30,1')->name('api.v1.employee-documents.review-queue');
+        Route::get('/employees/{employee}/documents/{document}/download', [EmployeeDocumentController::class, 'download'])
+            ->whereNumber(['employee', 'document'])->middleware('throttle:30,1')->name('api.v1.employee-documents.download');
+        Route::put('/employees/{employee}/documents/{document}/review', [EmployeeDocumentController::class, 'review'])
+            ->whereNumber(['employee', 'document'])->middleware('throttle:20,1')->name('api.v1.employee-documents.review');
+        Route::get('/onboarding/personal-information', [OnboardingPersonalInformationController::class, 'show'])->name('api.v1.onboarding.personal.show');
+        Route::patch('/onboarding/personal-information', [OnboardingPersonalInformationController::class, 'update'])->middleware('throttle:30,1')->name('api.v1.onboarding.personal.update');
+        Route::get('/onboarding/addresses-and-contacts', [OnboardingAddressController::class, 'show'])->name('api.v1.onboarding.addresses.show');
+        Route::patch('/onboarding/addresses-and-contacts', [OnboardingAddressController::class, 'update'])->middleware('throttle:30,1')->name('api.v1.onboarding.addresses.update');
+        Route::get('/onboarding/education-records', [OnboardingEducationController::class, 'index'])->name('api.v1.onboarding.education.index');
+        Route::post('/onboarding/education-records/{record}/validate', [OnboardingEducationController::class, 'validateRecord'])->whereNumber('record')->middleware('throttle:30,1')->name('api.v1.onboarding.education.validate');
+        Route::post('/onboarding/education-records', [OnboardingEducationController::class, 'store'])->middleware('throttle:30,1')->name('api.v1.onboarding.education.store');
+        Route::patch('/onboarding/education-records/{record}', [OnboardingEducationController::class, 'update'])->whereNumber('record')->middleware('throttle:30,1')->name('api.v1.onboarding.education.update');
+        Route::get('/onboarding/employment-classification', [OnboardingEmploymentClassificationController::class, 'show'])->name('api.v1.onboarding.employment-classification.show');
+        Route::patch('/onboarding/employment-classification', [OnboardingEmploymentClassificationController::class, 'update'])->middleware('throttle:30,1')->name('api.v1.onboarding.employment-classification.update');
+        Route::get('/onboarding/employment-history', [OnboardingEmploymentHistoryController::class, 'index'])->name('api.v1.onboarding.employment-history.index');
+        Route::get('/onboarding/employment-history/{record}/documents', [EmployeeDocumentController::class, 'employmentIndex'])
+            ->whereNumber('record')->middleware('throttle:30,1')->name('api.v1.onboarding.employment-history.documents');
+        Route::put('/onboarding/employment-history/{record}/documents/{document}/assignment', [EmployeeDocumentController::class, 'assignEmployment'])
+            ->whereNumber(['record', 'document'])->middleware('throttle:10,1')->name('api.v1.onboarding.employment-history.documents.assign');
+        Route::get('/onboarding/employment-history/{record}/document-requirements', [EmployeeDocumentController::class, 'employmentRequirements'])
+            ->whereNumber('record')->middleware('throttle:30,1')->name('api.v1.onboarding.employment-history.document-requirements');
+        Route::post('/onboarding/employment-history/{record}/document-requirements/{requirement}/exception', [EmployeeDocumentController::class, 'requestRequirementException'])
+            ->whereNumber('record')->where('requirement', '[a-z_]+')->middleware('throttle:10,1')->name('api.v1.onboarding.employment-history.document-requirements.exception');
+        Route::get('/employees/{employee}/onboarding/employment-history/{record}/document-requirements', [EmployeeDocumentController::class, 'hrEmploymentRequirements'])
+            ->whereNumber(['employee', 'record'])->middleware('throttle:30,1')->name('api.v1.employees.onboarding.employment-history.document-requirements');
+        Route::put('/employees/{employee}/onboarding/employment-history/{record}/document-requirements/{requirement}', [EmployeeDocumentController::class, 'manageEmploymentRequirement'])
+            ->whereNumber(['employee', 'record'])->where('requirement', '[a-z_]+')->middleware('throttle:20,1')->name('api.v1.employees.onboarding.employment-history.document-requirements.update');
+        Route::post('/onboarding/employment-history', [OnboardingEmploymentHistoryController::class, 'store'])->middleware('throttle:30,1')->name('api.v1.onboarding.employment-history.store');
+        Route::put('/onboarding/employment-history/order', [OnboardingEmploymentHistoryController::class, 'reorder'])->middleware('throttle:30,1')->name('api.v1.onboarding.employment-history.order');
+        Route::put('/onboarding/employment-history/latest-employer', [OnboardingEmploymentHistoryController::class, 'confirmLatest'])->middleware('throttle:20,1')->name('api.v1.onboarding.employment-history.confirm-latest');
+        Route::patch('/onboarding/employment-history/{record}', [OnboardingEmploymentHistoryController::class, 'update'])->whereNumber('record')->middleware('throttle:30,1')->name('api.v1.onboarding.employment-history.update');
+        Route::delete('/onboarding/employment-history/{record}', [OnboardingEmploymentHistoryController::class, 'destroy'])->whereNumber('record')->middleware('throttle:20,1')->name('api.v1.onboarding.employment-history.destroy');
         Route::get('/me', MeController::class)->name('api.v1.me');
         Route::get('/onboarding', [EmployeeOnboardingController::class, 'show'])->name('api.v1.onboarding.show');
         Route::post('/onboarding/profile-submit', [EmployeeOnboardingController::class, 'profile'])->middleware('throttle:10,1')->name('api.v1.onboarding.profile');
         Route::post('/onboarding/submit', [EmployeeOnboardingController::class, 'submit'])->middleware('throttle:10,1')->name('api.v1.onboarding.submit');
         Route::post('/employees/{employee}/onboarding/review', [EmployeeOnboardingController::class, 'review'])->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.onboarding.review');
+        Route::get('/onboarding/review-queue', [EmployeeOnboardingController::class, 'reviewQueue'])
+            ->middleware('throttle:30,1')->name('api.v1.onboarding.review-queue');
+
+        Route::get('/onboarding/policies', [OnboardingPolicyController::class, 'index'])->name('api.v1.onboarding.policies.index');
+        Route::get('/onboarding/policies/{policy}/content', [OnboardingPolicyController::class, 'content'])
+            ->whereNumber('policy')->middleware('throttle:20,1')->name('api.v1.onboarding.policies.content');
+        Route::post('/onboarding/policies/{policy}/accept', [OnboardingPolicyController::class, 'accept'])
+            ->whereNumber('policy')->middleware('throttle:10,1')->name('api.v1.onboarding.policies.accept');
+        Route::post('/onboarding/policies', [OnboardingPolicyController::class, 'upload'])
+            ->middleware('throttle:10,1')->name('api.v1.onboarding.policies.upload');
+        Route::post('/onboarding/policies/{policy}/publish', [OnboardingPolicyController::class, 'publish'])
+            ->whereNumber('policy')->middleware('throttle:10,1')->name('api.v1.onboarding.policies.publish');
+
+        Route::get('/onboarding/orientation', [OnboardingOrientationController::class, 'show'])->name('api.v1.onboarding.orientation.show');
+        Route::get('/onboarding/orientation/content', [OnboardingOrientationController::class, 'content'])
+            ->middleware('throttle:10,1')->name('api.v1.onboarding.orientation.content');
+        Route::post('/onboarding/orientation/progress', [OnboardingOrientationController::class, 'progress'])
+            ->middleware('throttle:90,1')->name('api.v1.onboarding.orientation.progress');
+
+        Route::get('/onboarding/payroll-bank-details', [OnboardingPayrollBankController::class, 'show'])
+            ->name('api.v1.onboarding.payroll-bank-details.show');
+        Route::put('/onboarding/payroll-bank-details', [OnboardingPayrollBankController::class, 'save'])
+            ->middleware('throttle:10,1')->name('api.v1.onboarding.payroll-bank-details.save');
+        Route::get('/employees/{employee}/onboarding/payroll-bank-details/review', [OnboardingPayrollBankController::class, 'reviewDetails'])
+            ->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.employees.onboarding.payroll-bank-details.review-details');
+        Route::put('/employees/{employee}/onboarding/payroll-bank-details/review', [OnboardingPayrollBankController::class, 'review'])
+            ->whereNumber('employee')->middleware('throttle:10,1')->name('api.v1.employees.onboarding.payroll-bank-details.review');
 
         Route::post('/employees', [EmployeeProvisioningController::class, 'store'])
             ->middleware('throttle:10,1')->name('api.v1.employees.store');
@@ -349,6 +425,67 @@ Route::prefix('v1')
             ->whereNumber('employee')->name('api.v1.organization.employees.reporting-history');
         Route::get('/organization/chart', [OrganizationStructureController::class, 'organizationChart'])
             ->name('api.v1.organization.chart');
+
+        Route::get('/projects', [ProjectCatalogController::class, 'index'])->name('api.v1.projects.index');
+        Route::post('/projects', [ProjectCatalogController::class, 'store'])->middleware('throttle:20,1')->name('api.v1.projects.store');
+        Route::get('/projects/{project}', [ProjectCatalogController::class, 'show'])->whereNumber('project')->name('api.v1.projects.show');
+        Route::patch('/projects/{project}', [ProjectCatalogController::class, 'update'])->whereNumber('project')
+            ->middleware('throttle:30,1')->name('api.v1.projects.update');
+        Route::post('/projects/{project}/status', [ProjectCatalogController::class, 'transition'])->whereNumber('project')
+            ->middleware('throttle:20,1')->name('api.v1.projects.status');
+        Route::post('/projects/{project}/archive', [ProjectCatalogController::class, 'archive'])->whereNumber('project')
+            ->middleware('throttle:10,1')->name('api.v1.projects.archive');
+        Route::get('/projects/{project}/history', [ProjectCatalogController::class, 'history'])->whereNumber('project')
+            ->name('api.v1.projects.history');
+        Route::get('/projects/{project}/members', [ProjectMembershipController::class, 'index'])->whereNumber('project')
+            ->name('api.v1.projects.members.index');
+        Route::get('/projects/{project}/eligible-employees', [ProjectMembershipController::class, 'eligible'])
+            ->whereNumber('project')->name('api.v1.projects.eligible-employees.index');
+        Route::post('/projects/{project}/members', [ProjectMembershipController::class, 'store'])->whereNumber('project')
+            ->middleware('throttle:20,1')->name('api.v1.projects.members.store');
+        Route::post('/projects/{project}/members/{membership}/reassign', [ProjectMembershipController::class, 'reassign'])
+            ->whereNumber(['project', 'membership'])->middleware('throttle:20,1')->name('api.v1.projects.members.reassign');
+        Route::post('/projects/{project}/members/{membership}/end', [ProjectMembershipController::class, 'end'])
+            ->whereNumber(['project', 'membership'])->middleware('throttle:20,1')->name('api.v1.projects.members.end');
+        Route::get('/projects/{project}/milestones', [ProjectWorkController::class, 'milestones'])->whereNumber('project')
+            ->name('api.v1.projects.milestones.index');
+        Route::post('/projects/{project}/milestones', [ProjectWorkController::class, 'addMilestone'])->whereNumber('project')
+            ->middleware('throttle:20,1')->name('api.v1.projects.milestones.store');
+        Route::post('/projects/{project}/milestones/{milestone}/status', [ProjectWorkController::class, 'milestoneStatus'])
+            ->whereNumber(['project', 'milestone'])->middleware('throttle:20,1')->name('api.v1.projects.milestones.status');
+        Route::get('/projects/{project}/tasks', [ProjectWorkController::class, 'tasks'])->whereNumber('project')
+            ->name('api.v1.projects.tasks.index');
+        Route::post('/projects/{project}/tasks', [ProjectWorkController::class, 'addTask'])->whereNumber('project')
+            ->middleware('throttle:30,1')->name('api.v1.projects.tasks.store');
+        Route::patch('/projects/{project}/tasks/{task}', [ProjectWorkController::class, 'updateTask'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:30,1')->name('api.v1.projects.tasks.update');
+        Route::get('/projects/{project}/tasks/{task}', [ProjectWorkController::class, 'task'])->whereNumber(['project', 'task'])
+            ->name('api.v1.projects.tasks.show');
+        Route::post('/projects/{project}/tasks/{task}/status', [ProjectWorkController::class, 'status'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:30,1')->name('api.v1.projects.tasks.status');
+        Route::patch('/projects/{project}/tasks/{task}/progress', [ProjectWorkController::class, 'progress'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:30,1')->name('api.v1.projects.tasks.progress');
+        Route::post('/projects/{project}/tasks/{task}/reassign', [ProjectWorkController::class, 'reassign'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:20,1')->name('api.v1.projects.tasks.reassign');
+        Route::get('/projects/{project}/tasks/{task}/history', [ProjectWorkController::class, 'history'])
+            ->whereNumber(['project', 'task'])->name('api.v1.projects.tasks.history');
+        Route::get('/projects/{project}/tasks/{task}/assignments', [ProjectWorkController::class, 'assignmentHistory'])
+            ->whereNumber(['project', 'task'])->name('api.v1.projects.tasks.assignments.index');
+        Route::get('/projects/{project}/tasks/{task}/comments', [ProjectWorkController::class, 'comments'])
+            ->whereNumber(['project', 'task'])->name('api.v1.projects.tasks.comments.index');
+        Route::post('/projects/{project}/tasks/{task}/comments', [ProjectWorkController::class, 'addComment'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:30,1')->name('api.v1.projects.tasks.comments.store');
+        Route::get('/projects/{project}/tasks/{task}/attachments', [ProjectWorkController::class, 'attachments'])
+            ->whereNumber(['project', 'task'])->name('api.v1.projects.tasks.attachments.index');
+        Route::post('/projects/{project}/tasks/{task}/attachments', [ProjectWorkController::class, 'uploadAttachment'])
+            ->whereNumber(['project', 'task'])->middleware('throttle:10,1')->name('api.v1.projects.tasks.attachments.store');
+        Route::get('/projects/{project}/tasks/{task}/attachments/{attachment}/download', [ProjectWorkController::class, 'downloadAttachment'])
+            ->whereNumber(['project', 'task', 'attachment'])->middleware('throttle:30,1')
+            ->name('api.v1.projects.tasks.attachments.download');
+        Route::get('/project-dashboard/employee', [ProjectDashboardController::class, 'employee'])
+            ->name('api.v1.project-dashboard.employee');
+        Route::get('/project-dashboard/team', [ProjectDashboardController::class, 'team'])
+            ->name('api.v1.project-dashboard.team');
 
         require __DIR__.'/employee-profile.php';
     });

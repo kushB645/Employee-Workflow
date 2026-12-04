@@ -5,6 +5,7 @@ namespace App\Services\Employees;
 use App\Models\Employee;
 use App\Models\User;
 use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Validator;
@@ -56,7 +57,9 @@ class EmployeeOnboardingService
         if (! is_string($version) || $version === '' || $duration < 1
             || ! DB::table('employee_orientation_video_progress')->where('employee_id', $record->employee_id)
                 ->where('content_version', $version)->where('duration_seconds', $duration)
-                ->where('watched_seconds', '>=', $duration)->whereNotNull('completed_at_utc')->exists()) {
+                ->where('tracking_state', 'server_tracked')
+                ->where('watched_seconds', '>=', $duration)->whereNotNull('completed_at_utc')->exists()
+            || ! app(OnboardingOrientationService::class)->isMediaAvailable()) {
             return 'orientation_pending';
         }
 
@@ -69,6 +72,7 @@ class EmployeeOnboardingService
             if (! in_array($record->status, ['draft', 'correction_required'], true)) {
                 throw ValidationException::withMessages(['stage' => 'Profile submission is not available at this stage.']);
             }
+            app(OnboardingEmploymentClassificationService::class)->validateForProfileSubmission($actor);
             $details = $actor->employee->personalDetails;
             if ($details === null || ! $details->mobile_number) {
                 throw ValidationException::withMessages(['profile' => 'Complete the required profile details first.']);
@@ -84,9 +88,20 @@ class EmployeeOnboardingService
             if ($this->stage($actor) !== 'ready_for_review') {
                 throw ValidationException::withMessages(['stage' => 'Complete the required onboarding stages first.']);
             }
+            app(OnboardingEmploymentClassificationService::class)->validateForSubmission($actor);
+            foreach ($actor->employee->educationRecords()->lockForUpdate()->pluck('id') as $educationId) {
+                app(OnboardingEducationService::class)->validateForSubmission($actor, (int) $educationId);
+            }
+            app(EmployeeDocumentService::class)->assertRequirementsReady(
+                Employee::query()->where('user_id', $actor->id)->firstOrFail(),
+            );
+            $submittedAt = now('UTC');
             DB::table('employee_onboarding_records')->where('id', $record->id)->update([
-                'status' => 'submitted', 'submitted_at_utc' => now('UTC'), 'updated_at' => now('UTC'),
+                'status' => 'submitted', 'submitted_at_utc' => $submittedAt,
+                'reviewed_by_user_id' => null, 'reviewed_at_utc' => null, 'review_notes' => null,
+                'updated_at' => $submittedAt,
             ]);
+            $this->notifyReviewers($actor, (int) $actor->employee->id, $record, $submittedAt);
         }, 'onboarding.submitted');
     }
 
@@ -102,7 +117,9 @@ class EmployeeOnboardingService
             Gate::forUser($reviewer)->authorize('provision', Employee::class);
             abort_unless(in_array(app(WorkspaceContext::class)->activeRoleName($reviewer), ['HR', 'Admin'], true), 403);
             abort_if((int) $reviewer->employee?->id === $employeeId, 403);
-            $target = Employee::query()->whereKey($employeeId)->firstOrFail();
+            abort_unless(app(EmployeeScopedAuthorization::class)->containsEmployee(
+                $reviewer, 'employees.provision', $employeeId, ['organization']), 404);
+            $target = Employee::query()->whereKey($employeeId)->lockForUpdate()->firstOrFail();
             $targetUser = User::query()->whereKey($target->user_id)->lockForUpdate()->firstOrFail();
             abort_unless($targetUser->canCompleteAuthentication(), 422);
             $record = DB::table('employee_onboarding_records')->where('employee_id', $employeeId)
@@ -116,25 +133,81 @@ class EmployeeOnboardingService
                 if ($this->stage($target->user) !== 'ready_for_review') {
                     throw ValidationException::withMessages(['stage' => 'Current onboarding requirements are incomplete.']);
                 }
+                app(OnboardingEmploymentClassificationService::class)->validateForReview($target);
+                app(OnboardingEducationService::class)->validateForReview($reviewer, $target);
+                app(EmployeeDocumentService::class)->assertRequirementsReady($target);
             }
             DB::table('employee_onboarding_records')->where('id', $record->id)->update([
                 'status' => $decision, 'reviewed_by_user_id' => $reviewer->id,
                 'reviewed_at_utc' => now('UTC'), 'review_notes' => $notes, 'updated_at' => now('UTC'),
             ]);
             app(OrganizationAudit::class)->record($reviewer, 'onboarding.'.$decision, 'employee', $employeeId);
+            if (in_array($decision, ['correction_required', 'rejected'], true)) {
+                app(NotificationPublisher::class)->publish(
+                    (int) $targetUser->id, 'onboarding.'.$decision, 'onboarding', 'employee', $employeeId,
+                    'Onboarding review update', 'HR reviewed your onboarding. Sign in to see the next steps.',
+                    'onboarding-'.$record->submission_version.'-'.$decision,
+                );
+            }
         }, 3);
+    }
+
+    public function reviewQueue(User $actor, int $perPage = 20): LengthAwarePaginator
+    {
+        $reviewer = User::query()->findOrFail($actor->id);
+        $this->assertEligible($reviewer);
+        Gate::forUser($reviewer)->authorize('provision', Employee::class);
+        abort_unless(in_array(app(WorkspaceContext::class)->activeRoleName($reviewer), ['HR', 'Admin'], true), 403);
+        $employeeIds = app(EmployeeScopedAuthorization::class)
+            ->employees($reviewer, 'employees.provision', ['organization'])->select('employees.id');
+
+        return DB::table('employee_onboarding_records as onboarding')
+            ->join('employees', 'employees.id', '=', 'onboarding.employee_id')
+            ->join('users', 'users.id', '=', 'employees.user_id')
+            ->whereIn('employees.id', $employeeIds)
+            ->where('employees.user_id', '<>', $reviewer->id)
+            ->where('users.account_status', 'active')->whereNull('users.deleted_at')
+            ->where('onboarding.status', 'submitted')
+            ->whereRaw('onboarding.submission_version = (SELECT MAX(current_records.submission_version) FROM employee_onboarding_records AS current_records WHERE current_records.employee_id = onboarding.employee_id)')
+            ->orderBy('onboarding.submitted_at_utc')->orderBy('employees.id')
+            ->select([
+                'employees.id as employee_id', 'employees.employee_number', 'users.name as employee_name',
+                'onboarding.submission_version', 'onboarding.submitted_at_utc',
+            ])
+            ->paginate(min(max($perPage, 1), 100));
+    }
+
+    private function notifyReviewers(User $employeeUser, int $employeeId, object $record, \DateTimeInterface $submittedAt): void
+    {
+        $reviewerIds = User::query()->where('users.account_status', 'active')->whereNull('users.deleted_at')
+            ->where('users.id', '<>', $employeeUser->id)
+            ->whereHas('roles', static fn ($roles) => $roles
+                ->whereIn('name', ['HR', 'Admin'])->where('guard_name', 'web')
+                ->whereHas('permissions', static fn ($permissions) => $permissions->where('name', 'employees.provision')))
+            ->orderBy('users.id')->pluck('users.id');
+        $publisher = app(NotificationPublisher::class);
+        $occurrence = 'onboarding-'.$record->submission_version.'-'.$submittedAt->format('YmdHis.u');
+
+        foreach ($reviewerIds as $reviewerId) {
+            $publisher->publish(
+                (int) $reviewerId, 'onboarding.submitted', 'onboarding', 'employee', $employeeId,
+                'Onboarding ready for review', 'A submitted employee onboarding record is ready for HR review.',
+                $occurrence, 'employees.provision',
+            );
+        }
     }
 
     private function mutate(User $actor, \Closure $operation, string $action): void
     {
         DB::transaction(function () use ($actor, $operation, $action): void {
+            $employee = Employee::query()->where('user_id', $actor->id)->lockForUpdate()->firstOrFail();
             $current = User::query()->whereKey($actor->id)->lockForUpdate()->firstOrFail();
             $this->assertEligible($current);
-            $record = DB::table('employee_onboarding_records')->where('employee_id', $actor->employee?->id)
+            $record = DB::table('employee_onboarding_records')->where('employee_id', $employee->getKey())
                 ->orderByDesc('submission_version')->lockForUpdate()->first();
             abort_if($record === null, 404);
             $operation($record);
-            app(OrganizationAudit::class)->record($actor, $action, 'employee', (int) $record->employee_id);
+            app(OrganizationAudit::class)->record($current, $action, 'employee', (int) $record->employee_id);
         }, 3);
     }
 

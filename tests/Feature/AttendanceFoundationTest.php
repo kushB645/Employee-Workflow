@@ -554,8 +554,9 @@ class AttendanceFoundationTest extends TestCase
             ->assertJsonPath('data.0.request_id', $correction->id);
         $this->getJson('https://localhost/api/v1/approvals/counts')
             ->assertOk()->assertJsonPath('data.by_category.attendance_correction', 1);
-        $today = CarbonImmutable::now('UTC')->format('Y-m-d');
-        $this->getJson('https://localhost/api/v1/approvals?category=attendance_correction&status=pending&per_page=1&from='.$today.'&to='.$today)
+        $requestDate = CarbonImmutable::parse($this->testConnection->table('attendance_correction_requests')
+            ->where('id', $correction->id)->value('created_at'), 'UTC')->format('Y-m-d');
+        $this->getJson('https://localhost/api/v1/approvals?category=attendance_correction&status=pending&per_page=1&from='.$requestDate.'&to='.$requestDate)
             ->assertOk()->assertJsonPath('meta.per_page', 1)->assertJsonPath('meta.total', 1);
         $this->getJson('https://localhost/api/v1/approvals/attendance_correction/'.$correction->id)
             ->assertOk()->assertJsonPath('data.status', 'pending');
@@ -647,9 +648,9 @@ class AttendanceFoundationTest extends TestCase
             ->where('table_schema', $settings['database'])
             ->where('table_type', 'BASE TABLE')
             ->count();
-        $this->assertSame(132, $tableCount);
+        $this->assertSame(134, $tableCount);
         $migrationCount = $this->testConnection->table('migrations')->count();
-        $this->assertSame(58, $migrationCount);
+        $this->assertSame(67, $migrationCount);
 
         $grants = $this->testConnection->select('SHOW GRANTS');
         $grantText = implode("\n", array_map(static fn (object $grant): string => (string) array_values((array) $grant)[0], $grants));

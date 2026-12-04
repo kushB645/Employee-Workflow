@@ -29,6 +29,14 @@ return [
     */
 
     'disks' => [
+        'private' => [
+            'driver' => 'local',
+            'root' => storage_path('app/employee-documents'),
+            'visibility' => 'private',
+            'serve' => false,
+            'throw' => true,
+            'report' => false,
+        ],
 
         'local' => [
             'driver' => 'local',

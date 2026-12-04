@@ -206,6 +206,7 @@ class EmployeeProfileModelTest extends TestCase
                 'last_drawn_monthly_ctc',
                 'last_drawn_in_hand_salary',
                 'currency',
+                'experience_kind',
             ]],
         ];
 

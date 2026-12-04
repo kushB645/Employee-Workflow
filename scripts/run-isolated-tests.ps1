@@ -139,8 +139,21 @@ connect-timeout=3
     foreach ($name in $settings.Keys) { [Environment]::SetEnvironmentVariable($name, $settings[$name], 'Process') }
     Push-Location $repoRoot
     try {
-        & $php (Join-Path $PSScriptRoot 'provision-isolated-mysql.php')
-        if ($LASTEXITCODE -ne 0) { throw 'Isolated database provisioning failed.' }
+        $provisioningOutput = @(& $php (Join-Path $PSScriptRoot 'provision-isolated-mysql.php'))
+        $provisioningExitCode = $LASTEXITCODE
+        $provisioningOutput | Write-Output
+        if ($provisioningExitCode -ne 0 -or $provisioningOutput -notcontains 'MySQL 8.4.13: isolated schema migrated over verified TLS.') {
+            throw 'Isolated database provisioning failed or did not confirm successful completion.'
+        }
+        if ($env:EEV_TEST_EMPLOYMENT_MIGRATION_ROUNDTRIP -eq '1' -and $provisioningOutput -notcontains 'Employment migration down/up/down/up: synthetic history preserved; new fields nullable.') {
+            throw 'The requested isolated migration round-trip did not complete.'
+        }
+        if ($env:EEV_TEST_DOCUMENT_MIGRATION_ROUNDTRIP -eq '1' -and $provisioningOutput -notcontains 'Employer-document migration down/up/down/up: legacy rows and storage metadata preserved.') {
+            throw 'The requested isolated employer-document migration round-trip did not complete.'
+        }
+        if ($env:EEV_TEST_K03_06C_MIGRATION_ROUNDTRIP -eq '1' -and $provisioningOutput -notcontains 'K03.06C migration down/up/down/up: salary periods, same-month versions and rollback guards verified.') {
+            throw 'The requested K03.06C isolated migration round-trip did not complete.'
+        }
         # The test process receives only the DML account, never the provisioning credential.
         [Environment]::SetEnvironmentVariable('EEV_TEST_ADMIN_PASSWORD', $null, 'Process')
         $testArguments = @((Join-Path $repoRoot 'vendor/phpunit/phpunit/phpunit'), '--configuration', (Join-Path $repoRoot 'phpunit.xml'), '--no-progress')
