@@ -717,9 +717,15 @@ class OrganizationManagementTest extends TestCase
         $chart = $this->getJson('/api/v1/organization/chart?per_page=1')->assertOk();
         $this->assertSame(2, $chart->json('meta.total'));
         $this->assertSame('reporting_line', $chart->json('meta.scope'));
-        $this->assertSame(['employee_id', 'reports_to_employee_id'], array_keys($chart->json('data.0')));
-        $this->assertArrayNotHasKey('name', $chart->json('data.0'));
+        $this->assertSame(['employee_id', 'employee_name', 'designation_name', 'reports_to_employee_id', 'reports_to_employee_name'], array_keys($chart->json('data.0')));
+        $this->assertSame($manager['user']->name, $chart->json('data.0.employee_name'));
+        $this->assertSame($organization['designation']->name, $chart->json('data.0.designation_name'));
         $this->assertArrayNotHasKey('email', $chart->json('data.0'));
+
+        $fullChart = $this->getJson('/api/v1/organization/chart?per_page=20')->assertOk();
+        $reportRow = collect($fullChart->json('data'))->firstWhere('employee_id', $report['employee']->id);
+        $this->assertSame($report['user']->name, $reportRow['employee_name']);
+        $this->assertSame($manager['user']->name, $reportRow['reports_to_employee_name']);
 
         $this->postJson('/api/v1/organization/employees/'.$unrelated['employee']->id.'/team-transfers', [
             'team_id' => $secondTeam->id, 'effective_from' => $future,

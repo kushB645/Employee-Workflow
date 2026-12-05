@@ -32,7 +32,7 @@ export function roleWorkspacePanels(role: Role, path: string): Panel[] {
   if (path === '/directory') return [{ title: 'Employee directory', endpoint: '/api/v1/employee-directory?per_page=50' }];
   if (path === '/employees') return role === 'Admin' ? [
     { title: 'Archived employees', endpoint: '/api/v1/employees/archived?per_page=50' },
-    { title: 'Employee directory', endpoint: '/api/v1/employee-directory?per_page=50' },
+    { title: 'Employee directory', endpoint: '/api/v1/employee-directory?status=active&per_page=50' },
   ] : [{ title: 'Employee directory', endpoint: '/api/v1/employee-directory?per_page=50' }, { title: 'Onboarding review queue', endpoint: '/api/v1/onboarding/review-queue?per_page=50' }];
   if (path === '/onboarding') return [{ title: 'Onboarding review queue', endpoint: '/api/v1/onboarding/review-queue?per_page=50' }, { title: 'Document review queue', endpoint: '/api/v1/onboarding/document-review-queue?per_page=50' }];
   if (path === '/attendance') return [
@@ -166,6 +166,8 @@ function rows(payload: unknown): Row[] {
 
 export function safeFields(row: Row): [string, string][] {
   return Object.entries(row).filter(([key]) => !/password|token|secret|credential|private|raw_payload|content_path|storage_key/i.test(key))
+    .filter(([key]) => !(key === 'id' && [row.name, row.employee_name].some((name) => typeof name === 'string' && name.length > 0)))
+    .filter(([key]) => !(key.endsWith('_id') && Object.hasOwn(row, `${key.slice(0, -3)}_name`)))
     .map(([key, value]) => [key.replaceAll('_', ' '), typeof value === 'object' && value !== null ? JSON.stringify(sanitize(value)) : String(value ?? '—')]);
 }
 
@@ -332,7 +334,7 @@ function DataPanel({ panel, data, error, pending, retry }: { panel: Panel; data?
     {panel.description && <p>{panel.description}</p>}
     {pending ? <p role="status">Loading authorized records…</p> : error ? <><p role="alert" className="status error">{error ? 'This resource is unavailable to the active workspace or could not be loaded.' : ''}</p><button className="secondary-button" onClick={retry}>Retry</button></>
       : values.length === 0 ? <p className="status">No records returned for this workspace.</p>
-        : <div className="employee-table-wrap"><table><thead><tr><th>Record</th><th>Details</th></tr></thead><tbody>{values.map((row, index) => <tr key={String(row.id ?? row.employee_id ?? index)}><td>{String(row.name ?? row.title ?? row.employee_number ?? row.id ?? `Record ${index + 1}`)}</td><td>{safeFields(row).map(([key, value]) => <span className="role-field" key={key}><b>{key}:</b> {value}</span>)}</td></tr>)}</tbody></table></div>}
+        : <div className="employee-table-wrap"><table><thead><tr><th>Record</th><th>Details</th></tr></thead><tbody>{values.map((row, index) => <tr key={String(row.id ?? row.employee_id ?? index)}><td>{String(row.name ?? row.employee_name ?? row.title ?? row.employee_number ?? row.id ?? `Record ${index + 1}`)}</td><td>{safeFields(row).map(([key, value]) => <span className="role-field" key={key}><b>{key}:</b> {value}</span>)}</td></tr>)}</tbody></table></div>}
   </section>;
 }
 
@@ -677,8 +679,8 @@ function AdminNotificationRules() {
           && /^\d+$/.test(draft.delay_minutes) && Number(draft.delay_minutes) >= 0 && Number(draft.delay_minutes) <= 10080;
         return <article className="role-lifecycle-row" key={event || index}>
           <h3>{event.replaceAll('.', ' ')}</h3><p>Version {String(rule.version ?? 0)} · updated {String(rule.updated_at_utc ?? 'not yet changed')}</p>
-          <label><input type="checkbox" checked={draft.enabled} onChange={(e) => setDraft({ enabled: e.target.checked })} /> Enable this reminder</label>
-          <label><input type="checkbox" checked={draft.email} onChange={(e) => setDraft({ email: e.target.checked })} /> Also send email</label>
+          <label className="notification-rule-toggle"><input type="checkbox" checked={draft.enabled} onChange={(e) => setDraft({ enabled: e.target.checked })} /> Enable this reminder</label>
+          <label className="notification-rule-toggle"><input type="checkbox" checked={draft.email} onChange={(e) => setDraft({ email: e.target.checked })} /> Also send email</label>
           <label>First reminder after (minutes)<input type="number" min={5} max={10080} value={draft.after_minutes} onChange={(e) => setDraft({ after_minutes: e.target.value })} /></label>
           <label>Repeat after (minutes)<input type="number" min={5} max={10080} value={draft.repeat_minutes} onChange={(e) => setDraft({ repeat_minutes: e.target.value })} /></label>
           <label>Additional delivery delay (minutes)<input type="number" min={0} max={10080} value={draft.delay_minutes} onChange={(e) => setDraft({ delay_minutes: e.target.value })} /></label>

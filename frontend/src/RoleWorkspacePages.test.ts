@@ -30,6 +30,13 @@ describe('role workspace API contracts', () => {
     expect(roleWorkspacePanels('Team Leader', '/approvals')[0]?.endpoint).toBe('/api/v1/approvals?per_page=50');
   });
 
+  it('keeps archived employees out of the Admin active directory and shows them in the archive panel', () => {
+    expect(roleWorkspacePanels('Admin', '/employees').map(({ title, endpoint }) => [title, endpoint])).toEqual([
+      ['Archived employees', '/api/v1/employees/archived?per_page=50'],
+      ['Employee directory', '/api/v1/employee-directory?status=active&per_page=50'],
+    ]);
+  });
+
   it('keeps Admin automation configuration on the Admin API', () => {
     expect(roleWorkspacePanels('Admin', '/automations').map(({ endpoint }) => endpoint)).toEqual([
       '/api/v1/admin/automations', '/api/v1/admin/automations/executions?limit=50',
@@ -45,6 +52,11 @@ describe('role workspace API contracts', () => {
   it('does not invent an exit queue or expose sensitive fields in record rendering', () => {
     expect(roleWorkspacePanels('HR', '/exit')).toEqual([]);
     expect(safeFields({ employee_number: 'EEV-7', api_token: 'secret', salary: 100 }).map(([key]) => key)).toEqual(['employee number', 'salary']);
+  });
+
+  it('renders organization chart names without redundant database IDs', () => {
+    expect(safeFields({ employee_id: 12, employee_name: 'Asha Rao', designation_id: 4, designation_name: 'Manager', reports_to_employee_id: 7, reports_to_employee_name: 'Dev Shah' }))
+      .toEqual([['employee name', 'Asha Rao'], ['designation name', 'Manager'], ['reports to employee name', 'Dev Shah']]);
   });
 
   it('uses the existing employee exit API contract without inventing endpoints', () => {

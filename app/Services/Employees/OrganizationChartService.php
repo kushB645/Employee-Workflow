@@ -14,7 +14,7 @@ class OrganizationChartService
 
     public function __construct(private readonly EmployeeScopedAuthorization $scope) {}
 
-    /** @return array{data: list<array{employee_id: int, reports_to_employee_id: int|null}>, meta: array<string, int|string>} */
+    /** @return array{data: list<array{employee_id: int, employee_name: string, designation_name: string, reports_to_employee_id: int|null, reports_to_employee_name: string|null}>, meta: array<string, int|string>} */
     public function page(User $actor, int $perPage): array
     {
         Gate::forUser($actor)->authorize('viewOrganizationChart', Employee::class);
@@ -40,7 +40,12 @@ class OrganizationChartService
 
         $page = $employees->paginate($perPage);
         $employeeIds = array_map('intval', $page->getCollection()->modelKeys());
-        $visibleIds = (clone $employees)->pluck('employees.id')->map(static fn ($id): int => (int) $id)->all();
+        $visibleEmployees = (clone $employees)
+            ->join('users', 'users.id', '=', 'employees.user_id')
+            ->join('designations', 'designations.id', '=', 'employees.designation_id')
+            ->get(['employees.id', 'users.name', 'designations.name as designation_name'])
+            ->keyBy(static fn (Employee $employee): int => (int) $employee->getKey());
+        $visibleIds = $visibleEmployees->keys()->map(static fn ($id): int => (int) $id)->all();
         $now = CarbonImmutable::now('UTC');
 
         $relationships = $employeeIds === []
@@ -58,10 +63,18 @@ class OrganizationChartService
         $parentByEmployee = $relationships->mapWithKeys(static fn (ReportingRelationship $relationship): array => [
             (int) $relationship->employee_id => (int) $relationship->reports_to_employee_id,
         ]);
-        $data = collect($employeeIds)->map(static fn (int $employeeId): array => [
-            'employee_id' => $employeeId,
-            'reports_to_employee_id' => $parentByEmployee->get($employeeId),
-        ])->all();
+        $data = collect($employeeIds)->map(static function (int $employeeId) use ($visibleEmployees, $parentByEmployee): array {
+            $employee = $visibleEmployees->get($employeeId);
+            $managerId = $parentByEmployee->get($employeeId);
+
+            return [
+                'employee_id' => $employeeId,
+                'employee_name' => (string) $employee->name,
+                'designation_name' => (string) $employee->designation_name,
+                'reports_to_employee_id' => $managerId,
+                'reports_to_employee_name' => $managerId === null ? null : $visibleEmployees->get($managerId)?->name,
+            ];
+        })->all();
 
         return [
             'data' => $data,

@@ -885,7 +885,11 @@ class ProjectManagementTest extends TestCase
         $hr = $this->employee($org, 'HR');
         $worker = $this->employee($org, 'Employee');
         $suspended = $this->employee($org, 'Employee');
+        $archived = $this->employee($org, 'Employee');
         $suspended['user']->forceFill(['account_status' => 'suspended'])->save();
+        $archived['employee']->forceFill([
+            'status' => 'archived', 'archived_at' => now('UTC'), 'employment_ended_at' => now('UTC'),
+        ])->save();
         $this->authenticate($worker['user'], 'Employee');
         $this->getJson('/api/v1/employee-directory')->assertForbidden();
 
@@ -895,6 +899,13 @@ class ProjectManagementTest extends TestCase
         $this->assertArrayNotHasKey('email', $response->json('data.0'));
         $this->assertArrayNotHasKey('salary', $response->json('data.0'));
         $this->assertArrayNotHasKey('mobile_number', $response->json('data.0'));
+
+        $activeIds = array_map(static fn (array $row): int => (int) $row['id'], $this->getJson('/api/v1/employee-directory?status=active&per_page=100')
+            ->assertOk()->json('data'));
+        $archivedIds = array_map(static fn (array $row): int => (int) $row['id'], $this->getJson('/api/v1/employee-directory?status=archived&per_page=100')
+            ->assertOk()->json('data'));
+        $this->assertNotContains((int) $archived['employee']->id, $activeIds);
+        $this->assertContains((int) $archived['employee']->id, $archivedIds);
 
         $eligibleManagers = $this->getJson('/api/v1/employee-directory?reporting_manager_eligible=1&per_page=100')
             ->assertOk()->json('data');
