@@ -279,7 +279,8 @@ function PasswordRecovery({ reset = false }: { reset?: boolean }) {
 }
 
 function PublicAuthentication({ onAuthenticated, expiredMessage, shutdownUrl }: { onAuthenticated: (response: AuthenticationResponse) => Promise<void>; expiredMessage?: string; shutdownUrl?: string | null }) {
-  const desktopDownloadUrl = safeDesktopDownloadUrl(import.meta.env.VITE_EEV_DESKTOP_DOWNLOAD_URL);
+  const desktopDownloadUrl = safeDesktopDownloadUrl(import.meta.env.VITE_EEV_DESKTOP_DOWNLOAD_URL
+    || (import.meta.env.DEV ? '/downloads/EEV-Workforce-Setup-LOCAL-REVIEW-UNSIGNED.exe' : '/downloads/EEV-Workforce-Setup.exe'));
   return <><div className="public-desktop-download">{desktopDownloadUrl
     ? <a href={desktopDownloadUrl} target="_blank" rel="noopener noreferrer">Download EEV Workforce for Windows</a>
     : <small>Desktop installer download is not configured by your organization.</small>}</div><Routes>
@@ -309,7 +310,8 @@ function DesktopHandoffNotice({ handoff, onRefresh, onHandoffReady, refreshing, 
   const [pairingMessage, setPairingMessage] = useState('');
   const [pairingError, setPairingError] = useState('');
   const [creatingEnrollment, setCreatingEnrollment] = useState(false);
-  const desktopDownloadUrl = safeDesktopDownloadUrl(import.meta.env.VITE_EEV_DESKTOP_DOWNLOAD_URL);
+  const desktopDownloadUrl = safeDesktopDownloadUrl(import.meta.env.VITE_EEV_DESKTOP_DOWNLOAD_URL
+    || (import.meta.env.DEV ? '/downloads/EEV-Workforce-Setup-LOCAL-REVIEW-UNSIGNED.exe' : '/downloads/EEV-Workforce-Setup.exe'));
 
   useEffect(() => {
     if (!enrollment) return;
