@@ -226,6 +226,18 @@ class OnboardingPolicyService
             'mandatory' => ['required', 'boolean'],
         ])->validate();
         $info = $this->validator->inspectPolicyMedia($file);
+        $sourcePath = $file->getRealPath();
+        $sourceHash = is_string($sourcePath) ? hash_file('sha256', $sourcePath) : false;
+        if (! is_string($sourcePath) || ! is_file($sourcePath) || ! is_readable($sourcePath)
+            || ! is_string($sourceHash) || ! hash_equals($info['hash'], $sourceHash)) {
+            throw new ServiceUnavailableHttpException(null, 'Document scanning is unavailable.');
+        }
+        if ($info['media_type'] === 'mp4') {
+            $this->scanner->assertPolicyVideoClean($sourcePath);
+        } else {
+            $this->scanner->assertClean($sourcePath);
+        }
+
         $key = 'onboarding/policies/'.Str::uuid().'.'.$info['extension'];
         $disk = Storage::disk('private');
         $stored = false;
@@ -235,12 +247,8 @@ class OnboardingPolicyService
                 throw new ServiceUnavailableHttpException(null, 'Policy document storage is unavailable.');
             }
             $path = $disk->path($key);
-            if ($info['media_type'] === 'mp4') {
-                $this->scanner->assertPolicyVideoClean($path);
-            } else {
-                $this->scanner->assertClean($path);
-            }
-            if (! hash_equals($info['hash'], hash_file('sha256', $path))) {
+            $storedHash = hash_file('sha256', $path);
+            if (! is_string($storedHash) || ! hash_equals($info['hash'], $storedHash)) {
                 throw new ServiceUnavailableHttpException(null, 'Policy document storage is unavailable.');
             }
             $policyId = DB::transaction(function () use ($actor, $data, $key, $info): int {
