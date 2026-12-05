@@ -222,6 +222,8 @@ class EmployeeFoundationTest extends TestCase
             ->assertCreated()
             ->assertJsonPath('data.account_status', 'pending')
             ->assertJsonPath('data.role', 'Employee')
+            ->assertJsonPath('data.invitation_status', 'pending')
+            ->assertJsonPath('data.invitation_delivery_status', 'sent')
             ->assertJsonMissingPath('data.password')
             ->assertJsonMissingPath('data.token');
 
@@ -373,6 +375,37 @@ class EmployeeFoundationTest extends TestCase
             DB::table('employee_policy_acceptances')->where('employee_id', $employee->id)->delete();
             DB::table('policy_documents')->where('id', $policyId)->delete();
         }
+    }
+
+    public function test_admin_can_provision_an_hr_account_in_the_admin_workspace(): void
+    {
+        Mail::fake();
+        config(['app.invitation_url' => 'https://portal.example.test/activate', 'mail.default' => 'array']);
+        $this->seed(DatabaseSeeder::class);
+        $organization = $this->createOrganization();
+        $manager = $this->createEmployee($organization['designation'], $organization['office']);
+        $manager->user()->firstOrFail()->forceFill([
+            'account_status' => 'active', 'email_verified_at' => CarbonImmutable::now('UTC'), 'must_change_password' => false,
+        ])->save();
+        $admin = $this->createEmployee($organization['designation'], $organization['office']);
+        $adminUser = $admin->user()->firstOrFail();
+        $adminUser->forceFill([
+            'account_status' => 'active', 'email_verified_at' => CarbonImmutable::now('UTC'), 'must_change_password' => false,
+        ])->save();
+        $adminUser->assignRole(Role::findByName('Admin', 'web'));
+        $this->selectWorkspaceForTest($adminUser->fresh(), 'Admin');
+        Sanctum::actingAs($adminUser->fresh(), [], 'web');
+
+        $payload = [...$this->employeeProvisioningPayload($organization, $manager), 'role' => 'HR'];
+        $response = $this->postJson('/api/v1/employees', $payload)
+            ->assertCreated()
+            ->assertJsonPath('data.role', 'HR')
+            ->assertJsonPath('data.invitation_delivery_status', 'sent');
+        $employee = Employee::query()->with('user.roles')->whereKey($response->json('data.employee_id'))->firstOrFail();
+        $this->created['employees'][] = (int) $employee->getKey();
+        $this->created['users'][] = (int) $employee->user_id;
+        $this->assertSame(['HR'], $employee->user->roles->pluck('name')->all());
+        Mail::assertSent(EmployeeInvitationMail::class, fn (EmployeeInvitationMail $mail): bool => $mail->hasTo($payload['official_email']));
     }
 
     public function test_employee_import_previews_duplicates_then_creates_only_pending_onboarding_accounts_once(): void
@@ -551,6 +584,10 @@ class EmployeeFoundationTest extends TestCase
         $this->postJson('/api/v1/employees', [...$payload, 'designation_id' => $otherDesignation->getKey()])
             ->assertUnprocessable()
             ->assertJsonValidationErrors(['designation_id']);
+        $this->postJson('/api/v1/employees', [...$payload, 'office_id' => null])
+            ->assertUnprocessable()->assertJsonValidationErrors(['office_id']);
+        $this->postJson('/api/v1/employees', [...$payload, 'pre_onboarding_date' => CarbonImmutable::parse($payload['joining_date'])->addDay()->toDateString()])
+            ->assertUnprocessable()->assertJsonValidationErrors(['pre_onboarding_date']);
         $this->postJson('/api/v1/employees', [...$payload, 'role' => 'Admin'])
             ->assertUnprocessable()
             ->assertJsonValidationErrors(['role']);
@@ -1170,6 +1207,9 @@ class EmployeeFoundationTest extends TestCase
             $this->fail('Invitation issuance must fail when its trusted email integration is missing.');
         } catch (HttpException $exception) {
             $this->assertSame(503, $exception->getStatusCode());
+            $this->assertStringContainsString('INVITATION_URL', $exception->getMessage());
+            $this->assertStringContainsString('MAIL_MAILER', $exception->getMessage());
+            $this->assertStringContainsString('No employee record was created', $exception->getMessage());
         }
 
         $this->assertSame(0, EmployeeInvitation::query()->where('employee_id', $employee->id)->count());

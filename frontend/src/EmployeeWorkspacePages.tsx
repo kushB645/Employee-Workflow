@@ -10,6 +10,42 @@ type TaskOption = { id: number; project_id: number; title: string; task_code: st
 type TcrEntryDraft = { project_id: string; project_task_id: string; work_description: string; work_completed: string; start_time: string; hours: number; minutes: number; additional_allocation: string; remarks: string };
 const date = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
 const dateOffset = (days: number) => { const d = new Date(); d.setDate(d.getDate() + days); return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d); };
+export const attendanceHistoryEndpoint = () => `/api/v1/attendance/me/days?from=${dateOffset(-90)}&to=${date()}&per_page=100`;
+
+export type AttendanceDayOption = {
+  id: number; work_date: string; status: string;
+  sessions: Array<{ id: number; check_in_at_utc: string | null; check_out_at_utc: string | null; breaks: Array<{ id: number; ended_at_utc: string | null }> }>;
+};
+
+export function attendanceDaysFromResponse(value: unknown): AttendanceDayOption[] {
+  return records(value).flatMap((entry) => {
+    if (!entry || typeof entry !== 'object') return [];
+    const row = entry as Record<string, unknown>;
+    const id = Number(row.id);
+    if (!Number.isSafeInteger(id) || id < 1 || typeof row.work_date !== 'string') return [];
+    const sessions = Array.isArray(row.sessions) ? row.sessions.flatMap((raw) => {
+      if (!raw || typeof raw !== 'object') return [];
+      const session = raw as Record<string, unknown>;
+      const sessionId = Number(session.id);
+      if (!Number.isSafeInteger(sessionId) || sessionId < 1) return [];
+      const breaks = Array.isArray(session.breaks) ? session.breaks.flatMap((rawBreak) => {
+        if (!rawBreak || typeof rawBreak !== 'object') return [];
+        const item = rawBreak as Record<string, unknown>;
+        const breakId = Number(item.id);
+        return Number.isSafeInteger(breakId) && breakId > 0
+          ? [{ id: breakId, ended_at_utc: typeof item.ended_at_utc === 'string' ? item.ended_at_utc : null }]
+          : [];
+      }) : [];
+      return [{
+        id: sessionId,
+        check_in_at_utc: typeof session.check_in_at_utc === 'string' ? session.check_in_at_utc : null,
+        check_out_at_utc: typeof session.check_out_at_utc === 'string' ? session.check_out_at_utc : null,
+        breaks,
+      }];
+    }) : [];
+    return [{ id, work_date: row.work_date, status: String(row.status ?? ''), sessions }];
+  });
+}
 
 const emptyTcrEntry = (): TcrEntryDraft => ({ project_id: '', project_task_id: '', work_description: '', work_completed: '', start_time: '', hours: 0, minutes: 0, additional_allocation: '', remarks: '' });
 
@@ -59,24 +95,25 @@ export function taskOptionsFromResponse(value: unknown, employeeId: number): Tas
   });
 }
 
-function endpoints(path: string, employeeId?: number): string[] {
+export function employeeWorkspaceEndpoints(path: string, employeeId?: number): string[] {
   const id = employeeId;
   switch (path) {
-    case '/attendance': return ['/api/v1/attendance/me/summary', '/api/v1/attendance/me/days?per_page=20', '/api/v1/attendance/me/corrections'];
+    case '/attendance': return [`/api/v1/attendance/me/summary?work_date=${date()}`, attendanceHistoryEndpoint(), '/api/v1/attendance/me/corrections'];
     case '/tasks': return ['/api/v1/projects', '/api/v1/attendance/me/task-time/current', `/api/v1/attendance/me/task-time/days/${date()}`];
     case '/projects': return ['/api/v1/projects', '/api/v1/project-dashboard/employee'];
     case '/meetings': return [`/api/v1/meetings?from=${dateOffset(-30)}&to=${dateOffset(60)}&timezone=Asia%2FKolkata`, `/api/v1/calendar?from=${dateOffset(-30)}&to=${dateOffset(60)}&timezone=Asia%2FKolkata&visibility=personal`];
     case '/leave': return ['/api/v1/leave/types', '/api/v1/leave/applications?per_page=30', '/api/v1/leave/balances'];
+    case '/wfh': return ['/api/v1/wfh-requests?per_page=30'];
     case '/overtime': return ['/api/v1/overtime/me/requests'];
     case '/on-duty': return ['/api/v1/official-duty-requests'];
-    case '/work-summary': return [`/api/v1/attendance/me/days/${date()}/work-summary`, `/api/v1/attendance/me/days?per_page=20`];
+    case '/work-summary': return [`/api/v1/attendance/me/days/${date()}/work-summary`, attendanceHistoryEndpoint()];
     case '/tcr': return [`/api/v1/tcr/daily/${date()}`, `/api/v1/tcr/history?from=${dateOffset(-90)}&to=${date()}&per_page=30`];
     case '/notifications': return ['/api/v1/notifications?per_page=30', '/api/v1/notifications/counts'];
     case '/policies': return ['/api/v1/onboarding/policies', '/api/v1/notices'];
     case '/salary': return ['/api/v1/salary/history', ...(id ? [`/api/v1/employees/${id}/salary-documents`] : [])];
     case '/assets': return ['/api/v1/assets'];
     case '/profile': return id ? [`/api/v1/employees/${id}/profile`, `/api/v1/employees/${id}/addresses`, `/api/v1/employees/${id}/emergency-contacts`] : [];
-    case '/security': return ['/api/v1/me/workspaces', '/api/v1/mfa'];
+    case '/security': return ['/api/v1/me/workspaces', '/api/v1/me/mfa'];
     case '/leave-calendar': return [`/api/v1/calendar?from=${dateOffset(-30)}&to=${dateOffset(60)}&timezone=Asia%2FKolkata&visibility=personal`];
     default: return [];
   }
@@ -110,46 +147,64 @@ function RequestForm({ kind, onDone }: { kind: 'leave' | 'wfh' | 'overtime' | 'o
   const [message, setMessage] = useState('');
   const [form, setForm] = useState<Record<string, string>>({ starts_on: date(), ends_on: date(), timezone: 'Asia/Kolkata', duty_date: date(), period_type: 'full_day', requested_minutes: '60' });
   const query = useQuery({ queryKey: ['employee-request-options', kind], enabled: kind === 'leave', queryFn: () => api<PageData>('/api/v1/leave/types') });
+  const attendanceQuery = useQuery({ queryKey: ['employee-attendance-option-days'], enabled: kind === 'overtime', queryFn: () => api<PageData>(attendanceHistoryEndpoint()) });
+  const attendanceDays = attendanceDaysFromResponse(attendanceQuery.data?.data);
+  const selectedAttendanceDay = attendanceDays.find((day) => String(day.id) === form.attendance_day_id);
+  const selectedSessionIds = (form.attendance_session_ids ?? '').split(',').filter(Boolean);
   const mutation = useMutation({ mutationFn: async () => {
     if (kind === 'leave') return api('/api/v1/leave/applications', { method: 'POST', body: JSON.stringify({ leave_type_id: Number(form.leave_type_id), starts_on: form.starts_on, ends_on: form.ends_on, reason: form.reason, half_day: form.half_day === 'true', pay_classification: form.pay_classification || 'paid' }) });
     if (kind === 'wfh') return api('/api/v1/wfh-requests', { method: 'POST', body: JSON.stringify({ period_type: 'partial_day', starts_at: new Date(form.starts_at).toISOString(), ends_at: new Date(form.ends_at).toISOString(), reason: form.reason }) });
-    if (kind === 'overtime') return api('/api/v1/overtime/requests', { method: 'POST', body: JSON.stringify({ attendance_day_id: Number(form.attendance_day_id), attendance_session_ids: form.attendance_session_ids.split(',').map(Number), requested_minutes: Number(form.requested_minutes), reason: form.reason, regular_work_summary: form.regular_work_summary, overtime_work_summary: form.overtime_work_summary }) });
+    if (kind === 'overtime') return api('/api/v1/overtime/requests', { method: 'POST', body: JSON.stringify({ attendance_day_id: Number(form.attendance_day_id), attendance_session_ids: selectedSessionIds.map(Number), requested_minutes: Number(form.requested_minutes), reason: form.reason, regular_work_summary: form.regular_work_summary, overtime_work_summary: form.overtime_work_summary }) });
     return api('/api/v1/official-duty-requests', { method: 'POST', body: JSON.stringify({ duty_date: form.duty_date, period_type: form.period_type, work_timezone: form.timezone, purpose: form.purpose, work_description: form.work_description, intervals: [{ starts_at: new Date(form.starts_at).toISOString(), ends_at: new Date(form.ends_at).toISOString(), visit_location: form.visit_location, work_description: form.work_description }] }) });
   }, onSuccess: () => { setMessage('Request submitted to the server.'); onDone(); }, onError: (error) => setMessage(error instanceof ApiError ? error.message : 'Request failed. Your entries are still available to retry.') });
   const fields: Record<typeof kind, Array<[string, string, string]>> = {
     leave: [['starts_on','Start date','date'],['ends_on','End date','date'],['reason','Reason','textarea']],
     wfh: [['starts_at','Start time','datetime-local'],['ends_at','End time','datetime-local'],['reason','Reason','textarea']],
-    overtime: [['attendance_day_id','Attendance day ID','number'],['attendance_session_ids','Attendance session IDs (comma separated)','text'],['requested_minutes','Requested minutes','number'],['regular_work_summary','Regular work summary','textarea'],['overtime_work_summary','Overtime work summary','textarea'],['reason','Reason','textarea']],
+    overtime: [['requested_minutes','Requested minutes','number'],['regular_work_summary','Regular work summary','textarea'],['overtime_work_summary','Overtime work summary','textarea'],['reason','Reason','textarea']],
     official: [['duty_date','Duty date','date'],['starts_at','Start time','datetime-local'],['ends_at','End time','datetime-local'],['visit_location','Visit location','text'],['purpose','Purpose','textarea'],['work_description','Work description','textarea']],
   };
   return <form className="employee-action-form" onSubmit={(event: FormEvent) => { event.preventDefault(); setMessage(''); mutation.mutate(); }}>
     <h3>New {kind === 'official' ? 'official duty' : kind.toUpperCase()} request</h3>
     {kind === 'leave' && <label>Leave type<select required value={form.leave_type_id ?? ''} onChange={(e) => setForm({ ...form, leave_type_id: e.target.value })}><option value="">Choose a type</option>{records(query.data?.data).map((r) => <option key={String((r as Record<string, unknown>).id)} value={String((r as Record<string, unknown>).id)}>{String((r as Record<string, unknown>).name ?? (r as Record<string, unknown>).code)}</option>)}</select></label>}
+    {kind === 'overtime' && <>
+      {attendanceQuery.isError && <p role="alert">Your attendance sessions could not be loaded. Overtime submission is unavailable.</p>}
+      {attendanceQuery.isPending && <p role="status">Loading your attendance sessions…</p>}
+      <label>Attendance day<select required value={form.attendance_day_id ?? ''} disabled={attendanceQuery.isPending || attendanceQuery.isError} onChange={(e) => setForm({ ...form, attendance_day_id: e.target.value, attendance_session_ids: '' })}><option value="">Choose a work date</option>{attendanceDays.map((day) => <option key={day.id} value={day.id}>{day.work_date}</option>)}</select></label>
+      <label>Attendance sessions<select required multiple value={selectedSessionIds} disabled={!selectedAttendanceDay} onChange={(e) => setForm({ ...form, attendance_session_ids: Array.from(e.target.selectedOptions, (option) => option.value).join(',') })}>{selectedAttendanceDay?.sessions.map((session) => <option key={session.id} value={session.id}>{session.check_in_at_utc ?? `Session ${session.id}`}{session.check_out_at_utc ? ` – ${session.check_out_at_utc}` : ' – in progress'}</option>)}</select></label>
+      {selectedAttendanceDay && selectedAttendanceDay.sessions.length === 0 && <p className="status">No sessions were recorded on this work date.</p>}
+    </>}
     {kind === 'wfh' && <label>Timezone<input value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })} /></label>}
     {kind === 'official' && <><label>Period<select value={form.period_type} onChange={(e) => setForm({ ...form, period_type: e.target.value })}><option value="full_day">Full day</option><option value="partial_day">Partial day</option></select></label><label>Timezone<input value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })} /></label></>}
     {fields[kind].map(([key, label, type]) => <label key={key}>{label}{type === 'textarea' ? <textarea required={key !== 'work_description' && key !== 'regular_work_summary'} value={form[key] ?? ''} onChange={(e) => setForm({ ...form, [key]: e.target.value })} /> : <input required type={type} value={form[key] ?? ''} onChange={(e) => setForm({ ...form, [key]: e.target.value })} />}</label>)}
-    <button className="primary-button" disabled={mutation.isPending}>{mutation.isPending ? 'Submitting…' : 'Submit request'}</button>{message && <p role="status">{message}</p>}
+    <button className="primary-button" disabled={mutation.isPending || (kind === 'overtime' && (attendanceQuery.isPending || attendanceQuery.isError || attendanceDays.length === 0))}>{mutation.isPending ? 'Submitting…' : 'Submit request'}</button>{message && <p role={mutation.isError ? 'alert' : 'status'}>{message}</p>}
   </form>;
 }
 
 export function EmployeeWorkspacePage({ item, user }: { item: PageItem; user: CurrentUser }) {
-  const paths = useMemo(() => endpoints(item.path, user.employee?.id), [item.path, user.employee?.id]);
+  const paths = useMemo(() => employeeWorkspaceEndpoints(item.path, user.employee?.id), [item.path, user.employee?.id]);
   const queries = useQuery({ queryKey: ['employee-page', item.path, paths], queryFn: async () => Promise.all(paths.map(async (path) => ({ path, payload: await api<PageData>(path) }))), enabled: paths.length > 0 });
   const client = useQueryClient();
   const kind = item.path === '/leave' ? 'leave' : item.path === '/overtime' ? 'overtime' : item.path === '/on-duty' ? 'official' : item.path === '/wfh' ? 'wfh' : null;
   const [filter, setFilter] = useState('');
+  const requestListPath = item.path === '/leave' ? '/api/v1/leave/applications'
+    : item.path === '/wfh' ? '/api/v1/wfh-requests'
+      : item.path === '/overtime' ? '/api/v1/overtime/me/requests'
+        : item.path === '/on-duty' ? '/api/v1/official-duty-requests'
+          : item.path === '/meetings' ? '/api/v1/meetings' : '';
+  const requestList = queries.data?.find(({ path }) => path.split('?')[0] === requestListPath)?.payload;
+  const notificationList = queries.data?.find(({ path }) => path.startsWith('/api/v1/notifications'))?.payload;
   return <main className="employee-module"><header className="hero compact"><div><div className="hero-kicker">Employee workspace</div><h1>{item.label}</h1><p>Live records are loaded from permission-scoped APIs.</p></div><label className="employee-filter">Filter rows<input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Search visible results" /></label></header>
     {queries.isPending && <p role="status">Loading current records…</p>}{queries.isError && <div role="alert" className="inline-error">{queries.error instanceof ApiError && queries.error.status === 403 ? 'This account cannot access these records in the active workspace.' : 'The service is unavailable. Your current page data was not changed.'}<button onClick={() => void queries.refetch()}>Retry</button></div>}
     {queries.data?.map(({ path, payload }) => <DataCard key={path} title={path.split('/').filter(Boolean).slice(-1)[0].replaceAll('-', ' ')} path={path} value={payload} />)}
-    {item.path === '/notifications' && <NotificationActions onChanged={() => void queries.refetch()} />}
+    {item.path === '/notifications' && <NotificationActions notifications={notificationList} onChanged={() => void queries.refetch()} />}
     {item.path === '/profile' && user.employee?.id && <ProfileEditor employeeId={user.employee.id} onSaved={() => void queries.refetch()} />}
     {item.path === '/security' && <MfaControls />}
-    {['/leave','/wfh','/overtime','/on-duty','/meetings'].includes(item.path) && <ExistingRequestActions kind={item.path} onDone={() => void queries.refetch()} />}
+    {['/leave','/wfh','/overtime','/on-duty','/meetings'].includes(item.path) && <ExistingRequestActions kind={item.path} requests={requestList} onDone={() => void queries.refetch()} />}
     {paths.length === 0 && <section className="glass-card"><p>These details are not available through an authorized API contract.</p></section>}
     {kind && <section className="glass-card"><RequestForm kind={kind} onDone={() => { void queries.refetch(); void client.invalidateQueries({ queryKey: ['workspace-dashboard'] }); }} /></section>}
     {item.path === '/tasks' && user.employee?.id && <TaskTimer employeeId={user.employee.id} onChanged={() => void queries.refetch()} />}
     {item.path === '/attendance' && <AttendanceCorrection onDone={() => void queries.refetch()} />}
-    {item.path === '/attendance' && <AttendanceControls onChanged={() => void queries.refetch()} />}
+    {item.path === '/attendance' && <AttendanceControls assignedOfficeId={user.employee?.office_id ?? null} onChanged={() => void queries.refetch()} />}
     {item.path === '/work-summary' && <SessionSummaryEditor />}
     {item.path === '/tcr' && <TcrEditor onSaved={() => void queries.refetch()} />}
   </main>;
@@ -206,16 +261,44 @@ function TaskTimer({ employeeId, onChanged }: { employeeId: number; onChanged: (
 function AttendanceCorrection({ onDone }: { onDone: () => void }) {
   const [fields, setFields] = useState({ attendance_day_id: '', attendance_session_id: '', boundary: 'check_in', action: 'change', proposed_at_utc: '', reason: '' });
   const [notice, setNotice] = useState('');
-  const mutation = useMutation({ mutationFn: () => api('/api/v1/attendance/corrections', { method: 'POST', body: JSON.stringify({ ...fields, attendance_day_id: Number(fields.attendance_day_id), attendance_session_id: Number(fields.attendance_session_id) }) }), onSuccess: () => { setNotice('Correction request submitted.'); onDone(); }, onError: (e) => setNotice(e instanceof ApiError ? e.message : 'Correction request failed.') });
-  return <section className="glass-card employee-action-form"><h2>Request attendance correction</h2><form onSubmit={(e) => { e.preventDefault(); mutation.mutate(); }}>
-    <label>Attendance day ID<input required type="number" value={fields.attendance_day_id} onChange={(e) => setFields({...fields,attendance_day_id:e.target.value})} /></label><label>Session ID<input required type="number" value={fields.attendance_session_id} onChange={(e) => setFields({...fields,attendance_session_id:e.target.value})} /></label>
-    <label>Boundary<select value={fields.boundary} onChange={(e)=>setFields({...fields,boundary:e.target.value})}><option value="check_in">Check in</option><option value="check_out">Check out</option></select></label><label>Action<select value={fields.action} onChange={(e)=>setFields({...fields,action:e.target.value})}><option value="change">Change</option><option value="add">Add</option><option value="remove">Remove</option></select></label>
-    {fields.action!=='remove' && <label>Proposed timestamp (UTC)<input required type="datetime-local" value={fields.proposed_at_utc} onChange={(e)=>setFields({...fields,proposed_at_utc:e.target.value})}/></label>}<label>Reason<textarea required minLength={3} value={fields.reason} onChange={(e)=>setFields({...fields,reason:e.target.value})}/></label><button disabled={mutation.isPending}>{mutation.isPending?'Submitting…':'Submit correction request'}</button></form>{notice&&<p role="status">{notice}</p>}</section>;
+  const history = useQuery({ queryKey: ['employee-attendance-option-days'], queryFn: () => api<PageData>(attendanceHistoryEndpoint()) });
+  const days = attendanceDaysFromResponse(history.data?.data);
+  const selectedDay = days.find((day) => String(day.id) === fields.attendance_day_id);
+  const queryClient = useQueryClient();
+  const mutation = useMutation({ mutationFn: () => {
+    const { proposed_at_utc, ...rest } = fields;
+    return api('/api/v1/attendance/corrections', { method: 'POST', body: JSON.stringify({
+      ...rest,
+      attendance_day_id: Number(fields.attendance_day_id),
+      attendance_session_id: Number(fields.attendance_session_id),
+      ...(proposed_at_utc ? { proposed_at_utc: new Date(proposed_at_utc).toISOString() } : {}),
+    }) });
+  }, onSuccess: () => { setNotice('Correction request submitted.'); void queryClient.invalidateQueries({ queryKey: ['employee-attendance-option-days'] }); onDone(); }, onError: (e) => setNotice(e instanceof ApiError ? e.message : 'Correction request failed.') });
+  const formatTime = (value: string | null) => value ? new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' }).format(new Date(value)) : 'Time not recorded';
+  return <section className="glass-card employee-action-form"><h2>Request attendance correction</h2>
+    {history.isError && <p role="alert">Your attendance history could not be loaded. A correction request cannot be linked to a valid session.</p>}
+    {history.isPending && <p role="status">Loading your attendance days…</p>}
+    <form onSubmit={(e) => { e.preventDefault(); mutation.mutate(); }}>
+      <label>Attendance day<select required value={fields.attendance_day_id} disabled={history.isPending || history.isError} onChange={(e) => setFields({ ...fields, attendance_day_id: e.target.value, attendance_session_id: '' })}><option value="">Choose a work date</option>{days.map((day) => <option key={day.id} value={day.id}>{day.work_date}</option>)}</select></label>
+      <label>Attendance session<select required value={fields.attendance_session_id} disabled={!selectedDay} onChange={(e) => setFields({ ...fields, attendance_session_id: e.target.value })}><option value="">Choose a session</option>{selectedDay?.sessions.map((session) => <option key={session.id} value={session.id}>{formatTime(session.check_in_at_utc)}</option>)}</select></label>
+      <label>Boundary<select value={fields.boundary} onChange={(e) => setFields({ ...fields, boundary: e.target.value })}><option value="check_in">Check in</option><option value="check_out">Check out</option></select></label>
+      <label>Action<select value={fields.action} onChange={(e) => setFields({ ...fields, action: e.target.value })}><option value="change">Change</option><option value="add">Add</option><option value="remove">Remove</option></select></label>
+      {fields.action !== 'remove' && <label>Proposed time (Asia/Kolkata)<input required type="datetime-local" value={fields.proposed_at_utc} onChange={(e) => setFields({ ...fields, proposed_at_utc: e.target.value })} /></label>}
+      <label>Reason<textarea required minLength={3} value={fields.reason} onChange={(e) => setFields({ ...fields, reason: e.target.value })} /></label>
+      <button disabled={mutation.isPending || history.isPending || history.isError || !selectedDay?.sessions.length}>{mutation.isPending ? 'Submitting…' : 'Submit correction request'}</button>
+    </form>{notice && <p role={mutation.isError ? 'alert' : 'status'}>{notice}</p>}</section>;
 }
 
-function AttendanceControls({ onChanged }: { onChanged: () => void }) {
-  const [mode, setMode] = useState('office'); const [officeId, setOfficeId] = useState(''); const [sessionId, setSessionId] = useState(''); const [breakId, setBreakId] = useState(''); const [notice, setNotice] = useState('');
-  const [busy, setBusy] = useState(false);
+function AttendanceControls({ assignedOfficeId, onChanged }: { assignedOfficeId: number | null; onChanged: () => void }) {
+  const [mode, setMode] = useState('office'); const [sessionId, setSessionId] = useState(''); const [breakId, setBreakId] = useState(''); const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false); const [workMode, setWorkMode] = useState('SYSTEM_WORK'); const [category, setCategory] = useState(''); const [description, setDescription] = useState('');
+  const queryClient = useQueryClient();
+  const history = useQuery({ queryKey: ['employee-attendance-option-days'], queryFn: () => api<PageData>(attendanceHistoryEndpoint()) });
+  const days = attendanceDaysFromResponse(history.data?.data);
+  const activeSessions = days.flatMap((day) => day.sessions.filter((session) => session.check_in_at_utc !== null && session.check_out_at_utc === null)
+    .map((session) => ({ ...session, work_date: day.work_date })));
+  const selectedSession = activeSessions.find((session) => String(session.id) === sessionId);
+  const activeBreaks = selectedSession?.breaks.filter((item) => item.ended_at_utc === null) ?? [];
   async function location() {
     if (!navigator.geolocation) throw new Error('Location services are unavailable in this browser.');
     const position = await new Promise<GeolocationPosition>((resolve, reject) => navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }));
@@ -226,18 +309,38 @@ function AttendanceControls({ onChanged }: { onChanged: () => void }) {
     try {
       if (action === 'start') {
         const loc = await location();
-        await api('/api/v1/attendance/work-sessions', { method: 'POST', body: JSON.stringify({ work_mode: mode, ...(mode === 'office' ? { office_id: Number(officeId) } : {}), location: loc }) });
+        const result = await api<{ data?: { id?: number } }>('/api/v1/attendance/work-sessions', { method: 'POST', body: JSON.stringify({ work_mode: mode, ...(mode === 'office' ? { office_id: assignedOfficeId } : {}), location: loc }) });
+        if (result.data?.id) setSessionId(String(result.data.id));
       } else if (action === 'end') {
         const loc = await location(); await api(`/api/v1/attendance/work-sessions/${Number(sessionId)}/end`, { method: 'POST', body: JSON.stringify({ location: loc }) });
-      } else if (action === 'break') await api(`/api/v1/attendance/work-sessions/${Number(sessionId)}/breaks`, { method: 'POST', body: JSON.stringify({ break_type: 'unscheduled' }) });
-      else await api(`/api/v1/attendance/work-sessions/${Number(sessionId)}/breaks/${Number(breakId)}/end`, { method: 'POST', body: '{}' });
+      } else if (action === 'break') {
+        const result = await api<{ data?: { id?: number } }>(`/api/v1/attendance/work-sessions/${Number(sessionId)}/breaks`, { method: 'POST', body: JSON.stringify({ break_type: 'unscheduled' }) });
+        if (result.data?.id) setBreakId(String(result.data.id));
+      } else await api(`/api/v1/attendance/work-sessions/${Number(sessionId)}/breaks/${Number(breakId)}/end`, { method: 'POST', body: '{}' });
+      await history.refetch();
+      await queryClient.invalidateQueries({ queryKey: ['employee-attendance-option-days'] });
       setNotice('Attendance change recorded by the server.'); onChanged();
     } catch (error) { setNotice(error instanceof ApiError ? error.message : error instanceof Error ? error.message : 'Attendance action failed.'); }
     finally { setBusy(false); }
   }
-  const [workMode,setWorkMode]=useState('SYSTEM_WORK');const [category,setCategory]=useState('');const [description,setDescription]=useState('');
-  async function switchMode(){setBusy(true);try{await api(`/api/v1/attendance/work-sessions/${Number(sessionId)}/work-mode`,{method:'POST',body:JSON.stringify({mode:workMode,...(workMode==='NON_SYSTEM_WORK'?{non_system_category:category,description}:{})})});setNotice('Work mode changed by the server.');onChanged()}catch(e){setNotice(e instanceof ApiError?e.message:'Work mode change failed.')}finally{setBusy(false)}}
-  return <section className="glass-card employee-action-form"><h2>Attendance controls</h2><p>Location is captured only when an attendance action is submitted. Server geofence and WFH checks remain authoritative.</p><label>Work mode<select value={mode} onChange={(e)=>setMode(e.target.value)}><option value="office">Office</option><option value="remote">Remote</option><option value="field">Field</option></select></label>{mode==='office'&&<label>Assigned office ID<input required type="number" value={officeId} onChange={(e)=>setOfficeId(e.target.value)}/></label>}<button disabled={busy || (mode==='office'&&!officeId)} onClick={()=>void act('start')}>Start work session</button><label>Active session ID<input value={sessionId} onChange={(e)=>setSessionId(e.target.value)} /></label><div className="employee-actions"><button disabled={busy||!sessionId} onClick={()=>void act('end')}>End session</button><button disabled={busy||!sessionId} onClick={()=>void act('break')}>Start break</button></div><label>Break ID<input value={breakId} onChange={(e)=>setBreakId(e.target.value)}/></label><button disabled={busy||!sessionId||!breakId} onClick={()=>void act('end-break')}>End break</button><h3>System / Non-System Work</h3><label>Mode<select value={workMode} onChange={(e)=>setWorkMode(e.target.value)}><option value="SYSTEM_WORK">System Work</option><option value="NON_SYSTEM_WORK">Non-System Work</option></select></label>{workMode==='NON_SYSTEM_WORK'&&<><label>Category<input value={category} onChange={(e)=>setCategory(e.target.value)}/></label><label>Description<textarea value={description} onChange={(e)=>setDescription(e.target.value)}/></label></>}<button disabled={busy||!sessionId||(workMode==='NON_SYSTEM_WORK'&&(!category||description.trim().length<3))} onClick={()=>void switchMode()}>Change work mode</button>{notice&&<p role="status">{notice}</p>}</section>;
+  async function switchMode() {
+    setBusy(true);
+    try {
+      await api(`/api/v1/attendance/work-sessions/${Number(sessionId)}/work-mode`, { method: 'POST', body: JSON.stringify({ mode: workMode, ...(workMode === 'NON_SYSTEM_WORK' ? { non_system_category: category, description } : {}) }) });
+      setNotice('Work mode changed by the server.'); onChanged();
+    } catch (error) { setNotice(error instanceof ApiError ? error.message : 'Work mode change failed.'); }
+    finally { setBusy(false); }
+  }
+  return <section className="glass-card employee-action-form"><h2>Attendance controls</h2><p>Location is captured only when an attendance action is submitted. Server geofence and WFH checks remain authoritative.</p>
+    {history.isError && <p role="alert">Active attendance could not be verified; session actions are disabled. <button type="button" onClick={() => void history.refetch()}>Retry</button></p>}
+    <label>Work mode<select value={mode} onChange={(e) => setMode(e.target.value)}><option value="office">Office</option><option value="remote">Remote</option><option value="field">Field</option></select></label>
+    {mode === 'office' && <p className="status">Assigned office: {assignedOfficeId ?? 'No active office is assigned'}</p>}
+    <button type="button" disabled={busy || history.isPending || history.isError || activeSessions.length > 0 || (mode === 'office' && assignedOfficeId === null)} onClick={() => void act('start')}>Start work session</button>
+    <label>Active session<select value={sessionId} onChange={(e) => { setSessionId(e.target.value); setBreakId(''); }} disabled={history.isPending || history.isError}><option value="">Choose an active session</option>{activeSessions.map((session) => <option key={session.id} value={session.id}>{session.work_date} · {session.check_in_at_utc ? new Date(session.check_in_at_utc).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }) : `Session ${session.id}`}</option>)}</select></label>
+    {activeSessions.length === 0 && !history.isPending && !history.isError && <p className="status">No active attendance session.</p>}
+    <div className="employee-actions"><button type="button" disabled={busy || !selectedSession} onClick={() => void act('end')}>End session</button><button type="button" disabled={busy || !selectedSession || activeBreaks.length > 0} onClick={() => void act('break')}>Start break</button></div>
+    <label>Active break<select value={breakId} onChange={(e) => setBreakId(e.target.value)} disabled={!selectedSession}><option value="">Choose an active break</option>{activeBreaks.map((item) => <option key={item.id} value={item.id}>Break {item.id}</option>)}</select></label>
+    <button type="button" disabled={busy || !selectedSession || !breakId} onClick={() => void act('end-break')}>End break</button><h3>System / Non-System Work</h3><label>Mode<select value={workMode} onChange={(e) => setWorkMode(e.target.value)}><option value="SYSTEM_WORK">System Work</option><option value="NON_SYSTEM_WORK">Non-System Work</option></select></label>{workMode === 'NON_SYSTEM_WORK' && <><label>Category<input value={category} onChange={(e) => setCategory(e.target.value)} /></label><label>Description<textarea value={description} onChange={(e) => setDescription(e.target.value)} /></label></>}<button type="button" disabled={busy || !selectedSession || (workMode === 'NON_SYSTEM_WORK' && (!category || description.trim().length < 3))} onClick={() => void switchMode()}>Change work mode</button>{notice && <p role="status">{notice}</p>}</section>;
 }
 
 function ProfileEditor({ employeeId, onSaved }: { employeeId: number; onSaved: () => void }) {
@@ -246,10 +349,16 @@ function ProfileEditor({ employeeId, onSaved }: { employeeId: number; onSaved: (
   return <section className="glass-card employee-action-form"><h2>Update permitted profile details</h2><form onSubmit={(e)=>{e.preventDefault();mutation.mutate();}}>{([['personal_email','Personal email','email'],['mobile_number','Mobile number','tel'],['alternate_number','Alternate number','tel']] as const).map(([key,label,type])=><label key={key}>{label}<input type={type} value={values[key]} onChange={(e)=>setValues({...values,[key]:e.target.value})}/></label>)}<button disabled={mutation.isPending}>Save profile</button></form>{notice&&<p role="status">{notice}</p>}</section>;
 }
 
-function NotificationActions({ onChanged }: { onChanged: () => void }) {
+function NotificationActions({ notifications, onChanged }: { notifications: unknown; onChanged: () => void }) {
   const [id,setId]=useState(''); const [notice,setNotice]=useState('');
+  const options = records(notifications).flatMap((value) => {
+    if (!value || typeof value !== 'object') return [];
+    const row = value as Record<string, unknown>;
+    const itemId = row.id === undefined || row.id === null ? '' : String(row.id);
+    return itemId ? [{ id: itemId, title: String(row.title ?? row.subject ?? row.category ?? 'Notification'), status: String(row.read_at ?? row.status ?? 'unread') }] : [];
+  });
   const mutation=useMutation({mutationFn:()=>api(`/api/v1/notifications/${encodeURIComponent(id)}/read`,{method:'POST',body:'{}'}),onSuccess:()=>{setNotice('Notification marked read.');onChanged();},onError:(e)=>setNotice(e instanceof ApiError?e.message:'Could not update notification.')});
-  return <section className="glass-card employee-action-form"><h2>Mark notification read</h2><label>Notification ID<input value={id} onChange={(e)=>setId(e.target.value)} /></label><button disabled={!id||mutation.isPending} onClick={()=>mutation.mutate()}>Mark read</button>{notice&&<p role="status">{notice}</p>}</section>;
+  return <section className="glass-card employee-action-form"><h2>Mark notification read</h2><label>Notification<select required value={id} onChange={(e)=>setId(e.target.value)}><option value="">Choose a notification</option>{options.map((item)=> <option key={item.id} value={item.id}>{item.title} · {item.status === 'unread' || item.status === 'null' ? 'unread' : item.status}</option>)}</select></label><button disabled={!id||mutation.isPending} onClick={()=>mutation.mutate()}>{mutation.isPending?'Saving…':'Mark read'}</button>{notice&&<p role="status">{notice}</p>}</section>;
 }
 
 function MfaControls() {
@@ -260,15 +369,21 @@ function MfaControls() {
   return <section className="glass-card employee-action-form"><h2>Multi-factor authentication</h2>{query.isPending?'Loading MFA status…':query.isError?'MFA status unavailable.':<p>{display(query.data?.data)}</p>}<button disabled={begin.isPending} onClick={()=>begin.mutate()}>Start enrollment</button>{secret&&<><p>Secret: <code>{secret}</code></p><label>Authenticator code<input inputMode="numeric" value={proof} onChange={(e)=>setProof(e.target.value)}/></label><button disabled={!proof||confirm.isPending} onClick={()=>confirm.mutate()}>Confirm enrollment</button></>}{notice&&<p role="status">{notice}</p>}</section>;
 }
 
-function ExistingRequestActions({kind,onDone}:{kind:string;onDone:()=>void}){
+function ExistingRequestActions({kind,requests,onDone}:{kind:string;requests:unknown;onDone:()=>void}){
   const [id,setId]=useState('');const [reason,setReason]=useState('');const [response,setResponse]=useState('');const [notice,setNotice]=useState('');
+  const options = records(requests).flatMap((value) => {
+    if (!value || typeof value !== 'object') return [];
+    const row = value as Record<string, unknown>;
+    const itemId = row.id === undefined || row.id === null ? '' : String(row.id);
+    return itemId ? [{ id: itemId, status: String(row.status ?? 'current'), label: String(row.starts_on ?? row.duty_date ?? row.work_date ?? row.title ?? row.subject ?? `Request ${itemId}`) }] : [];
+  });
   const mutation=useMutation({mutationFn:async(action:string)=>{
     const base=kind==='/leave'?`/api/v1/leave/applications/${Number(id)}`:kind==='/wfh'?`/api/v1/wfh-requests/${Number(id)}`:kind==='/overtime'?`/api/v1/overtime/requests/${Number(id)}`:kind==='/on-duty'?`/api/v1/official-duty-requests/${Number(id)}`:`/api/v1/meetings/${Number(id)}`;
     const path=action==='cancel'?`${base}/cancel`:action==='clarification'?`${base}/clarification-response`:action==='withdraw'?`${base}/cancel`:`${base}/cancel`;
     return api(path,{method:'POST',body:JSON.stringify(action==='clarification'?{response}:{reason})});
   },onSuccess:()=>{setNotice('Request updated.');setReason('');setResponse('');onDone()},onError:(e)=>setNotice(e instanceof ApiError?e.message:'Request action failed.')});
   const canRespond=kind==='/leave';
-  return <section className="glass-card employee-action-form"><h2>Update an existing request</h2><label>Request ID<input type="number" value={id} onChange={(e)=>setId(e.target.value)}/></label>{canRespond&&<label>Clarification response<textarea value={response} onChange={(e)=>setResponse(e.target.value)}/></label>}<label>Cancellation reason<textarea value={reason} onChange={(e)=>setReason(e.target.value)}/></label><div className="employee-actions"><button disabled={!id||!reason.trim()||mutation.isPending} onClick={()=>mutation.mutate('cancel')}>Cancel request</button>{canRespond&&<button disabled={!id||response.trim().length<5||mutation.isPending} onClick={()=>mutation.mutate('clarification')}>Send clarification response</button>}</div>{notice&&<p role="status">{notice}</p>}</section>;
+  return <section className="glass-card employee-action-form"><h2>Update an existing request</h2><label>Request<select required value={id} onChange={(e)=>setId(e.target.value)}><option value="">Choose a request</option>{options.map((item)=><option key={item.id} value={item.id}>{item.label} · {item.status}</option>)}</select></label>{canRespond&&<label>Clarification response<textarea value={response} onChange={(e)=>setResponse(e.target.value)}/></label>}<label>Cancellation reason<textarea value={reason} onChange={(e)=>setReason(e.target.value)}/></label><div className="employee-actions"><button type="button" disabled={!id||!reason.trim()||mutation.isPending} onClick={()=>mutation.mutate('cancel')}>Cancel request</button>{canRespond&&<button type="button" disabled={!id||response.trim().length<5||mutation.isPending} onClick={()=>mutation.mutate('clarification')}>Send clarification response</button>}</div>{notice&&<p role={mutation.isError?'alert':'status'}>{notice}</p>}</section>;
 }
 
 function TcrEditor({ onSaved }: { onSaved: () => void }) {
@@ -346,8 +461,16 @@ function TcrEditor({ onSaved }: { onSaved: () => void }) {
 }
 function SessionSummaryEditor(){
   const [session,setSession]=useState('');const [version,setVersion]=useState('0');const [notice,setNotice]=useState('');const [fields,setFields]=useState({completed_work:'',pending_work:'',progress_outcome:'',challenges:'',remarks:'',regular_minutes:'0',after_hours_minutes:'0'});
+  const history=useQuery({queryKey:['employee-attendance-option-days'],queryFn:()=>api<PageData>(attendanceHistoryEndpoint())});
+  const days=attendanceDaysFromResponse(history.data?.data);
+  const sessionOptions=days.flatMap((day)=>day.sessions.map((item)=>({ ...item, work_date:day.work_date })));
   const load=useMutation({mutationFn:()=>api<{data?:Record<string,unknown>}>(`/api/v1/attendance/me/work-sessions/${Number(session)}/work-summary`),onSuccess:(r)=>{const d=r.data??{};setVersion(String(d.version??0));setFields({completed_work:String(d.completed_work??''),pending_work:String(d.pending_work??''),progress_outcome:String(d.progress_outcome??''),challenges:String(d.challenges??''),remarks:String(d.remarks??''),regular_minutes:String(d.regular_minutes??0),after_hours_minutes:String(d.after_hours_minutes??0)});setNotice('Existing server draft loaded.')},onError:(e)=>setNotice(e instanceof ApiError?e.message:'Summary could not be loaded.')});
   const save=useMutation({mutationFn:(submit:boolean)=>api(`/api/v1/attendance/me/work-sessions/${Number(session)}/work-summary${submit?'/submit':''}`,{method:submit?'POST':'PUT',body:JSON.stringify({version:Number(version),...fields,regular_minutes:Number(fields.regular_minutes),after_hours_minutes:Number(fields.after_hours_minutes)})}),onSuccess:(_,submit)=>setNotice(submit?'Summary submitted.':'Draft saved.'),onError:(e)=>setNotice(e instanceof ApiError?e.message:'Summary could not be saved.')});
   const keys=[['completed_work','Completed work'],['pending_work','Pending work'],['progress_outcome','Progress / outcome'],['challenges','Challenges'],['remarks','Remarks'],['regular_minutes','Regular minutes'],['after_hours_minutes','After-hours minutes']] as const;
-  return <section className="glass-card employee-action-form"><h2>Session work summary</h2><p>Session ownership and version checks are verified by the backend. Logout is not blocked by an unfinished summary.</p><label>Attendance session ID<input inputMode="numeric" value={session} onChange={(e)=>setSession(e.target.value)}/></label><button disabled={!session||load.isPending} onClick={()=>load.mutate()}>Load existing draft</button><form onSubmit={(e)=>{e.preventDefault();save.mutate(false)}}>{keys.map(([key,label])=><label key={key}>{label}{key.endsWith('minutes')?<input type="number" min={0} max={1440} value={fields[key]} onChange={(e)=>setFields({...fields,[key]:e.target.value})}/>:<textarea value={fields[key]} onChange={(e)=>setFields({...fields,[key]:e.target.value})}/>}</label>)}<button disabled={!session||save.isPending}>Save draft</button><button type="button" disabled={!session||save.isPending||fields.completed_work.trim().length<3} onClick={()=>save.mutate(true)}>Submit summary</button></form>{notice&&<p role="status">{notice}</p>}</section>
+  return <section className="glass-card employee-action-form"><h2>Session work summary</h2><p>Session ownership and version checks are verified by the backend. Logout is not blocked by an unfinished summary.</p>
+    {history.isError&&<p role="alert">Your attendance sessions could not be loaded. Summary actions are unavailable.</p>}
+    <label>Attendance session<select required value={session} onChange={(e)=>setSession(e.target.value)} disabled={history.isPending||history.isError}><option value="">Choose a session</option>{sessionOptions.map((item)=><option key={item.id} value={item.id}>{item.work_date} · {item.check_in_at_utc??`Session ${item.id}`}</option>)}</select></label>
+    <button type="button" disabled={!session||load.isPending||history.isPending||history.isError} onClick={()=>load.mutate()}>Load existing draft</button>
+    <form onSubmit={(e)=>{e.preventDefault();save.mutate(false)}}>{keys.map(([key,label])=><label key={key}>{label}{key.endsWith('minutes')?<input type="number" min={0} max={1440} value={fields[key]} onChange={(e)=>setFields({...fields,[key]:e.target.value})}/>:<textarea value={fields[key]} onChange={(e)=>setFields({...fields,[key]:e.target.value})}/>}</label>)}<button disabled={!session||save.isPending||history.isError}>Save draft</button><button type="button" disabled={!session||save.isPending||history.isError||fields.completed_work.trim().length<3} onClick={()=>save.mutate(true)}>Submit summary</button></form>
+    {(notice||load.isError||save.isError)&&<p role={load.isError||save.isError?'alert':'status'}>{notice}</p>}</section>
 }

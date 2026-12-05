@@ -32,6 +32,7 @@ class EmployeeProvisioningService
         private readonly MfaSessionVerifier $mfaSessionVerifier,
         private readonly EmployeeInvitationService $invitations,
         private readonly EmployeeInvitationDelivery $invitationDelivery,
+        private readonly WorkspaceContext $workspaces,
     ) {}
 
     /**
@@ -59,6 +60,10 @@ class EmployeeProvisioningService
             return $this->structureLock->run(function () use ($actor, $data, $onProvisioned): array {
                 $provisioner = User::query()->whereKey($actor->getKey())->lockForUpdate()->firstOrFail();
                 $this->authorizeProvisioner($provisioner);
+                $roleName = $data['role'] ?? 'Employee';
+                if ($roleName === 'HR' && $this->workspaces->activeRoleName($provisioner) !== 'Admin') {
+                    throw new AuthorizationException('Only the active Admin workspace may provision HR accounts.');
+                }
                 $this->assertReferencesAreCurrent($data);
 
                 $email = mb_strtolower(trim($data['official_email']));
@@ -67,13 +72,13 @@ class EmployeeProvisioningService
                 }
 
                 $employeeRole = PermissionRole::query()
-                    ->where('name', 'Employee')
+                    ->where('name', $roleName)
                     ->where('guard_name', 'web')
                     ->lockForUpdate()
                     ->first();
 
                 if ($employeeRole === null) {
-                    throw new \LogicException('The default Employee role must be seeded before provisioning.');
+                    throw new \LogicException('The requested account role must be seeded before provisioning.');
                 }
 
                 $user = User::query()->create([
@@ -145,7 +150,7 @@ class EmployeeProvisioningService
                         'office_id' => $employee->office_id === null ? null : (int) $employee->office_id,
                         'reporting_manager_employee_id' => $managerId,
                         'team_id' => $teamId,
-                        'role' => 'Employee',
+                        'role' => $roleName,
                         'account_status' => 'pending',
                     ],
                 );
@@ -202,6 +207,9 @@ class EmployeeProvisioningService
 
         if ($department === null || $designation === null || (int) $designation->department_id !== (int) $department->getKey()) {
             throw ValidationException::withMessages(['designation_id' => 'Choose an active designation in the selected department.']);
+        }
+        if ($designation->code === 'REVIEW-SYSADMIN') {
+            throw ValidationException::withMessages(['designation_id' => 'The bootstrap administrator designation cannot be assigned to a new employee. Create a staff designation first.']);
         }
 
         if ($data['office_id'] !== null) {
@@ -279,6 +287,7 @@ class EmployeeProvisioningService
             'joining_date' => ['required', 'date_format:Y-m-d'],
             'pre_onboarding_date' => ['required', 'date_format:Y-m-d', 'before_or_equal:joining_date'],
             'employment_type' => ['required', 'string', 'max:32', 'regex:/^[A-Za-z][A-Za-z0-9 _-]{0,31}$/'],
+            'role' => ['sometimes', 'required', 'in:Employee,HR'],
         ];
         $unexpectedFields = array_diff(array_keys($data), array_keys($rules));
 

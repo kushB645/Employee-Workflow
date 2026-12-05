@@ -1,5 +1,26 @@
 import { describe, expect, it } from 'vitest';
-import { attendanceExportApi, automationApi, employeeExitApi, notificationRuleApi, officeGeofenceApi, roleWorkspacePanels, safeFields, shiftScheduleApi, teamLeadershipApi, teamMembershipApi } from './RoleWorkspacePages';
+import { attendanceExportApi, automationApi, dashboardPresentation, employeeExitApi, notificationRuleApi, officeGeofenceApi, roleWorkspacePanels, safeFields, shiftScheduleApi, teamLeadershipApi, teamMembershipApi } from './RoleWorkspacePages';
+
+describe('workspace dashboard presentation', () => {
+  it('renders server aggregates and scoped records as readable metrics instead of raw objects', () => {
+    const view = dashboardPresentation('workforce', {
+      status_counts: { active: 1, archived: 1 },
+      departments: [{ id: 1, name: 'Administration', employee_count: 1 }],
+      designations: [{ id: 1, name: 'Portal Administrator', employee_count: 1 }],
+    });
+
+    expect(view.metrics).toEqual([{ label: 'Active', value: '1' }, { label: 'Archived', value: '1' }]);
+    expect(view.groups[0]).toEqual({ title: 'Departments', totalCount: 1, rows: [{ label: 'Administration', details: [{ label: 'Employees', value: '1' }] }] });
+    expect(JSON.stringify(view)).not.toContain('"id"');
+    expect(JSON.stringify(view)).not.toContain('Record 1');
+  });
+
+  it('keeps empty server arrays empty and formats recorded durations', () => {
+    expect(dashboardPresentation('attendance_trend', [])).toEqual({ metrics: [], groups: [] });
+    expect(dashboardPresentation('recorded_task_duration', { recorded_seconds: 3660, duration_notice: 'internal note', basis: 'internal' }).metrics)
+      .toEqual([{ label: 'Recorded time', value: '1 h 1 min' }]);
+  });
+});
 
 describe('role workspace API contracts', () => {
   it('uses scoped real directory and dashboard APIs for team workspaces', () => {
@@ -7,6 +28,13 @@ describe('role workspace API contracts', () => {
       '/api/v1/employee-directory?per_page=50', '/api/v1/project-dashboard/team',
     ]);
     expect(roleWorkspacePanels('Team Leader', '/approvals')[0]?.endpoint).toBe('/api/v1/approvals?per_page=50');
+  });
+
+  it('keeps archived employees out of the Admin active directory and shows them in the archive panel', () => {
+    expect(roleWorkspacePanels('Admin', '/employees').map(({ title, endpoint }) => [title, endpoint])).toEqual([
+      ['Archived employees', '/api/v1/employees/archived?per_page=50'],
+      ['Employee directory', '/api/v1/employee-directory?status=active&per_page=50'],
+    ]);
   });
 
   it('keeps Admin automation configuration on the Admin API', () => {
@@ -24,6 +52,11 @@ describe('role workspace API contracts', () => {
   it('does not invent an exit queue or expose sensitive fields in record rendering', () => {
     expect(roleWorkspacePanels('HR', '/exit')).toEqual([]);
     expect(safeFields({ employee_number: 'EEV-7', api_token: 'secret', salary: 100 }).map(([key]) => key)).toEqual(['employee number', 'salary']);
+  });
+
+  it('renders organization chart names without redundant database IDs', () => {
+    expect(safeFields({ employee_id: 12, employee_name: 'Asha Rao', designation_id: 4, designation_name: 'Manager', reports_to_employee_id: 7, reports_to_employee_name: 'Dev Shah' }))
+      .toEqual([['employee name', 'Asha Rao'], ['designation name', 'Manager'], ['reports to employee name', 'Dev Shah']]);
   });
 
   it('uses the existing employee exit API contract without inventing endpoints', () => {

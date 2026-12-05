@@ -4,8 +4,9 @@ use Illuminate\Support\Str;
 use Pdo\Mysql;
 
 $mysqlCaPath = env('MYSQL_ATTR_SSL_CA');
+$defaultConnection = env('DB_CONNECTION', 'sqlite');
 
-if (env('DB_CONNECTION', 'mysql') === 'mysql') {
+if ($defaultConnection === 'mysql') {
     if (! is_string($mysqlCaPath) || $mysqlCaPath === '') {
         throw new RuntimeException('MYSQL_ATTR_SSL_CA is required for MySQL connections.');
     }
@@ -39,7 +40,7 @@ return [
     |
     */
 
-    'default' => env('DB_CONNECTION', 'sqlite'),
+    'default' => $defaultConnection,
 
     /*
     |--------------------------------------------------------------------------

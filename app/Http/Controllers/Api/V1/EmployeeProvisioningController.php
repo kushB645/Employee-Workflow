@@ -26,7 +26,7 @@ class EmployeeProvisioningController extends Controller
                 'full_name' => $user->name,
                 'official_email' => $user->email,
                 'account_status' => $user->account_status,
-                'role' => 'Employee',
+                'role' => $request->validated('role') ?? 'Employee',
                 'department_id' => (int) $request->validated('department_id'),
                 'designation_id' => (int) $employee->designation_id,
                 'office_id' => $employee->office_id === null ? null : (int) $employee->office_id,
@@ -36,6 +36,8 @@ class EmployeeProvisioningController extends Controller
                 'pre_onboarding_date' => $employee->pre_onboarding_date?->toDateString(),
                 'employment_type' => $employee->employment_type,
                 'invitation_id' => (int) $invitation->getKey(),
+                'invitation_status' => $invitation->status,
+                'invitation_delivery_status' => 'sent',
                 'invitation_expires_at' => $invitation->expires_at,
             ],
         ], 201);

@@ -13,16 +13,28 @@ class DesktopDatabaseIntegrationTest extends TestCase
     {
         parent::setUp();
 
-        $caPath = getenv('ORG_TEST_DB_SSL_CA');
+        $settings = [
+            'host' => getenv('ORG_TEST_DB_HOST') ?: null,
+            'port' => getenv('ORG_TEST_DB_PORT') ?: null,
+            'database' => getenv('ORG_TEST_DB_DATABASE') ?: null,
+            'username' => getenv('ORG_TEST_DB_USERNAME') ?: null,
+            'password' => getenv('ORG_TEST_DB_PASSWORD') ?: null,
+            'ssl_ca' => getenv('ORG_TEST_DB_SSL_CA') ?: null,
+        ];
+        if (count(array_filter($settings, static fn ($value): bool => $value !== null)) === 0) {
+            $this->markTestSkipped('Set ORG_TEST_DB_* values to run the verified MySQL schema integration test.');
+        }
+        self::assertNotContains(null, $settings, 'The isolated MySQL schema test configuration is incomplete.');
+
         config([
             'database.connections.'.self::CONNECTION => [
                 'driver' => 'mysql',
                 'url' => null,
-                'host' => getenv('ORG_TEST_DB_HOST'),
-                'port' => getenv('ORG_TEST_DB_PORT'),
-                'database' => getenv('ORG_TEST_DB_DATABASE'),
-                'username' => getenv('ORG_TEST_DB_USERNAME'),
-                'password' => getenv('ORG_TEST_DB_PASSWORD'),
+                'host' => $settings['host'],
+                'port' => $settings['port'],
+                'database' => $settings['database'],
+                'username' => $settings['username'],
+                'password' => $settings['password'],
                 'unix_socket' => '',
                 'charset' => 'utf8mb4',
                 'collation' => 'utf8mb4_unicode_ci',
@@ -31,7 +43,7 @@ class DesktopDatabaseIntegrationTest extends TestCase
                 'strict' => true,
                 'engine' => 'InnoDB',
                 'options' => [
-                    \PDO::MYSQL_ATTR_SSL_CA => $caPath,
+                    \PDO::MYSQL_ATTR_SSL_CA => $settings['ssl_ca'],
                     \PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true,
                 ],
             ],

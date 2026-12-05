@@ -21,6 +21,7 @@ class EmployeeDirectoryController extends Controller
             'department_id' => ['sometimes', 'integer', 'min:1'],
             'designation_id' => ['sometimes', 'integer', 'min:1'],
             'status' => ['sometimes', Rule::in(['active', 'inactive', 'suspended', 'archived'])],
+            'reporting_manager_eligible' => ['sometimes', 'boolean'],
             'onboarding_status' => ['sometimes', Rule::in(['draft', 'in_progress', 'submitted', 'correction_required', 'approved', 'rejected', 'completed'])],
             'document_type' => ['required_with:document_verification_status', Rule::in(config('employee-documents.types'))],
             'document_verification_status' => ['sometimes', Rule::in(['pending', 'verified', 'rejected', 'missing'])],
@@ -38,6 +39,13 @@ class EmployeeDirectoryController extends Controller
             if (isset($data[$field])) {
                 $query->where($column, $data[$field]);
             }
+        }
+        if (filter_var($data['reporting_manager_eligible'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+            $query->where('employees.status', 'active')
+                ->whereNull('employees.archived_at')
+                ->whereNull('employees.employment_ended_at')
+                ->where('users.account_status', 'active')
+                ->whereNull('users.deleted_at');
         }
         if (isset($data['onboarding_status'])) {
             $query->whereExists(fn ($q) => $q->selectRaw('1')->from('employee_onboarding_records')

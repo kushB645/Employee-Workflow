@@ -966,7 +966,11 @@ class AuthenticationApiTest extends TestCase
             'ssl_ca' => getenv('ORG_TEST_DB_SSL_CA') ?: null,
         ];
 
-        $this->assertNotContains(null, $settings, 'The isolated MySQL session test configuration is required.');
+        if (count(array_filter($settings, static fn ($value): bool => $value !== null)) === 0) {
+            $this->markTestSkipped('Set ORG_TEST_DB_* values to run isolated MySQL session coverage.');
+        }
+
+        $this->assertNotContains(null, $settings, 'The isolated MySQL session test configuration is incomplete.');
         $this->assertSame('127.0.0.1', $settings['host']);
         $this->assertSame('13318', $settings['port']);
         $this->assertSame('eev_workforce_test', $settings['database']);

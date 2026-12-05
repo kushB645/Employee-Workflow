@@ -137,7 +137,7 @@ class EnsureAccountIsEligible
         $request->setUserResolver(static fn (?string $guard = null): User => $user);
 
         $setup = app(InitialOrganizationSetupService::class);
-        if ($request->session()->has('auth.initial_organization_setup_user_id')
+        if ($session->has('auth.initial_organization_setup_user_id')
             && ! $setup->mayUseRoute($request, $user, $route)) {
             return response()->json([
                 'code' => 'organization_setup_required',

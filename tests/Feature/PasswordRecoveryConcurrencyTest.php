@@ -14,19 +14,31 @@ class PasswordRecoveryConcurrencyTest extends TestCase
 {
     public function test_independent_mysql_requests_consume_a_reset_token_once(): void
     {
-        $this->assertSame('127.0.0.1', getenv('ORG_TEST_DB_HOST'));
-        $this->assertSame('13318', getenv('ORG_TEST_DB_PORT'));
-        $this->assertSame('eev_workforce_test', getenv('ORG_TEST_DB_DATABASE'));
-        $this->assertSame('eev_test_runner', getenv('ORG_TEST_DB_USERNAME'));
+        $settings = [
+            'host' => getenv('ORG_TEST_DB_HOST') ?: null,
+            'port' => getenv('ORG_TEST_DB_PORT') ?: null,
+            'database' => getenv('ORG_TEST_DB_DATABASE') ?: null,
+            'username' => getenv('ORG_TEST_DB_USERNAME') ?: null,
+            'password' => getenv('ORG_TEST_DB_PASSWORD') ?: null,
+            'ssl_ca' => getenv('ORG_TEST_DB_SSL_CA') ?: null,
+        ];
+        if (count(array_filter($settings, static fn ($value): bool => $value !== null)) === 0) {
+            $this->markTestSkipped('Set ORG_TEST_DB_* values to run isolated MySQL concurrency coverage.');
+        }
+        $this->assertNotContains(null, $settings, 'The isolated MySQL concurrency test configuration is incomplete.');
+        $this->assertSame('127.0.0.1', $settings['host']);
+        $this->assertSame('13318', $settings['port']);
+        $this->assertSame('eev_workforce_test', $settings['database']);
+        $this->assertSame('eev_test_runner', $settings['username']);
 
         $connection = config('database.connections.mysql');
-        $connection['host'] = getenv('ORG_TEST_DB_HOST');
-        $connection['port'] = getenv('ORG_TEST_DB_PORT');
-        $connection['database'] = getenv('ORG_TEST_DB_DATABASE');
-        $connection['username'] = getenv('ORG_TEST_DB_USERNAME');
-        $connection['password'] = getenv('ORG_TEST_DB_PASSWORD');
+        $connection['host'] = $settings['host'];
+        $connection['port'] = $settings['port'];
+        $connection['database'] = $settings['database'];
+        $connection['username'] = $settings['username'];
+        $connection['password'] = $settings['password'];
         $connection['options'] = [
-            PDO::MYSQL_ATTR_SSL_CA => getenv('ORG_TEST_DB_SSL_CA'),
+            PDO::MYSQL_ATTR_SSL_CA => $settings['ssl_ca'],
             PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true,
         ];
         config(['database.connections.recovery_test' => $connection]);

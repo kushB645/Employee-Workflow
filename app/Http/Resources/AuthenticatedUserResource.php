@@ -15,6 +15,8 @@ class AuthenticatedUserResource extends JsonResource
     {
         $employee = $this->employee;
         $designation = $employee?->designation;
+        $office = $employee === null ? null : app(EmployeeOfficeAssignmentResolver::class)
+            ->officeAt($employee, CarbonImmutable::now('UTC'));
         $workspaceContext = app(WorkspaceContext::class);
         $workspaces = $workspaceContext->workspacesFor($this->resource);
 
@@ -31,8 +33,8 @@ class AuthenticatedUserResource extends JsonResource
                 'employee_number' => $employee->employee_number,
                 'designation' => $designation?->name,
                 'department' => $designation?->department?->name,
-                'office' => $employee === null ? null : app(EmployeeOfficeAssignmentResolver::class)
-                    ->officeAt($employee, CarbonImmutable::now('UTC'))?->name,
+                'office_id' => $office?->getKey() === null ? null : (int) $office->getKey(),
+                'office' => $office?->name,
             ],
         ];
     }

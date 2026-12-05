@@ -1,7 +1,9 @@
 /* eslint-disable react-refresh/only-export-components -- exported route helpers have focused unit coverage. */
-import { useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useRef, useState, type FormEvent } from 'react';
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link } from 'react-router-dom';
 import { ApiError, api, apiBlob } from './api';
+import { activeProvisioningRows, buildEmployeeProvisioningPayload, changeProvisioningDepartment, changeProvisioningOffice, employeeEmploymentTypeOptions, provisioningDesignations, provisioningTeams } from './employeeProvisioning';
 import type { Role } from './workspace';
 
 type Item = { label: string; path: string };
@@ -11,6 +13,13 @@ type PagePayload = { data?: unknown; meta?: Record<string, unknown> };
 
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
 const dateOffset = (days: number) => { const date = new Date(); date.setDate(date.getDate() + days); return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(date); };
+const distanceMeters = (lat1: number, lon1: number, lat2: number, lon2: number) => {
+  const radians = (degrees: number) => degrees * Math.PI / 180;
+  const latitudeDelta = radians(lat2 - lat1);
+  const longitudeDelta = radians(lon2 - lon1);
+  const a = Math.sin(latitudeDelta / 2) ** 2 + Math.cos(radians(lat1)) * Math.cos(radians(lat2)) * Math.sin(longitudeDelta / 2) ** 2;
+  return 6371008.8 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+};
 const period = `from=${dateOffset(-30)}&to=${dateOffset(30)}`;
 
 export function roleWorkspacePanels(role: Role, path: string): Panel[] {
@@ -23,7 +32,7 @@ export function roleWorkspacePanels(role: Role, path: string): Panel[] {
   if (path === '/directory') return [{ title: 'Employee directory', endpoint: '/api/v1/employee-directory?per_page=50' }];
   if (path === '/employees') return role === 'Admin' ? [
     { title: 'Archived employees', endpoint: '/api/v1/employees/archived?per_page=50' },
-    { title: 'Employee directory', endpoint: '/api/v1/employee-directory?per_page=50' },
+    { title: 'Employee directory', endpoint: '/api/v1/employee-directory?status=active&per_page=50' },
   ] : [{ title: 'Employee directory', endpoint: '/api/v1/employee-directory?per_page=50' }, { title: 'Onboarding review queue', endpoint: '/api/v1/onboarding/review-queue?per_page=50' }];
   if (path === '/onboarding') return [{ title: 'Onboarding review queue', endpoint: '/api/v1/onboarding/review-queue?per_page=50' }, { title: 'Document review queue', endpoint: '/api/v1/onboarding/document-review-queue?per_page=50' }];
   if (path === '/attendance') return [
@@ -157,6 +166,8 @@ function rows(payload: unknown): Row[] {
 
 export function safeFields(row: Row): [string, string][] {
   return Object.entries(row).filter(([key]) => !/password|token|secret|credential|private|raw_payload|content_path|storage_key/i.test(key))
+    .filter(([key]) => !(key === 'id' && [row.name, row.employee_name].some((name) => typeof name === 'string' && name.length > 0)))
+    .filter(([key]) => !(key.endsWith('_id') && Object.hasOwn(row, `${key.slice(0, -3)}_name`)))
     .map(([key, value]) => [key.replaceAll('_', ' '), typeof value === 'object' && value !== null ? JSON.stringify(sanitize(value)) : String(value ?? '—')]);
 }
 
@@ -168,13 +179,162 @@ function sanitize(value: unknown): unknown {
   return value;
 }
 
+type DashboardMetric = { label: string; value: string };
+type DashboardRow = { label: string; details: DashboardMetric[] };
+type DashboardGroup = { title: string; rows: DashboardRow[]; totalCount: number };
+type DashboardPresentation = { metrics: DashboardMetric[]; groups: DashboardGroup[] };
+
+const dashboardSectionTitles: Record<string, string> = {
+  attendance_discrepancies: 'Attendance discrepancies', attendance_trend: 'Attendance trend',
+  current_work_status: 'Current work status', desktop_connectivity: 'Desktop connectivity',
+  employee_exits: 'Employee exits', employee_imports: 'Employee imports',
+  orientation_completion: 'Orientation completion', policy_compliance: 'Policy compliance',
+  project_task_workload: 'Project and task workload', recorded_task_duration: 'Recorded task time',
+  task_time_day: 'Task time today', task_timer: 'Current task timer', work_summaries: 'Work summaries',
+};
+
+const dashboardFieldTitles: Record<string, string> = {
+  active_assignment_count: 'Assigned assets', active_devices: 'Active devices', active_required_policies: 'Required policies',
+  active_task_count: 'Active tasks', approved_minutes: 'Approved minutes', archived: 'Archived',
+  archived_employees: 'Archived employees', attended_count: 'Meetings attended', available_slip_count: 'Available salary slips',
+  closed_interval_count: 'Completed task timers', count: 'Count', department: 'Department', employee_acceptances: 'Policy acceptances',
+  employee_count: 'Employees', in_session: 'Working now', missing_acceptances: 'Missing policy acceptances',
+  on_break: 'On break', open_count: 'Open cases', overdue_task_count: 'Overdue tasks', pending: 'Draft summaries',
+  pending_count: 'Pending', pending_review_count: 'Pending review', recorded_days: 'Attendance days',
+  recorded_sessions: 'Work sessions', recorded_seconds: 'Recorded time', recorded_task_seconds: 'Task time recorded',
+  review_count: 'Performance reviews', submitted_count: 'Submitted summaries', unread_count: 'Unread notifications',
+  unallocated_work_seconds: 'Unallocated work time', upcoming_or_recent_count: 'Meetings',
+};
+
+const hiddenDashboardFields = /^(id|.*_id|basis|.*_basis|duration_notice|generated_at_utc|work_date|work_timezone|endpoint|status)$/i;
+
+function dashboardTitle(key: string): string {
+  return dashboardSectionTitles[key] ?? key.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function dashboardFieldTitle(key: string, sectionKey: string): string {
+  if (key === 'total' && sectionKey === 'approvals') return 'Pending approvals';
+  if (key === 'pending_count' && sectionKey === 'invitations') return 'Pending invitations';
+  if (key === 'pending_count' && sectionKey === 'work_summaries') return 'Draft summaries';
+  return dashboardFieldTitles[key] ?? dashboardTitle(key);
+}
+
+function dashboardValue(key: string, value: unknown): string {
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (key.endsWith('_seconds')) {
+      const minutes = Math.floor(value / 60);
+      const hours = Math.floor(minutes / 60);
+      const remainingMinutes = minutes % 60;
+      return hours ? `${hours} h ${remainingMinutes} min` : `${remainingMinutes} min`;
+    }
+    return new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(value);
+  }
+  if (typeof value === 'string') {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      const date = new Date(`${value}T00:00:00Z`);
+      return new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeZone: 'UTC' }).format(date);
+    }
+    return value.replaceAll('_', ' ');
+  }
+  return String(value ?? '—');
+}
+
+function recordRows(key: string, value: unknown): DashboardGroup | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const rows = value.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item));
+  if (rows.length === 0) return null;
+  return {
+    title: dashboardTitle(key),
+    totalCount: rows.length,
+    rows: rows.slice(0, 5).map((row) => {
+      const labelField = ['name', 'title', 'work_date', 'status', 'period'].find((field) => row[field] !== undefined && row[field] !== null);
+      const details = Object.entries(row)
+        .filter(([field, item]) => field !== labelField && !hiddenDashboardFields.test(field) && (typeof item === 'number' || typeof item === 'boolean' || typeof item === 'string'))
+        .slice(0, 3)
+        .map(([field, item]) => ({ label: dashboardFieldTitle(field, key), value: dashboardValue(field, item) }));
+      return {
+        label: labelField ? dashboardValue(labelField, row[labelField]) : 'Record',
+        details,
+      };
+    }),
+  };
+}
+
+export function dashboardPresentation(sectionKey: string, data: unknown): DashboardPresentation {
+  const metrics: DashboardMetric[] = [];
+  const groups: DashboardGroup[] = [];
+  if (Array.isArray(data)) {
+    const group = recordRows(sectionKey, data);
+    if (group) groups.push(group);
+  }
+  const visit = (value: unknown, parentKey = ''): void => {
+    if (!value || typeof value !== 'object') return;
+    if (Array.isArray(value)) return;
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (hiddenDashboardFields.test(key) || item === null || item === undefined) continue;
+      if (key === 'status_counts' || key.endsWith('_status_counts') || key === 'by_category') {
+        if (Array.isArray(item)) {
+          const countRows = item.filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry));
+          countRows.forEach((entry) => {
+            const statusKey = typeof entry.status === 'string' ? entry.status : typeof entry.category === 'string' ? entry.category : null;
+            const count = typeof entry.total === 'number' ? entry.total : typeof entry.count === 'number' ? entry.count : null;
+            if (statusKey && count !== null) metrics.push({ label: dashboardTitle(statusKey), value: dashboardValue('total', count) });
+          });
+        } else if (item && typeof item === 'object') {
+          Object.entries(item as Record<string, unknown>).forEach(([status, count]) => {
+            if (typeof count === 'number') metrics.push({ label: dashboardTitle(status), value: dashboardValue('total', count) });
+          });
+        }
+        continue;
+      }
+      if (Array.isArray(item)) {
+        const group = recordRows(key, item);
+        if (group) groups.push(group);
+        continue;
+      }
+      if (item && typeof item === 'object') {
+        visit(item, key);
+        continue;
+      }
+      if (typeof item === 'number' || typeof item === 'boolean' || typeof item === 'string') {
+        metrics.push({ label: dashboardFieldTitle(key, sectionKey || parentKey), value: dashboardValue(key, item) });
+      }
+    }
+  };
+  visit(data);
+  return { metrics, groups };
+}
+
+function DashboardSectionCard({ sectionKey, section }: { sectionKey: string; section: Record<string, unknown> }) {
+  const title = dashboardTitle(sectionKey);
+  if (section.status !== undefined && section.status !== 'ready') {
+    return <section className="glass-card employee-data-card role-dashboard-card"><h2>{title}</h2><p className="dashboard-empty">This information is not available in the active workspace.</p></section>;
+  }
+  const presentation = dashboardPresentation(sectionKey, section.data);
+  const emptyCopy: Record<string, string> = {
+    attendance_trend: 'No attendance was recorded in this reporting period.',
+    approvals: 'There are no pending approvals.',
+    projects: 'No project activity is available for this workspace yet.',
+    workforce: 'No workforce records are available yet.',
+    task_timer: 'No task timer is currently running.',
+  };
+  const empty = presentation.metrics.length === 0 && presentation.groups.length === 0;
+  return <section className="glass-card employee-data-card role-dashboard-card"><h2>{title}</h2>
+    {empty ? <p className="dashboard-empty">{emptyCopy[sectionKey] ?? `No ${title.toLowerCase()} data is available for this reporting period.`}</p> : <>
+      {presentation.metrics.length > 0 && <dl className="dashboard-metrics">{presentation.metrics.map((metric, index) => <div className="dashboard-metric" key={`${metric.label}:${index}`}><dt>{metric.label}</dt><dd>{metric.value}</dd></div>)}</dl>}
+      {presentation.groups.map((group) => <div className="dashboard-group" key={group.title}><h3>{group.title}</h3><ul>{group.rows.map((row, index) => <li key={`${row.label}:${index}`}><strong>{row.label}</strong>{row.details.length > 0 && <span>{row.details.map((item) => `${item.label}: ${item.value}`).join(' · ')}</span>}</li>)}</ul>{group.totalCount > group.rows.length && <p className="dashboard-more">Showing {group.rows.length} of {group.totalCount} records.</p>}</div>)}
+    </>}
+  </section>;
+}
+
 function DataPanel({ panel, data, error, pending, retry }: { panel: Panel; data?: PagePayload; error: boolean; pending: boolean; retry: () => void }) {
   const values = rows(data?.data);
   return <section className="glass-card employee-data-card role-data-panel"><h2>{panel.title}</h2>
     {panel.description && <p>{panel.description}</p>}
     {pending ? <p role="status">Loading authorized records…</p> : error ? <><p role="alert" className="status error">{error ? 'This resource is unavailable to the active workspace or could not be loaded.' : ''}</p><button className="secondary-button" onClick={retry}>Retry</button></>
       : values.length === 0 ? <p className="status">No records returned for this workspace.</p>
-        : <div className="employee-table-wrap"><table><thead><tr><th>Record</th><th>Details</th></tr></thead><tbody>{values.map((row, index) => <tr key={String(row.id ?? row.employee_id ?? index)}><td>{String(row.name ?? row.title ?? row.employee_number ?? row.id ?? `Record ${index + 1}`)}</td><td>{safeFields(row).map(([key, value]) => <span className="role-field" key={key}><b>{key}:</b> {value}</span>)}</td></tr>)}</tbody></table></div>}
+        : <div className="employee-table-wrap"><table><thead><tr><th>Record</th><th>Details</th></tr></thead><tbody>{values.map((row, index) => <tr key={String(row.id ?? row.employee_id ?? index)}><td>{String(row.name ?? row.employee_name ?? row.title ?? row.employee_number ?? row.id ?? `Record ${index + 1}`)}</td><td>{safeFields(row).map(([key, value]) => <span className="role-field" key={key}><b>{key}:</b> {value}</span>)}</td></tr>)}</tbody></table></div>}
   </section>;
 }
 
@@ -519,8 +679,8 @@ function AdminNotificationRules() {
           && /^\d+$/.test(draft.delay_minutes) && Number(draft.delay_minutes) >= 0 && Number(draft.delay_minutes) <= 10080;
         return <article className="role-lifecycle-row" key={event || index}>
           <h3>{event.replaceAll('.', ' ')}</h3><p>Version {String(rule.version ?? 0)} · updated {String(rule.updated_at_utc ?? 'not yet changed')}</p>
-          <label><input type="checkbox" checked={draft.enabled} onChange={(e) => setDraft({ enabled: e.target.checked })} /> Enable this reminder</label>
-          <label><input type="checkbox" checked={draft.email} onChange={(e) => setDraft({ email: e.target.checked })} /> Also send email</label>
+          <label className="notification-rule-toggle"><input type="checkbox" checked={draft.enabled} onChange={(e) => setDraft({ enabled: e.target.checked })} /> Enable this reminder</label>
+          <label className="notification-rule-toggle"><input type="checkbox" checked={draft.email} onChange={(e) => setDraft({ email: e.target.checked })} /> Also send email</label>
           <label>First reminder after (minutes)<input type="number" min={5} max={10080} value={draft.after_minutes} onChange={(e) => setDraft({ after_minutes: e.target.value })} /></label>
           <label>Repeat after (minutes)<input type="number" min={5} max={10080} value={draft.repeat_minutes} onChange={(e) => setDraft({ repeat_minutes: e.target.value })} /></label>
           <label>Additional delivery delay (minutes)<input type="number" min={0} max={10080} value={draft.delay_minutes} onChange={(e) => setDraft({ delay_minutes: e.target.value })} /></label>
@@ -579,11 +739,23 @@ function OfficeGeofenceManager({ initialSetupEmployee, onSetupComplete }: {
   const employees = initialSetupEmployee ? [initialSetupEmployee as unknown as Row] : rows(employeeQuery.data?.data);
   const assignmentsQuery = useQuery({ queryKey: ['admin-office-assignments', employeeId], queryFn: () => api<PagePayload>(officeGeofenceApi.assignments(employeeId)), enabled: Boolean(employeeId) });
   const assignmentRows = rows(assignmentsQuery.data?.data);
+  const selectedAssignmentOfficeId = assignmentOfficeId || (initialSetup ? String(offices.find((office) => office.status === 'active' && office.latitude != null && office.longitude != null && office.geofence_radius_meters != null)?.id ?? '') : '');
+  const assignmentOffice = offices.find((office) => String(office.id) === selectedAssignmentOfficeId);
+  const assignmentDistance = assignmentLocation && assignmentOffice?.latitude != null && assignmentOffice.longitude != null
+    ? distanceMeters(assignmentLocation.latitude, assignmentLocation.longitude, Number(assignmentOffice.latitude), Number(assignmentOffice.longitude))
+    : null;
   const refreshOffices = () => { void client.invalidateQueries({ queryKey: ['admin-office-geofences'] }); void client.invalidateQueries({ queryKey: ['role-panels'] }); };
   const captureCurrentLocation = (target: 'new' | 'selected' | 'assignment') => {
     if (!navigator.geolocation) { setNotice('This browser does not provide office geolocation. Enter coordinates manually.'); return; }
+    if (target === 'assignment') setAssignmentLocation(null);
     setCapturingLocation(true);
     navigator.geolocation.getCurrentPosition((position) => {
+      if (target === 'assignment' && position.coords.accuracy > 100) {
+        setAssignmentLocation(null);
+        setCapturingLocation(false);
+        setNotice(`This reading is accurate only to ±${Math.round(position.coords.accuracy)} m. Setup needs 100 m accuracy or better. Enable Windows Location services or retry from a GPS-capable device; no assignment was submitted.`);
+        return;
+      }
       const coordinates = { latitude: position.coords.latitude.toFixed(7), longitude: position.coords.longitude.toFixed(7) };
       setAssignmentLocation({ latitude: position.coords.latitude, longitude: position.coords.longitude,
         accuracy_meters: position.coords.accuracy, captured_at: new Date(position.timestamp).toISOString() });
@@ -594,7 +766,14 @@ function OfficeGeofenceManager({ initialSetupEmployee, onSetupComplete }: {
         : 'Current browser coordinates captured. Verify the office pin before saving.');
     }, (error) => {
       setCapturingLocation(false);
-      setNotice(error.code === error.PERMISSION_DENIED ? 'Location permission was denied. Enter the office coordinates manually.' : 'Office coordinates could not be captured. Enter them manually.');
+      if (target === 'assignment') setAssignmentLocation(null);
+      setNotice(error.code === error.PERMISSION_DENIED
+        ? 'Location permission was denied. Allow location for this site in browser settings, then retry.'
+        : error.code === error.POSITION_UNAVAILABLE
+          ? 'The browser could not determine your location. Enable Windows Location services and retry.'
+          : error.code === error.TIMEOUT
+            ? 'Location request timed out after 15 seconds. Keep location services enabled and retry.'
+            : 'Office coordinates could not be captured. Check browser location settings and retry.');
     }, { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
   };
   const create = useMutation({
@@ -615,6 +794,7 @@ function OfficeGeofenceManager({ initialSetupEmployee, onSetupComplete }: {
       if (office?.id !== undefined) {
         selectOffice(office);
         setOfficeSearch(String(office.code ?? ''));
+        if (initialSetup) setAssignmentOfficeId(String(office.id));
       }
       setNotice('Office created. Geofence settings and change reason were verified and audited by the server.'); refreshOffices();
     },
@@ -646,10 +826,10 @@ function OfficeGeofenceManager({ initialSetupEmployee, onSetupComplete }: {
   }
   const assignOffice = useMutation({
     mutationFn: () => {
-      if (!employeeId || !assignmentOfficeId || !effectiveFrom) throw new Error('Choose an employee, office and effective start.');
+      if (!employeeId || !selectedAssignmentOfficeId || !effectiveFrom) throw new Error('Choose an employee, office and effective start.');
       if (initialSetup && assignmentLocation === null) throw new Error('Capture a fresh current location before completing setup.');
       return api<{ setup_complete?: boolean }>(officeGeofenceApi.assign(employeeId), { method: 'POST', body: JSON.stringify({
-        office_id: Number(assignmentOfficeId),
+        office_id: Number(selectedAssignmentOfficeId),
         ...(!initialSetup ? { effective_from_utc: new Date(effectiveFrom).toISOString().replace(/\.\d{3}Z$/, '+00:00') } : {}),
         ...(initialSetup ? { location: assignmentLocation } : {}),
       }) });
@@ -659,7 +839,15 @@ function OfficeGeofenceManager({ initialSetupEmployee, onSetupComplete }: {
       void client.invalidateQueries({ queryKey: ['admin-office-assignments', employeeId] }); void client.invalidateQueries({ queryKey: ['role-panels'] });
       if (initialSetup && response.setup_complete) onSetupComplete?.();
     },
-    onError: (error) => setNotice(error instanceof ApiError ? error.message : error instanceof Error ? error.message : 'Office assignment was not saved.'),
+    onError: (error) => {
+      if (initialSetup && assignmentLocation && assignmentOffice && assignmentDistance !== null
+        && error instanceof ApiError && error.message.includes('cannot be verified inside')) {
+        const radius = Number(assignmentOffice.geofence_radius_meters);
+        setNotice(`Location check failed: the measured point is about ${Math.round(assignmentDistance)} m from this office pin, outside its ${radius} m boundary. Verify the saved office coordinates or retry while at the office. The server rejected the assignment.`);
+        return;
+      }
+      setNotice(error instanceof ApiError ? error.message : error instanceof Error ? error.message : 'Office assignment was not saved.');
+    },
   });
   const cancelAssignment = useMutation({
     mutationFn: (assignmentId: string) => api(officeGeofenceApi.cancelAssignment(employeeId, assignmentId), { method: 'POST', body: JSON.stringify({}) }),
@@ -681,6 +869,7 @@ function OfficeGeofenceManager({ initialSetupEmployee, onSetupComplete }: {
   return <section className="glass-card employee-data-card">
     <h2>{initialSetup ? 'Secure organization setup' : 'Admin-only office geofencing'}</h2>
     {initialSetup && <p>This restricted setup session can only create the first office and assign it to your own Admin account. Capture your live office location in this browser; all other workspace APIs remain locked until the server verifies that assignment.</p>}
+    {initialSetup && <p className="setup-step-hint"><strong>Step 1:</strong> Capture this office’s coordinates, create the 100 m geofence, then verify your own office assignment below. The Admin dashboard opens after the server accepts both steps.</p>}
     <p>Coordinates, radius and office status require a fresh password, MFA when enabled, and an audited reason. The API rechecks Admin workspace and permission on every save.</p>
     {query.isPending && <p role="status">Loading authorized office records…</p>}
     {query.isError && <p role="alert" className="status error">Office settings are unavailable in this workspace.</p>}
@@ -695,21 +884,23 @@ function OfficeGeofenceManager({ initialSetupEmployee, onSetupComplete }: {
         <label>State<input maxLength={120} value={newOffice.state} onChange={(event) => setNewOffice({ ...newOffice, state: event.target.value })} /></label>
         <label>Postal code<input maxLength={20} value={newOffice.postal_code} onChange={(event) => setNewOffice({ ...newOffice, postal_code: event.target.value })} /></label>
         <label>Country code<input required minLength={2} maxLength={2} pattern="[A-Za-z]{2}" value={newOffice.country_code} onChange={(event) => setNewOffice({ ...newOffice, country_code: event.target.value.toUpperCase() })} /></label>
+        {initialSetup && <p className="setup-step-hint">Click <strong>Capture current office coordinates</strong> while you are at the office. It fills latitude and longitude; keep the radius at 100 m unless your company requires a different boundary.</p>}
         <button type="button" className="secondary-button" disabled={capturingLocation} onClick={() => captureCurrentLocation('new')}>{capturingLocation ? 'Capturing location…' : 'Capture current office coordinates'}</button>
         <label>Latitude<input type="number" inputMode="decimal" step="any" min="-90" max="90" value={newOffice.latitude} onChange={(event) => setNewOffice({ ...newOffice, latitude: event.target.value })} /></label>
         <label>Longitude<input type="number" inputMode="decimal" step="any" min="-180" max="180" value={newOffice.longitude} onChange={(event) => setNewOffice({ ...newOffice, longitude: event.target.value })} /></label>
         <label>Permitted radius (meters)<input type="number" min="1" max="5000" step="1" value={newOffice.geofence_radius_meters} onChange={(event) => setNewOffice({ ...newOffice, geofence_radius_meters: event.target.value })} /></label>
         {preview(newOffice.latitude, newOffice.longitude, newOffice.geofence_radius_meters)}
-        <label>Current password<input type="password" autoComplete="current-password" required value={newOffice.current_password} onChange={(event) => setNewOffice({ ...newOffice, current_password: event.target.value })} /></label>
+        <label>{initialSetup ? 'Confirm your current Admin password' : 'Current password'}<input type="password" autoComplete="current-password" required value={newOffice.current_password} onChange={(event) => setNewOffice({ ...newOffice, current_password: event.target.value })} /></label>
         <label>MFA code, if enabled<input inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={newOffice.mfa_code} onChange={(event) => setNewOffice({ ...newOffice, mfa_code: event.target.value.replace(/\D/g, '').slice(0, 6) })} /></label>
-        <label>Reason for change<textarea required minLength={10} maxLength={500} value={newOffice.change_reason} onChange={(event) => setNewOffice({ ...newOffice, change_reason: event.target.value })} /></label>
+        <label>{initialSetup ? 'Reason for setup (at least 10 characters)' : 'Reason for change'}<textarea required minLength={10} maxLength={500} value={newOffice.change_reason} onChange={(event) => setNewOffice({ ...newOffice, change_reason: event.target.value })} /></label>
+        {initialSetup && <p className="setup-step-hint">For example: <strong>Initial office geofence setup</strong>. Enter the reason above; the server saves it in audit history.</p>}
         {initialSetup && <p>Business timezone: Asia/Kolkata.</p>}
         <button type="submit" disabled={create.isPending || (initialSetup && ([newOffice.latitude, newOffice.longitude, newOffice.geofence_radius_meters].some((value) => !value.trim()))) }>{create.isPending ? 'Creating…' : 'Create office and protected geofence'}</button>
       </form>
     </details>
-    <label className="employee-filter">Search office code or name<input type="search" maxLength={100} value={officeSearch} onChange={(event) => setOfficeSearch(event.target.value)} /></label>
-    {offices.length > 0 && <div className="employee-actions" aria-label="Office records">{offices.map((office) => <button type="button" className="secondary-button" key={String(office.id)} aria-pressed={selectedId === String(office.id)} onClick={() => selectOffice(office)}>{String(office.name ?? office.code ?? `Office ${office.id}`)}</button>)}</div>}
-    {selected && <form className="employee-action-form" onSubmit={(event) => { event.preventDefault(); save.mutate(); }}>
+    {!initialSetup && <label className="employee-filter">Search office code or name<input type="search" maxLength={100} value={officeSearch} onChange={(event) => setOfficeSearch(event.target.value)} /></label>}
+    {!initialSetup && offices.length > 0 && <div className="employee-actions" aria-label="Office records">{offices.map((office) => <button type="button" className="secondary-button" key={String(office.id)} aria-pressed={selectedId === String(office.id)} onClick={() => selectOffice(office)}>{String(office.name ?? office.code ?? `Office ${office.id}`)}</button>)}</div>}
+    {!initialSetup && selected && <form className="employee-action-form" onSubmit={(event) => { event.preventDefault(); save.mutate(); }}>
       <h3>Configure {String(selected.name ?? selected.code ?? 'office')}</h3>
       <p>To clear a geofence, keep latitude, longitude and radius all empty. To configure one, enter all three values.</p>
       <label>Latitude<input type="number" inputMode="decimal" step="any" min="-90" max="90" value={fields.latitude} onChange={(event) => setFields({ ...fields, latitude: event.target.value })} /></label>
@@ -725,22 +916,22 @@ function OfficeGeofenceManager({ initialSetupEmployee, onSetupComplete }: {
     </form>}
     <section className="role-lifecycle-row"><h3>Effective-dated employee office assignments</h3>
       <p>{initialSetup ? 'Only your own Admin employee identity is available in this setup flow.' : 'Only active offices with a saved geofence can be assigned. Future assignments take effect at their server-validated UTC start time.'}</p>
-      {employeeQuery.isPending && <p role="status">Loading employees within Admin scope…</p>}
-      {employeeQuery.isError && <p role="alert" className="status error">Employee directory could not be loaded.</p>}
+      {!initialSetup && employeeQuery.isPending && <p role="status">Loading employees within Admin scope…</p>}
+      {!initialSetup && employeeQuery.isError && <p role="alert" className="status error">Employee directory could not be loaded.</p>}
       <form className="employee-action-form" onSubmit={(event) => { event.preventDefault(); assignOffice.mutate(); }}>
         {initialSetup ? <p><strong>Employee:</strong> {initialSetupEmployee?.name} (your account)</p> : <label>Employee<select required value={employeeId} onChange={(event) => { setEmployeeId(event.target.value); setEffectiveFrom(''); }}><option value="">Select employee</option>{employees.map((employee) => <option key={String(employee.id)} value={String(employee.id)}>{String(employee.name ?? employee.employee_number ?? employee.id)} · {String(employee.employee_number ?? '')}</option>)}</select></label>}
-        <label>Office<select required value={assignmentOfficeId} onChange={(event) => setAssignmentOfficeId(event.target.value)}><option value="">Select configured office</option>{offices.filter((office) => office.status === 'active' && office.latitude != null && office.longitude != null && office.geofence_radius_meters != null).map((office) => <option key={String(office.id)} value={String(office.id)}>{String(office.name ?? office.code ?? office.id)}</option>)}</select></label>
-        {initialSetup ? <p>Assignment starts at the server-validated current UTC time.</p> : <label>Effective from (your local time)<input required type="datetime-local" value={effectiveFrom} onChange={(event) => setEffectiveFrom(event.target.value)} /></label>}
+        <label>Office<select required value={selectedAssignmentOfficeId} onChange={(event) => setAssignmentOfficeId(event.target.value)}><option value="">Select configured office</option>{offices.filter((office) => office.status === 'active' && office.latitude != null && office.longitude != null && office.geofence_radius_meters != null).map((office) => <option key={String(office.id)} value={String(office.id)}>{String(office.name ?? office.code ?? office.id)}</option>)}</select></label>
+        {initialSetup ? <p className="setup-step-hint"><strong>Step 2:</strong> After creating the office, select it here, click <strong>Use Current Location to verify office assignment</strong>, then click <strong>Assign office</strong>. Choose Allow if the browser asks for your location.</p> : <label>Effective from (your local time)<input required type="datetime-local" value={effectiveFrom} onChange={(event) => setEffectiveFrom(event.target.value)} /></label>}
         {initialSetup && <button type="button" className="secondary-button" disabled={capturingLocation} onClick={() => captureCurrentLocation('assignment')}>{capturingLocation ? 'Verifying…' : 'Use Current Location to verify office assignment'}</button>}
-        {initialSetup && assignmentLocation && <p role="status">Fresh browser location captured (accuracy {Math.round(assignmentLocation.accuracy_meters)} m). Save the assignment promptly.</p>}
-        <button type="submit" disabled={assignOffice.isPending || !employeeId || !assignmentOfficeId || !effectiveFrom}>{assignOffice.isPending ? 'Saving…' : 'Assign office'}</button>
+        {initialSetup && assignmentLocation && <p role="status">Fresh browser location captured (accuracy ±{Math.round(assignmentLocation.accuracy_meters)} m){assignmentDistance !== null ? `; about ${Math.round(assignmentDistance)} m from the saved office pin.` : '.'} Save the assignment promptly.</p>}
+        <button type="submit" disabled={assignOffice.isPending || !employeeId || !selectedAssignmentOfficeId || !effectiveFrom || (initialSetup && !assignmentLocation)}>{assignOffice.isPending ? 'Saving…' : 'Assign office'}</button>
       </form>
       {employeeId && <>{assignmentsQuery.isPending && <p role="status">Loading assignment history…</p>}{assignmentsQuery.isError && <p role="alert" className="status error">Office assignment history is unavailable.</p>}
         {assignmentRows.map((assignment) => <div className="role-lifecycle-row" key={String(assignment.id)}><p>{String(offices.find((office) => String(office.id) === String(assignment.office_id))?.name ?? `Office ${assignment.office_id}`)} · {String(assignment.status)} · from {String(assignment.effective_from_utc)} · to {String(assignment.effective_to_utc ?? 'open')}</p>
           {assignment.status === 'scheduled' && <button type="button" className="secondary-button" disabled={cancelAssignment.isPending} onClick={() => cancelAssignment.mutate(String(assignment.id))}>Cancel future assignment</button>}</div>)}
       </>}
     </section>
-    {!query.isPending && !query.isError && offices.length === 0 && <p className="status">No office records are available.</p>}
+    {!initialSetup && !query.isPending && !query.isError && offices.length === 0 && <p className="status">No office records are available.</p>}
     {notice && <p role={save.isError || create.isError || assignOffice.isError || cancelAssignment.isError ? 'alert' : 'status'}
       className={save.isError || create.isError || assignOffice.isError || cancelAssignment.isError ? 'status error' : 'status'}>{notice}</p>}
   </section>;
@@ -750,9 +941,10 @@ export function InitialOrganizationSetup({ employee, onSetupComplete }: {
   employee: SetupEmployee;
   onSetupComplete: () => void;
 }) {
-  return <div className="auth-app"><section className="auth-panel"><h1>Welcome, {employee.name}</h1><p>Configure the authorized office boundary to unlock the Admin workspace.</p>
+  return <div className="auth-app organization-setup-app"><main className="organization-setup-shell">
+    <header className="organization-setup-header"><span className="brand-mark" aria-hidden="true">E</span><div><p className="hero-kicker">Secure first-time setup</p><h1>Welcome, {employee.name}</h1><p>Configure the company office boundary to unlock your Admin workspace.</p></div></header>
     <OfficeGeofenceManager initialSetupEmployee={employee} onSetupComplete={onSetupComplete} />
-  </section></div>;
+  </main></div>;
 }
 
 function TeamLeadershipManager() {
@@ -982,7 +1174,7 @@ export function RoleWorkspacePage({ role, item }: { role: Role; item: Item }) {
   const queries = useQueries({ queries: visiblePanels.map((panel) => ({ queryKey: ['role-panels', panel.endpoint], queryFn: () => api<PagePayload>(panel.endpoint) })) });
   return <div className="resource-page role-workspace-page"><div className="hero compact"><div><div className="hero-kicker">{role} workspace</div><h1>{item.label}</h1></div></div>
     {(role === 'HR' || role === 'Admin') && item.path === '/import' && <ImportPreview />}
-    {role === 'HR' && item.path === '/employees' && <EmployeeProvisioning />}
+    {(role === 'HR' || role === 'Admin') && item.path === '/employees' && <EmployeeProvisioning workspace={role} />}
     {role === 'HR' && item.path === '/onboarding' && <OnboardingReviewQueue />}
     {role === 'HR' && item.path === '/onboarding' && <OnboardingDocumentReviewQueue />}
     {(role === 'HR' || role === 'Admin') && item.path === '/assets' && <AssetAssignments />}
@@ -992,6 +1184,7 @@ export function RoleWorkspacePage({ role, item }: { role: Role; item: Item }) {
     {role === 'Admin' && item.path === '/settings' && <AdminNotificationRules />}
     {role === 'Admin' && item.path === '/offices' && <OfficeGeofenceManager />}
     {role === 'Admin' && item.path === '/shifts' && <ShiftScheduleManager />}
+    {role === 'Admin' && item.path === '/organization' && <OrganizationStaffCatalog />}
     {role === 'Admin' && item.path === '/organization' && <TeamLeadershipManager />}
     {role === 'Admin' && item.path === '/organization' && <TeamMembershipManager />}
     {role === 'Admin' && item.path === '/devices' && <BiometricSyncPanel />}
@@ -1010,8 +1203,53 @@ export function RoleWorkspaceDashboard({ role, name, unread }: { role: Role; nam
   const query = useQuery({ queryKey: ['role-dashboard', role], queryFn: () => api<PagePayload>('/api/v1/dashboard') });
   const payload = query.data?.data && typeof query.data.data === 'object' ? query.data.data as Record<string, unknown> : {};
   const sections = payload.sections && typeof payload.sections === 'object' ? Object.entries(payload.sections as Record<string, unknown>) : [];
+  const sectionMap = Object.fromEntries(sections) as Record<string, unknown>;
+  const readyData = (key: string): Record<string, unknown> | null => {
+    const section = sectionMap[key];
+    if (!section || typeof section !== 'object' || Array.isArray(section)) return null;
+    const record = section as Record<string, unknown>;
+    return record.status === 'ready' && record.data && typeof record.data === 'object' && !Array.isArray(record.data)
+      ? record.data as Record<string, unknown> : null;
+  };
+  const countTotal = (value: unknown): number | null => {
+    if (!value || typeof value !== 'object') return null;
+    const entries = Array.isArray(value) ? value.map((entry) => typeof entry === 'object' && entry !== null ? (entry as Row).total : null) : Object.values(value);
+    return entries.reduce<number>((total, entry) => total + (typeof entry === 'number' && Number.isFinite(entry) ? entry : 0), 0);
+  };
+  const workforceCounts = readyData('workforce')?.status_counts;
+  const onboardingCounts = readyData('onboarding')?.status_counts;
+  const onboardingPending = onboardingCounts && typeof onboardingCounts === 'object' && !Array.isArray(onboardingCounts)
+    ? countTotal(Object.fromEntries(Object.entries(onboardingCounts).filter(([status]) => status !== 'approved')))
+    : countTotal(onboardingCounts);
+  const hrMetrics = [
+    ['Total Employees', countTotal(workforceCounts)],
+    ['Active Employees', workforceCounts && typeof workforceCounts === 'object' && !Array.isArray(workforceCounts) ? Number((workforceCounts as Row).active ?? 0) : null],
+    ['Onboarding', onboardingPending],
+    ['Leave Requests', countTotal(readyData('leave')?.status_counts)],
+    ['Pending Approvals', typeof readyData('approvals')?.total === 'number' ? readyData('approvals')?.total as number : null],
+  ] as const;
+  const dashboardCard = (key: string) => {
+    const value = sectionMap[key];
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    return <DashboardSectionCard key={key} sectionKey={key} section={value as Record<string, unknown>} />;
+  };
+  if (role === 'HR') {
+    const featured = ['workforce', 'attendance_trend', 'approvals', 'onboarding', 'leave', 'tcr'];
+    return <div className="role-dashboard role-dashboard-hr">
+      <div className="hero hr-hero"><div><div className="hero-kicker">Human Resources</div><h1><span>HR</span> Dashboard</h1><p>Manage people, policies and workforce operations.</p></div>
+        <svg className="hr-hero-art" viewBox="0 0 240 110" aria-hidden="true"><path d="M0 105h240M48 105V51l54-9v63M102 105V20l55-14v99M157 105V37l47 12v56" fill="none" stroke="currentColor" strokeWidth="2"/><path d="M116 38h30M116 55h30M116 72h30M61 69h29M61 84h29M169 57h23M169 74h23" fill="none" stroke="currentColor" strokeWidth="2"/></svg>
+        {unread !== undefined && <div className="hero-date">{unread} unread notifications</div>}</div>
+      {query.isPending && <p role="status">Loading HR dashboard…</p>}
+      {query.isError && <div role="alert" className="glass-card status error">HR dashboard is unavailable. <button onClick={() => void query.refetch()}>Retry</button></div>}
+      {query.data && <><div className="metrics five hr-kpis">{hrMetrics.map(([label, value]) => <div className="metric" key={label}><span>{label}</span><strong>{value === null ? '—' : new Intl.NumberFormat('en-IN').format(value)}</strong><small>{value === null ? 'Not available for this workspace' : 'From authorized records'}</small></div>)}</div>
+        <div className="hr-dashboard-grid">{featured.map(dashboardCard)}<section className="glass-card hr-quick-actions"><h2>Quick Actions</h2><div>{[['Add Employee', '/employees'], ['Review Onboarding', '/onboarding'], ['Bulk Import', '/import'], ['Leave Management', '/leave'], ['Assign Assets', '/assets'], ['Performance', '/performance']].map(([label, path]) => <Link key={path} to={path}>{label}<span aria-hidden="true">→</span></Link>)}</div></section></div>
+        <section className="glass-card hr-onboarding-banner"><div><h2>Employee Onboarding</h2><p>Review pending new joiners and their required documents and policies.</p></div><Link to="/onboarding">View Onboarding →</Link></section>
+        <div className="role-panel-grid role-dashboard-grid">{sections.filter(([key]) => !featured.includes(key)).map(([key]) => dashboardCard(key))}</div>
+      </>}
+    </div>;
+  }
   return <div className={`role-dashboard role-dashboard-${role.toLowerCase().replace(' ', '-')}`}>
-    <div className={`hero ${role === 'Admin' ? 'admin-hero' : role === 'HR' ? 'hr-hero' : role === 'Manager' ? 'manager-hero' : 'leader-hero'}`}>
+    <div className={`hero ${role === 'Admin' ? 'admin-hero' : role === 'Manager' ? 'manager-hero' : 'leader-hero'}`}>
       <div><div className="hero-kicker">{role} workspace</div><h1>Welcome, <span>{name}</span></h1><p>Metrics and records are returned by your active workspace scope.</p></div>
       {unread !== undefined && <div className="hero-date">{unread} unread notifications</div>}
     </div>
@@ -1020,51 +1258,103 @@ export function RoleWorkspaceDashboard({ role, name, unread }: { role: Role; nam
     {query.isError && <button className="secondary-button" onClick={() => void query.refetch()}>Retry</button>}
     {query.data && <>
       <div className="role-panel-grid role-dashboard-grid">{sections.map(([key, value]) => {
-        const section = value && typeof value === 'object' ? value as Record<string, unknown> : { data: value };
-        const ready = section.status === undefined || section.status === 'ready';
-        const content = section.data;
-        return ready
-          ? <DataPanel key={key} panel={{ title: key.replaceAll('_', ' '), endpoint: '/api/v1/dashboard' }}
-            data={{ data: content }} error={false} pending={false} retry={() => void query.refetch()} />
-          : <section className="glass-card employee-data-card" key={key}><h2>{key.replaceAll('_', ' ')}</h2>
-            <p className="status">This section is not available for the active workspace.</p></section>;
+        const section = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : { status: 'ready', data: value };
+        return <DashboardSectionCard key={key} sectionKey={key} section={section} />;
       })}</div>
       {sections.length === 0 && <section className="glass-card"><p className="status">The server returned no dashboard sections for this account.</p></section>}
     </>}
   </div>;
 }
 
-export function EmployeeProvisioning() {
+function OrganizationStaffCatalog({ preferredDepartmentId = '', onDepartmentCreated, onDesignationCreated }: {
+  preferredDepartmentId?: string; onDepartmentCreated?: (id: string) => void; onDesignationCreated?: (id: string) => void;
+} = {}) {
+  const client = useQueryClient();
+  const departments = useQuery({ queryKey: ['organization-staff-catalog', 'departments'], queryFn: () => api<PagePayload>('/api/v1/organization/departments?per_page=100') });
+  const designations = useQuery({ queryKey: ['organization-staff-catalog', 'designations'], queryFn: () => api<PagePayload>('/api/v1/organization/designations?per_page=100') });
+  const [department, setDepartment] = useState({ code: '', name: '' });
+  const [designation, setDesignation] = useState({ department_id: preferredDepartmentId, code: '', name: '' });
+  const refresh = () => { void client.invalidateQueries({ queryKey: ['organization-staff-catalog'] }); void client.invalidateQueries({ queryKey: ['provision-catalog'] }); void client.invalidateQueries({ queryKey: ['role-panels'] }); };
+  const createDepartment = useMutation({ mutationFn: () => api<PagePayload>('/api/v1/organization/departments', { method: 'POST', body: JSON.stringify({ ...department, status: 'active' }) }), onSuccess: (response) => {
+    const created = response.data as Row | undefined;
+    setDepartment({ code: '', name: '' });
+    if (created?.id) { setDesignation((current) => ({ ...current, department_id: String(created.id) })); onDepartmentCreated?.(String(created.id)); }
+    refresh();
+  } });
+  const createDesignation = useMutation({ mutationFn: () => api<PagePayload>('/api/v1/organization/designations', { method: 'POST', body: JSON.stringify({ ...designation, department_id: Number(designation.department_id), status: 'active' }) }), onSuccess: (response) => {
+    const created = response.data as Row | undefined;
+    if (created?.id) onDesignationCreated?.(String(created.id));
+    setDesignation((current) => ({ ...current, code: '', name: '' })); refresh();
+  } });
+  return <section className="glass-card employee-data-card"><h2>Departments and staff designations</h2><p>Create the correct department and job title before inviting HR or other employees. Account role and designation remain separate.</p>
+    <div className="organization-staff-forms"><form className="employee-action-form" onSubmit={(event) => { event.preventDefault(); createDepartment.mutate(); }}><h3>Add department</h3>
+      <label>Code<input required maxLength={32} pattern="[A-Za-z0-9][A-Za-z0-9._-]*" value={department.code} onChange={(event) => setDepartment({ ...department, code: event.target.value.toUpperCase() })} /></label>
+      <label>Name<input required maxLength={120} value={department.name} onChange={(event) => setDepartment({ ...department, name: event.target.value })} /></label>
+      <button disabled={createDepartment.isPending}>{createDepartment.isPending ? 'Saving…' : 'Create department'}</button>
+      {createDepartment.isError && <p role="alert" className="status error">{createDepartment.error instanceof ApiError ? createDepartment.error.message : 'Department was not created.'}</p>}</form>
+      <form className="employee-action-form" onSubmit={(event) => { event.preventDefault(); createDesignation.mutate(); }}><h3>Add designation</h3>
+        <label>Department<select required value={designation.department_id} onChange={(event) => setDesignation({ ...designation, department_id: event.target.value })}><option value="">Select department</option>{rows(departments.data?.data).filter((row) => row.status === 'active').map((row) => <option key={String(row.id)} value={String(row.id)}>{String(row.name)}</option>)}</select></label>
+        <label>Code<input required maxLength={32} pattern="[A-Za-z0-9][A-Za-z0-9._-]*" value={designation.code} onChange={(event) => setDesignation({ ...designation, code: event.target.value.toUpperCase() })} /></label>
+        <label>Job title<input required maxLength={120} value={designation.name} onChange={(event) => setDesignation({ ...designation, name: event.target.value })} /></label>
+        <button disabled={createDesignation.isPending || departments.isPending || departments.isError}>{createDesignation.isPending ? 'Saving…' : 'Create designation'}</button>
+        {createDesignation.isError && <p role="alert" className="status error">{createDesignation.error instanceof ApiError ? createDesignation.error.message : 'Designation was not created.'}</p>}</form></div>
+    {(departments.isError || designations.isError) && <p role="alert" className="status error">The organization catalog could not be loaded.</p>}
+    {!designations.isPending && !designations.isError && <p className="status">{rows(designations.data?.data).filter((row) => row.status === 'active' && String(row.code) !== 'REVIEW-SYSADMIN').length} active staff designations available for employee invitations.</p>}
+  </section>;
+}
+
+export function EmployeeProvisioning({ workspace = 'HR' }: { workspace?: 'HR' | 'Admin' }) {
   const client = useQueryClient();
   const sources = useQueries({ queries: [
     { queryKey: ['provision-catalog', 'departments'], queryFn: () => api<PagePayload>('/api/v1/organization/departments?per_page=100') },
     { queryKey: ['provision-catalog', 'designations'], queryFn: () => api<PagePayload>('/api/v1/organization/designations?per_page=100') },
     { queryKey: ['provision-catalog', 'offices'], queryFn: () => api<PagePayload>('/api/v1/organization/offices?per_page=100') },
     { queryKey: ['provision-catalog', 'teams'], queryFn: () => api<PagePayload>('/api/v1/organization/teams?per_page=100') },
-    { queryKey: ['provision-catalog', 'employees'], queryFn: () => api<PagePayload>('/api/v1/employee-directory?per_page=100') },
+    { queryKey: ['provision-catalog', 'employees'], queryFn: () => api<PagePayload>('/api/v1/employee-directory?reporting_manager_eligible=1&per_page=100') },
   ] });
-  const [form, setForm] = useState({ full_name: '', official_email: '', mobile_number: '', department_id: '', designation_id: '', office_id: '', reporting_manager_employee_id: '', team_id: '', joining_date: '', pre_onboarding_date: '', employment_type: '' });
-  const save = useMutation({ mutationFn: () => api<PagePayload>('/api/v1/employees', { method: 'POST', body: JSON.stringify({ ...form, department_id: Number(form.department_id), designation_id: Number(form.designation_id), office_id: form.office_id ? Number(form.office_id) : null, reporting_manager_employee_id: Number(form.reporting_manager_employee_id), team_id: form.team_id ? Number(form.team_id) : null }) }), onSuccess: () => { setForm({ full_name: '', official_email: '', mobile_number: '', department_id: '', designation_id: '', office_id: '', reporting_manager_employee_id: '', team_id: '', joining_date: '', pre_onboarding_date: '', employment_type: '' }); void client.invalidateQueries({ queryKey: ['role-panels'] }); } });
-  const lists = sources.map((query) => rows(query.data?.data)); const departmentId = Number(form.department_id);
-  const select = (label: string, value: string, key: keyof typeof form, choices: Row[], filter?: (row: Row) => boolean, allowNull = false) => <label>{label}<select required={!allowNull} value={value} onChange={(event) => setForm((current) => ({ ...current, [key]: event.target.value }))}><option value="">{allowNull ? 'None' : 'Select'}</option>{choices.filter((row) => !filter || filter(row)).map((row) => <option key={String(row.id)} value={String(row.id)}>{String(row.name ?? row.title ?? row.employee_number ?? row.id)}</option>)}</select></label>;
-  return <section className="glass-card"><h2>Create employee and issue invitation</h2><p>Backend provisioning validates authorization, organization relationships, eligibility and invitation creation.</p>
+  const emptyForm = { full_name: '', official_email: '', mobile_number: '', department_id: '', designation_id: '', office_id: '', reporting_manager_employee_id: '', team_id: '', joining_date: '', pre_onboarding_date: '', employment_type: '', role: 'Employee' };
+  const [form, setForm] = useState(emptyForm);
+  const submissionLock = useRef(false);
+  const save = useMutation({
+    mutationFn: () => api<PagePayload>('/api/v1/employees', { method: 'POST', body: JSON.stringify(buildEmployeeProvisioningPayload(form, workspace === 'Admin' ? form.role as 'Employee' | 'HR' : 'Employee')) }),
+    onSuccess: () => {
+      setForm(emptyForm);
+      void Promise.all([
+        client.invalidateQueries({ queryKey: ['role-panels'] }),
+        client.invalidateQueries({ queryKey: ['role-dashboard'] }),
+        client.invalidateQueries({ queryKey: ['provision-catalog'] }),
+        client.invalidateQueries({ queryKey: ['onboarding-provisioning-catalogs'] }),
+      ]);
+    },
+  });
+  const lists = sources.map((query) => rows(query.data?.data));
+  const departmentId = form.department_id;
+  const matchingDesignations = provisioningDesignations(lists[1], departmentId);
+  const matchingTeams = provisioningTeams(lists[3], departmentId, form.office_id);
+  const fieldError = (field: string) => save.error instanceof ApiError ? save.error.errors?.[field]?.[0] : undefined;
+  const select = (label: string, value: string, key: keyof typeof form, choices: Row[], filter?: (row: Row) => boolean, allowNull = false, onChange?: (value: string) => void) => <label>{label}<select required={!allowNull} value={value} onChange={(event) => { if (onChange) onChange(event.target.value); else setForm((current) => ({ ...current, [key]: event.target.value })); }}><option value="">{allowNull ? 'None' : 'Select'}</option>{choices.filter((row) => !filter || filter(row)).map((row) => <option key={String(row.id)} value={String(row.id)}>{String(row.name ?? row.title ?? row.employee_number ?? row.id)}</option>)}</select>{fieldError(key) && <span role="alert" className="field-error">{fieldError(key)}</span>}</label>;
+  return <section className="glass-card"><h2>Create employee and issue invitation</h2><p>Choose Employee for a regular employee or HR for HR staff. The invitation and onboarding approval control when the account can sign in.</p>
     {sources.some((query) => query.isError) && <p role="alert" className="status error">Required organization or reporting data could not be loaded; employee creation is unavailable.</p>}
-    <form className="role-form role-provision-form" onSubmit={(event) => { event.preventDefault(); save.mutate(); }}>
-      <label>Full name<input required maxLength={255} value={form.full_name} onChange={(e) => setForm((s) => ({ ...s, full_name: e.target.value }))} /></label>
-      <label>Official email<input required type="email" maxLength={254} value={form.official_email} onChange={(e) => setForm((s) => ({ ...s, official_email: e.target.value }))} /></label>
-      <label>Mobile number<input required maxLength={32} value={form.mobile_number} onChange={(e) => setForm((s) => ({ ...s, mobile_number: e.target.value }))} /></label>
-      {select('Department', form.department_id, 'department_id', lists[0], (row) => row.status === 'active')}
-      {select('Designation', form.designation_id, 'designation_id', lists[1], (row) => row.status === 'active' && Number(row.department_id) === departmentId)}
-      {select('Office', form.office_id, 'office_id', lists[2], (row) => row.status === 'active', true)}
+    {workspace === 'Admin' && form.department_id && matchingDesignations.length === 0 && <details className="provision-catalog-help" open><summary>Add the missing staff designation here</summary><p>The review database contains only the bootstrap administrator title in this department. Create the correct department and job title below; your employee form stays filled.</p>
+      <OrganizationStaffCatalog preferredDepartmentId={form.department_id} onDepartmentCreated={(id) => setForm((current) => ({ ...current, department_id: id, designation_id: '' }))} onDesignationCreated={(id) => setForm((current) => ({ ...current, designation_id: id }))} /></details>}
+    <form className="role-form role-provision-form" onSubmit={(event) => { event.preventDefault(); if (submissionLock.current || save.isPending) return; submissionLock.current = true; save.mutate(undefined, { onSettled: () => { submissionLock.current = false; } }); }}>
+      {workspace === 'Admin' && <label>Account workspace<select value={form.role} onChange={(event) => setForm((current) => ({ ...current, role: event.target.value, department_id: '', designation_id: '', team_id: '' }))}><option value="Employee">Employee</option><option value="HR">HR</option></select>{fieldError('role') && <span role="alert" className="field-error">{fieldError('role')}</span>}</label>}
+      <label>Full name<input required maxLength={255} value={form.full_name} onChange={(e) => setForm((s) => ({ ...s, full_name: e.target.value }))} />{fieldError('full_name') && <span role="alert" className="field-error">{fieldError('full_name')}</span>}</label>
+      <label>Official email<input required type="email" maxLength={254} value={form.official_email} onChange={(e) => setForm((s) => ({ ...s, official_email: e.target.value }))} />{fieldError('official_email') && <span role="alert" className="field-error">{fieldError('official_email')}</span>}</label>
+      <label>Mobile number<input required maxLength={32} value={form.mobile_number} onChange={(e) => setForm((s) => ({ ...s, mobile_number: e.target.value }))} />{fieldError('mobile_number') && <span role="alert" className="field-error">{fieldError('mobile_number')}</span>}</label>
+      <label>Department<select required value={form.department_id} onChange={(event) => setForm((current) => changeProvisioningDepartment(current, event.target.value))}><option value="">Select department</option>{activeProvisioningRows(lists[0]).map((row) => <option key={String(row.id)} value={String(row.id)}>{String(row.name)}</option>)}</select>{fieldError('department_id') && <span role="alert" className="field-error">{fieldError('department_id')}</span>}</label>
+      <label>Designation<select required value={form.designation_id} onChange={(event) => setForm((current) => ({ ...current, designation_id: event.target.value }))}><option value="">Select designation</option>{matchingDesignations.map((row) => <option key={String(row.id)} value={String(row.id)}>{String(row.name)}</option>)}</select>{fieldError('designation_id') && <span role="alert" className="field-error">{fieldError('designation_id')}</span>}</label>
+      {workspace !== 'Admin' && form.department_id && matchingDesignations.length === 0 && <p className="provision-field-note">No staff designation exists in this department. Ask Admin to add the appropriate title under Organization.</p>}
+      {select('Office', form.office_id, 'office_id', lists[2], (row) => row.status === 'active', false, (officeId) => setForm((current) => changeProvisioningOffice(current, officeId, lists[3])))}
       {select('Reporting manager', form.reporting_manager_employee_id, 'reporting_manager_employee_id', lists[4], (row) => row.status === 'active')}
-      {select('Team', form.team_id, 'team_id', lists[3], (row) => row.status === 'active' && Number(row.department_id) === departmentId, true)}
-      <label>Joining date<input type="date" required value={form.joining_date} onChange={(e) => setForm((s) => ({ ...s, joining_date: e.target.value }))} /></label>
-      <label>Pre-onboarding date<input type="date" required max={form.joining_date || undefined} value={form.pre_onboarding_date} onChange={(e) => setForm((s) => ({ ...s, pre_onboarding_date: e.target.value }))} /></label>
-      <label>Employment type<input required maxLength={32} value={form.employment_type} onChange={(e) => setForm((s) => ({ ...s, employment_type: e.target.value }))} /></label>
+      {select('Team', form.team_id, 'team_id', matchingTeams, undefined, true)}
+      <label>Joining date<input type="date" required value={form.joining_date} onChange={(e) => setForm((s) => ({ ...s, joining_date: e.target.value }))} />{fieldError('joining_date') && <span role="alert" className="field-error">{fieldError('joining_date')}</span>}</label>
+      <label>Pre-onboarding date<input type="date" required max={form.joining_date || undefined} value={form.pre_onboarding_date} onChange={(e) => setForm((s) => ({ ...s, pre_onboarding_date: e.target.value }))} />{fieldError('pre_onboarding_date') && <span role="alert" className="field-error">{fieldError('pre_onboarding_date')}</span>}</label>
+      <label>Employment type<select required value={form.employment_type} onChange={(e) => setForm((s) => ({ ...s, employment_type: e.target.value }))}><option value="">Select employment type</option>{employeeEmploymentTypeOptions.map((employmentType) => <option key={employmentType} value={employmentType}>{employmentType}</option>)}</select>{fieldError('employment_type') && <span role="alert" className="field-error">{fieldError('employment_type')}</span>}</label>
       <button className="primary-button" disabled={sources.some((query) => query.isPending || query.isError) || save.isPending}>Create and send invitation</button>
     </form>
     {save.isError && <p role="alert" className="status error">{save.error instanceof ApiError ? save.error.message : 'Employee could not be provisioned.'}</p>}
-    {save.data && <p role="status">Employee provisioned. The invitation status was returned by the server.</p>}
+    {save.data && <p role="status">Employee provisioned. {((save.data.data as Row | undefined)?.invitation_delivery_status === 'sent') ? 'Invitation email delivery succeeded.' : 'The server did not confirm invitation delivery.'}</p>}
   </section>;
 }
 

@@ -1,5 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { projectOptionsFromResponse, taskOptionsFromResponse, tcrDraftFromResponse, tcrEntriesFromResponse, tcrMinutesTotal } from './EmployeeWorkspacePages';
+import { attendanceDaysFromResponse, employeeWorkspaceEndpoints, projectOptionsFromResponse, taskOptionsFromResponse, tcrDraftFromResponse, tcrEntriesFromResponse, tcrMinutesTotal } from './EmployeeWorkspacePages';
+
+describe('employee page API contracts', () => {
+  it('supplies the date filters required by attendance history and summary endpoints', () => {
+    const [summary, days] = employeeWorkspaceEndpoints('/attendance');
+    expect(summary).toMatch(/^\/api\/v1\/attendance\/me\/summary\?work_date=\d{4}-\d{2}-\d{2}$/);
+    expect(days).toMatch(/^\/api\/v1\/attendance\/me\/days\?from=\d{4}-\d{2}-\d{2}&to=\d{4}-\d{2}-\d{2}&per_page=100$/);
+  });
+
+  it('uses the authenticated MFA status route and attendance options include real nested sessions', () => {
+    expect(employeeWorkspaceEndpoints('/security')).toEqual(['/api/v1/me/workspaces', '/api/v1/me/mfa']);
+    expect(attendanceDaysFromResponse([{ id: 7, work_date: '2026-12-04', status: 'present', sessions: [
+      { id: 9, check_in_at_utc: '2026-12-04T03:30:00Z', check_out_at_utc: null, breaks: [{ id: 12, ended_at_utc: null }] },
+    ] }])).toEqual([{ id: 7, work_date: '2026-12-04', status: 'present', sessions: [
+      { id: 9, check_in_at_utc: '2026-12-04T03:30:00Z', check_out_at_utc: null, breaks: [{ id: 12, ended_at_utc: null }] },
+    ] }]);
+  });
+});
 
 describe('employee task timer option mapping', () => {
   it('keeps only active projects from the authorized project API response', () => {
