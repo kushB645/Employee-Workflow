@@ -1,5 +1,26 @@
 import { describe, expect, it } from 'vitest';
-import { attendanceExportApi, automationApi, employeeExitApi, notificationRuleApi, officeGeofenceApi, roleWorkspacePanels, safeFields, shiftScheduleApi, teamLeadershipApi, teamMembershipApi } from './RoleWorkspacePages';
+import { attendanceExportApi, automationApi, dashboardPresentation, employeeExitApi, notificationRuleApi, officeGeofenceApi, roleWorkspacePanels, safeFields, shiftScheduleApi, teamLeadershipApi, teamMembershipApi } from './RoleWorkspacePages';
+
+describe('workspace dashboard presentation', () => {
+  it('renders server aggregates and scoped records as readable metrics instead of raw objects', () => {
+    const view = dashboardPresentation('workforce', {
+      status_counts: { active: 1, archived: 1 },
+      departments: [{ id: 1, name: 'Administration', employee_count: 1 }],
+      designations: [{ id: 1, name: 'Portal Administrator', employee_count: 1 }],
+    });
+
+    expect(view.metrics).toEqual([{ label: 'Active', value: '1' }, { label: 'Archived', value: '1' }]);
+    expect(view.groups[0]).toEqual({ title: 'Departments', totalCount: 1, rows: [{ label: 'Administration', details: [{ label: 'Employees', value: '1' }] }] });
+    expect(JSON.stringify(view)).not.toContain('"id"');
+    expect(JSON.stringify(view)).not.toContain('Record 1');
+  });
+
+  it('keeps empty server arrays empty and formats recorded durations', () => {
+    expect(dashboardPresentation('attendance_trend', [])).toEqual({ metrics: [], groups: [] });
+    expect(dashboardPresentation('recorded_task_duration', { recorded_seconds: 3660, duration_notice: 'internal note', basis: 'internal' }).metrics)
+      .toEqual([{ label: 'Recorded time', value: '1 h 1 min' }]);
+  });
+});
 
 describe('role workspace API contracts', () => {
   it('uses scoped real directory and dashboard APIs for team workspaces', () => {

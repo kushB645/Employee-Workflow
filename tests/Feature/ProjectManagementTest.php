@@ -884,6 +884,8 @@ class ProjectManagementTest extends TestCase
         $org = $this->organization();
         $hr = $this->employee($org, 'HR');
         $worker = $this->employee($org, 'Employee');
+        $suspended = $this->employee($org, 'Employee');
+        $suspended['user']->forceFill(['account_status' => 'suspended'])->save();
         $this->authenticate($worker['user'], 'Employee');
         $this->getJson('/api/v1/employee-directory')->assertForbidden();
 
@@ -893,6 +895,13 @@ class ProjectManagementTest extends TestCase
         $this->assertArrayNotHasKey('email', $response->json('data.0'));
         $this->assertArrayNotHasKey('salary', $response->json('data.0'));
         $this->assertArrayNotHasKey('mobile_number', $response->json('data.0'));
+
+        $eligibleManagers = $this->getJson('/api/v1/employee-directory?reporting_manager_eligible=1&per_page=100')
+            ->assertOk()->json('data');
+        $eligibleIds = array_map(static fn (array $row): int => (int) $row['id'], $eligibleManagers);
+        $this->assertContains((int) $worker['employee']->id, $eligibleIds);
+        $this->assertNotContains((int) $suspended['employee']->id, $eligibleIds);
+        $this->getJson('/api/v1/employee-directory?reporting_manager_eligible=maybe')->assertUnprocessable();
     }
 
     public function test_directory_filters_use_latest_onboarding_and_document_versions(): void

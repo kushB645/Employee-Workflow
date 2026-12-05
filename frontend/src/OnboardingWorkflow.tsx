@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiError, api } from './api';
+import { activeProvisioningRows, buildEmployeeProvisioningPayload, changeProvisioningDepartment, changeProvisioningOffice, employeeEmploymentTypeOptions, provisioningDesignations, provisioningTeams } from './employeeProvisioning';
 import {
   apiBlob, buildEmploymentClassification, loadCandidate, loadReviewDetails, loadReviewQueue, openDocument, policyContentPath,
   provisionEmployee, reviewOnboarding, saveJson, uploadDocument,
@@ -27,28 +28,29 @@ function Panel({ title, children }: { title: string; children: ReactNode }) {
   return <section className="glass-card onboarding-card"><h2>{title}</h2>{children}</section>;
 }
 
-function Field({ label, value, onChange, type = 'text', required = false, maxLength }: {
-  label: string; value: string; onChange: (value: string) => void; type?: string; required?: boolean; maxLength?: number;
+function Field({ label, value, onChange, type = 'text', required = false, maxLength, max, error }: {
+  label: string; value: string; onChange: (value: string) => void; type?: string; required?: boolean; maxLength?: number; max?: string; error?: string;
 }) {
   const id = `onboarding-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
   return <label className="onboarding-field" htmlFor={id}>{label}
-    <input id={id} type={type} value={value} onChange={(event) => onChange(event.target.value)} required={required} maxLength={maxLength} />
+    <input id={id} type={type} value={value} onChange={(event) => onChange(event.target.value)} required={required} maxLength={maxLength} max={max} />
+    {error && <span role="alert" className="field-error">{error}</span>}
   </label>;
 }
 
-function SelectField({ label, value, onChange, options, required = false }: {
-  label: string; value: string; onChange: (value: string) => void; options: Array<[string, string]>; required?: boolean;
+function SelectField({ label, value, onChange, options, required = false, error }: {
+  label: string; value: string; onChange: (value: string) => void; options: Array<[string, string]>; required?: boolean; error?: string;
 }) {
   const id = `onboarding-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
   return <label className="onboarding-field" htmlFor={id}>{label}<select id={id} value={value} onChange={(event) => onChange(event.target.value)} required={required}>
     <option value="">Choose…</option>{options.map(([key, name]) => <option key={key} value={key}>{name}</option>)}
-  </select></label>;
+  </select>{error && <span role="alert" className="field-error">{error}</span>}</label>;
 }
 
 function errorText(error: unknown): string {
   if (error instanceof ApiError) return error.status === 401 ? 'Your secure session expired. Sign in again.'
     : error.status === 403 ? 'This action is not permitted for the current account or workspace.'
-      : error.status === 503 ? 'This service is temporarily unavailable. Saved data remains on the server.' : error.message;
+      : error.status === 503 ? error.message : error.message;
   return 'The request could not be completed. Check your connection and retry.';
 }
 
@@ -360,41 +362,55 @@ function HrOnboarding({ role }: { role: string }) {
       api<{ data: Array<Record<string, unknown>> }>('/api/v1/organization/designations?status=active&per_page=100'),
       api<{ data: Array<Record<string, unknown>> }>('/api/v1/organization/offices?status=active&per_page=100'),
       api<{ data: Array<Record<string, unknown>> }>('/api/v1/organization/teams?status=active&per_page=100'),
-      api<{ data: Array<Record<string, unknown>> }>('/api/v1/employee-directory?status=active&per_page=100'),
+      api<{ data: Array<Record<string, unknown>> }>('/api/v1/employee-directory?reporting_manager_eligible=1&per_page=100'),
     ]);
     return { departments: departments.data, designations: designations.data, offices: offices.data, teams: teams.data, employees: employees.data };
   }});
   const [selected, setSelected] = useState<number | null>(null); const details = useQuery({ queryKey: ['onboarding-review-details', selected], queryFn: () => loadReviewDetails(selected!), enabled: selected !== null, staleTime: 0 });
-  const [form, setForm] = useState<RecordValue>({ full_name: '', official_email: '', mobile_number: '', department_id: '', designation_id: '', office_id: '', reporting_manager_employee_id: '', team_id: '', joining_date: '', pre_onboarding_date: '', employment_type: 'Full-time' });
+  const emptyProvisioningForm = () => ({ full_name: '', official_email: '', mobile_number: '', department_id: '', designation_id: '', office_id: '', reporting_manager_employee_id: '', team_id: '', joining_date: '', pre_onboarding_date: '', employment_type: 'Full-time' });
+  const [form, setForm] = useState<RecordValue>(emptyProvisioningForm);
+  const [provisionErrors, setProvisionErrors] = useState<Record<string, string[]>>({});
   const [decision, setDecision] = useState('correction_required'); const [notes, setNotes] = useState(''); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [busy, setBusy] = useState(false);
+  const submissionLock = useRef(false);
   const c = catalogs.data;
-  async function perform(label: string, action: () => Promise<unknown>, refresh = true) {
+  async function perform(label: string, action: () => Promise<unknown>, refresh = true, captureProvisionErrors = false) {
+    if (submissionLock.current) return;
+    submissionLock.current = true;
     setBusy(true); setError(''); setNotice('');
     try { await action(); if (refresh) { await client.invalidateQueries({ queryKey: ['onboarding-review-queue'] }); await client.invalidateQueries({ queryKey: ['onboarding-review-details'] }); }
       setNotice(label);
-    } catch (failure) { setError(errorText(failure)); }
-    finally { setBusy(false); }
+    } catch (failure) { setError(errorText(failure)); if (captureProvisionErrors && failure instanceof ApiError) setProvisionErrors(failure.errors ?? {}); }
+    finally { submissionLock.current = false; setBusy(false); }
   }
   if (!canProvision) return <Panel title="Onboarding management"><p role="alert">HR onboarding management requires an authorized HR/Admin workspace. Backend permissions remain authoritative.</p></Panel>;
 
   return <div className="onboarding-page"><div className="hero compact"><div><div className="hero-kicker">HR workspace</div><h1>Candidate onboarding</h1><p>Provision invitations and review only employees in your authorized scope.</p></div></div>
     {error && <p role="alert" className="form-error">{error}</p>}{notice && <p role="status" className="success-notice">{notice}</p>}
-    <Panel title="Provision and invite a candidate">{catalogs.isPending ? <p role="status">Loading authorized organization records…</p> : catalogs.isError || !c ? <p role="alert">Organization data could not be verified. No invitation was created.</p> : <form className="onboarding-form" onSubmit={(event) => { event.preventDefault();
-      const payload = { ...form, department_id: Number(form.department_id), designation_id: Number(form.designation_id), office_id: form.office_id ? Number(form.office_id) : null,
-        reporting_manager_employee_id: Number(form.reporting_manager_employee_id), team_id: form.team_id ? Number(form.team_id) : null };
-      void perform('Candidate provisioned. Invitation delivery was requested from the configured backend.', async () => { await provisionEmployee(payload); await setForm({ ...form, full_name: '', official_email: '', mobile_number: '' }); });
+    <Panel title="Provision and invite a candidate">{catalogs.isPending ? <p role="status">Loading authorized organization records…</p> : catalogs.isError || !c ? <p role="alert">Organization data could not be verified. No invitation was created.</p> : <form className="onboarding-form" onSubmit={(event) => { event.preventDefault(); setProvisionErrors({});
+      const payload = buildEmployeeProvisioningPayload(form);
+      void perform('Candidate provisioned. Invitation email delivery succeeded.', async () => {
+        const result = await provisionEmployee(payload);
+        if (result.invitation_delivery_status !== 'sent') throw new Error('The server did not confirm invitation delivery.');
+        setForm(emptyProvisioningForm());
+        await Promise.all([
+          client.invalidateQueries({ queryKey: ['onboarding-provisioning-catalogs'] }),
+          client.invalidateQueries({ queryKey: ['role-panels'] }),
+          client.invalidateQueries({ queryKey: ['role-dashboard'] }),
+          client.invalidateQueries({ queryKey: ['provision-catalog'] }),
+        ]);
+      }, false, true);
     }}>
-      <Field label="Candidate full name" value={form.full_name} onChange={(value) => setForm({ ...form, full_name: value })} required />
-      <Field label="Official email" type="email" value={form.official_email} onChange={(value) => setForm({ ...form, official_email: value })} required />
-      <Field label="Mobile number" value={form.mobile_number} onChange={(value) => setForm({ ...form, mobile_number: value })} required />
-      <SelectField label="Department" value={form.department_id} onChange={(value) => setForm({ ...form, department_id: value, designation_id: '' })} required options={c.departments.map((row) => [String(row.id), String(row.name)])} />
-      <SelectField label="Designation" value={form.designation_id} onChange={(value) => setForm({ ...form, designation_id: value })} required options={c.designations.filter((row) => String(row.department_id) === form.department_id).map((row) => [String(row.id), String(row.name)])} />
-      <SelectField label="Office" value={form.office_id} onChange={(value) => setForm({ ...form, office_id: value })} options={c.offices.map((row) => [String(row.id), `${String(row.name)}${row.city ? ` · ${String(row.city)}` : ''}`])} />
-      <SelectField label="Reporting manager" value={form.reporting_manager_employee_id} onChange={(value) => setForm({ ...form, reporting_manager_employee_id: value })} required options={c.employees.map((row) => [String(row.id), `${String(row.name)} · ${String(row.employee_number)}`])} />
-      <SelectField label="Team" value={form.team_id} onChange={(value) => setForm({ ...form, team_id: value })} options={c.teams.map((row) => [String(row.id), String(row.name)])} />
-      <Field label="Joining date" type="date" value={form.joining_date} onChange={(value) => setForm({ ...form, joining_date: value })} required />
-      <Field label="Pre-onboarding date" type="date" value={form.pre_onboarding_date} onChange={(value) => setForm({ ...form, pre_onboarding_date: value })} required />
-      <Field label="Employment type" value={form.employment_type} onChange={(value) => setForm({ ...form, employment_type: value })} required />
+      <Field label="Candidate full name" value={form.full_name} onChange={(value) => setForm({ ...form, full_name: value })} required maxLength={255} error={provisionErrors.full_name?.[0]} />
+      <Field label="Official email" type="email" value={form.official_email} onChange={(value) => setForm({ ...form, official_email: value })} required maxLength={254} error={provisionErrors.official_email?.[0]} />
+      <Field label="Mobile number" value={form.mobile_number} onChange={(value) => setForm({ ...form, mobile_number: value })} required maxLength={32} error={provisionErrors.mobile_number?.[0]} />
+      <SelectField label="Department" value={form.department_id} onChange={(value) => setForm((current) => changeProvisioningDepartment(current, value))} required options={activeProvisioningRows(c.departments).map((row) => [String(row.id), String(row.name)])} error={provisionErrors.department_id?.[0]} />
+      <SelectField label="Designation" value={form.designation_id} onChange={(value) => setForm({ ...form, designation_id: value })} required options={provisioningDesignations(c.designations, form.department_id).map((row) => [String(row.id), String(row.name)])} error={provisionErrors.designation_id?.[0]} />
+      <SelectField label="Office" value={form.office_id} onChange={(value) => setForm((current) => changeProvisioningOffice(current, value, c.teams))} required options={activeProvisioningRows(c.offices).map((row) => [String(row.id), `${String(row.name)}${row.city ? ` · ${String(row.city)}` : ''}`])} error={provisionErrors.office_id?.[0]} />
+      <SelectField label="Reporting manager" value={form.reporting_manager_employee_id} onChange={(value) => setForm({ ...form, reporting_manager_employee_id: value })} required options={c.employees.map((row) => [String(row.id), `${String(row.name)} · ${String(row.employee_number)}`])} error={provisionErrors.reporting_manager_employee_id?.[0]} />
+      <SelectField label="Team" value={form.team_id} onChange={(value) => setForm({ ...form, team_id: value })} options={provisioningTeams(c.teams, form.department_id, form.office_id).map((row) => [String(row.id), String(row.name)])} error={provisionErrors.team_id?.[0]} />
+      <Field label="Joining date" type="date" value={form.joining_date} onChange={(value) => setForm({ ...form, joining_date: value })} required error={provisionErrors.joining_date?.[0]} />
+      <Field label="Pre-onboarding date" type="date" value={form.pre_onboarding_date} onChange={(value) => setForm({ ...form, pre_onboarding_date: value })} required max={form.joining_date || undefined} error={provisionErrors.pre_onboarding_date?.[0]} />
+      <SelectField label="Employment type" value={form.employment_type} onChange={(value) => setForm({ ...form, employment_type: value })} options={employeeEmploymentTypeOptions.map((value) => [value, value])} required error={provisionErrors.employment_type?.[0]} />
       <button className="primary-button" disabled={busy}>{busy ? 'Submitting…' : 'Create candidate and send invitation'}</button>
       <p className="status">Invitation delivery is completed only by the backend mail service. If mail configuration or delivery is unavailable, the API will return an error and the account will remain pending.</p>
     </form>}</Panel>

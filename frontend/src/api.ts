@@ -6,7 +6,7 @@ export type CurrentUser = {
   workspaces: Workspace[];
   active_workspace: Workspace | null;
   initial_setup_required?: boolean;
-  employee: { id: number; employee_number: string; designation: string | null; department: string | null; office: string | null } | null;
+  employee: { id: number; employee_number: string; designation: string | null; department: string | null; office_id: number | null; office: string | null } | null;
 };
 
 export type LoginLocation = {
@@ -50,8 +50,20 @@ export type OnboardingStatus = {
   review_notes: string | null;
 };
 
+export type ApiValidationErrors = Record<string, string[]>;
+
 export class ApiError extends Error {
-  constructor(public status: number, message: string, public code?: string) { super(message); }
+  constructor(public status: number, message: string, public code?: string, public errors?: ApiValidationErrors) { super(message); }
+}
+
+function readValidationErrors(payload: unknown): ApiValidationErrors | undefined {
+  if (!payload || typeof payload !== 'object' || !('errors' in payload) || !payload.errors || typeof payload.errors !== 'object') return undefined;
+  const errors = Object.fromEntries(Object.entries(payload.errors).flatMap(([field, messages]) => {
+    const list = Array.isArray(messages) ? messages : [messages];
+    const strings = list.filter((message): message is string => typeof message === 'string');
+    return strings.length > 0 ? [[field, strings]] : [];
+  }));
+  return Object.keys(errors).length > 0 ? errors : undefined;
 }
 
 function xsrfToken(): string | undefined {
@@ -81,7 +93,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       ? payload.message : `Request failed (${response.status}).`;
     const code = payload && typeof payload === 'object' && 'code' in payload && typeof payload.code === 'string'
       ? payload.code : undefined;
-    throw new ApiError(response.status, message, code);
+    throw new ApiError(response.status, message, code, readValidationErrors(payload));
   }
   return payload as T;
 }
@@ -99,7 +111,7 @@ export async function apiBlob(path: string): Promise<Blob> {
       ? payload.message : `Request failed (${response.status}).`;
     const code = payload && typeof payload === 'object' && 'code' in payload && typeof payload.code === 'string'
       ? payload.code : undefined;
-    throw new ApiError(response.status, message, code);
+    throw new ApiError(response.status, message, code, readValidationErrors(payload));
   }
   return response.blob();
 }

@@ -27,8 +27,19 @@ class EmployeeInvitationDelivery
         $mailerReady = in_array($transport, ['smtp', 'sendmail', 'ses', 'ses-v2', 'postmark', 'resend', 'mailgun'], true)
             || (app()->environment('testing') && $mailer === 'array');
 
-        if (! $isTrustedUrl || ! $mailerReady || ! Event::hasListeners(EmployeeInvitationIssued::class)) {
-            throw new HttpException(503, 'Invitation delivery is temporarily unavailable.');
+        $issues = [];
+        if (! $isTrustedUrl) {
+            $issues[] = 'set INVITATION_URL to the trusted HTTPS activation page';
+        }
+        if (! $mailerReady) {
+            $issues[] = 'configure MAIL_MAILER with a delivery-capable email transport';
+        }
+        if (! Event::hasListeners(EmployeeInvitationIssued::class)) {
+            $issues[] = 'register the employee invitation email listener';
+        }
+
+        if ($issues !== []) {
+            throw new HttpException(503, 'Invitation delivery is not configured: '.implode('; ', $issues).'. No employee record was created.');
         }
     }
 

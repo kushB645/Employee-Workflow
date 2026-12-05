@@ -52,10 +52,20 @@ class OfficeGeofenceService
             throw ValidationException::withMessages(['location' => 'The assigned office geofence is not valid.']);
         }
 
+        $maximumAccuracy = (float) config('auth.location.max_accuracy_meters', 100);
+        $accuracy = $location['accuracy_meters'] ?? null;
+        if (! is_numeric($accuracy) || ! is_finite((float) $accuracy)
+            || $maximumAccuracy <= 0 || ! is_finite($maximumAccuracy)
+            || (float) $accuracy <= 0 || (float) $accuracy > $maximumAccuracy) {
+            throw ValidationException::withMessages(['location' => 'The location accuracy is outside the permitted limit.']);
+        }
+
         $distance = $this->distanceMeters((float) $location['latitude'], (float) $location['longitude'],
             (float) $office->latitude, (float) $office->longitude);
         $radius = (int) $office->geofence_radius_meters;
-        if ($distance + (float) $location['accuracy_meters'] > $radius) {
+        // Accuracy is independently capped above. Keep the configured radius as the distance boundary;
+        // adding the accuracy estimate here would silently shrink that boundary for ordinary browsers.
+        if ($distance > $radius) {
             throw ValidationException::withMessages(['location' => 'The location cannot be verified inside the assigned office.']);
         }
 

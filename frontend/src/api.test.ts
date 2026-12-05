@@ -26,6 +26,18 @@ describe('central API client', () => {
     await expect(currentUser()).rejects.toBeInstanceOf(ApiError);
   });
 
+  it('preserves Laravel field-level validation errors for forms to display', async () => {
+    vi.stubGlobal('document', { cookie: '' });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 422, json: async () => ({
+      message: 'The given data was invalid.',
+      errors: { official_email: ['This email is already assigned.'], office_id: ['Choose an active office.'] },
+    }) }));
+    await expect(api('/api/v1/employees', { method: 'POST', body: '{}' })).rejects.toMatchObject({
+      status: 422,
+      errors: { official_email: ['This email is already assigned.'], office_id: ['Choose an active office.'] },
+    });
+  });
+
   it('uses existing Fortify login and Sanctum CSRF contracts for an employee identifier', async () => {
     vi.stubGlobal('document', { cookie: 'XSRF-TOKEN=csrf-value' });
     const fetchMock = vi.fn()
