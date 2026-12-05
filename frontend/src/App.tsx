@@ -68,6 +68,7 @@ const navigation: Record<Role, NavItem[]> = {
     { label: 'Organization', path: '/organization', icon: '▣' }, { label: 'Offices', path: '/offices', icon: '▥' },
     { label: 'Devices', path: '/devices', icon: '▤' }, { label: 'Permissions', path: '/permissions', icon: '◇' },
     { label: 'Reports', path: '/reports', icon: '◈' }, { label: 'Settings', path: '/settings', icon: '⚙' },
+    { label: 'Policies', path: '/policies', icon: '▥' },
     { label: 'Shifts', path: '/shifts', icon: '◷' }, { label: 'Automation', path: '/automations', icon: '⚙' },
     { label: 'Notifications', path: '/notifications', icon: '♢', endpoint: '/api/v1/notifications' },
     { label: 'AI Assistant', path: '/assistant', icon: '✧' },

@@ -4,6 +4,7 @@ import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/rea
 import { Link } from 'react-router-dom';
 import { ApiError, api, apiBlob } from './api';
 import { DesktopPresencePanel } from './DesktopPresencePanel';
+import { PolicyManagement } from './PolicyLibrary';
 import { activeProvisioningRows, buildEmployeeProvisioningPayload, changeProvisioningDepartment, changeProvisioningOffice, employeeEmploymentTypeOptions, provisioningDesignations, provisioningTeams } from './employeeProvisioning';
 import type { Role } from './workspace';
 
@@ -68,7 +69,10 @@ export function roleWorkspacePanels(role: Role, path: string): Panel[] {
   if (path === '/assets') return [];
   if (path === '/exit') return [];
   if (path === '/import') return [];
-  if (path === '/policies') return [{ title: 'Policies', endpoint: '/api/v1/onboarding/policies?per_page=50' }, { title: 'Notices', endpoint: '/api/v1/hr/notices?per_page=50' }];
+  if (path === '/policies') return [
+    ...(['Admin', 'HR'].includes(role) ? [] : [{ title: 'Policies', endpoint: '/api/v1/onboarding/policies?per_page=50' }]),
+    { title: 'Notices', endpoint: '/api/v1/hr/notices?per_page=50' },
+  ];
   if (path === '/notices') return [{ title: 'Notices', endpoint: '/api/v1/hr/notices?per_page=50' }];
   if (path === '/reports') return role === 'Admin'
     ? [{ title: 'Finance report', endpoint: '/api/v1/finance/reports' }, { title: 'Attendance discrepancy report', endpoint: `/api/v1/attendance/discrepancies?${period}&per_page=50` }]
@@ -1177,6 +1181,7 @@ export function RoleWorkspacePage({ role, item }: { role: Role; item: Item }) {
   return <div className="resource-page role-workspace-page"><div className="hero compact"><div><div className="hero-kicker">{role} workspace</div><h1>{item.label}</h1></div></div>
     {(role === 'HR' || role === 'Admin') && item.path === '/import' && <ImportPreview />}
     {(role === 'HR' || role === 'Admin') && item.path === '/employees' && <EmployeeProvisioning workspace={role} />}
+    {(role === 'HR' || role === 'Admin') && item.path === '/policies' && <PolicyManagement />}
     {role === 'HR' && item.path === '/onboarding' && <OnboardingReviewQueue />}
     {role === 'HR' && item.path === '/onboarding' && <OnboardingDocumentReviewQueue />}
     {(role === 'HR' || role === 'Admin') && item.path === '/assets' && <AssetAssignments />}

@@ -2130,6 +2130,47 @@ class EmployeeDocumentStorageTest extends TestCase
         $this->assertSame('policies_pending', app(EmployeeOnboardingService::class)->stage($employee->user->fresh()));
     }
 
+    public function test_admin_can_publish_private_mp4_policy_and_employees_can_stream_and_acknowledge_it(): void
+    {
+        Storage::fake('private');
+        $this->mock(DocumentMalwareScanner::class)->shouldReceive('assertPolicyVideoClean')->once()->andReturnNull();
+        $admin = $this->owner('Admin');
+        $this->authenticate($admin, 'Admin');
+        $mp4 = pack('N', 24).'ftypmp42'.pack('N', 0x200).'mp42isom';
+        $upload = $this->post('/api/v1/onboarding/policies', [
+            'policy_type' => 'company_policy', 'version' => '2026.1', 'title' => 'Company policy video',
+            'mandatory' => true, 'file' => $this->file('company-policy.mp4', $mp4),
+        ], ['Accept' => 'application/json'])->assertCreated()
+            ->assertJsonPath('data.media_type', 'mp4')
+            ->assertJsonPath('data.status', 'draft');
+        $policyId = (int) $upload->json('data.id');
+        $this->created['policy_documents'][] = $policyId;
+
+        $library = $this->getJson('/api/v1/onboarding/policies/manage')->assertOk()
+            ->assertJsonPath('data.policies.0.media_type', 'mp4')
+            ->assertJsonPath('data.policies.0.status', 'draft');
+        $this->assertStringNotContainsString('storage_key', $library->getContent());
+        $this->get('/api/v1/onboarding/policies/manage/'.$policyId.'/content')->assertOk()
+            ->assertHeader('Content-Type', 'video/mp4')
+            ->assertHeader('Cache-Control', 'private, no-store, max-age=0');
+        $this->postJson('/api/v1/onboarding/policies/'.$policyId.'/publish')->assertOk()
+            ->assertJsonPath('data.status', 'published');
+
+        $employee = $this->owner();
+        $this->draft($employee);
+        DB::table('employee_onboarding_records')->where('employee_id', $employee->id)->update(['status' => 'in_progress']);
+        $this->authenticate($employee);
+        $this->getJson('/api/v1/onboarding/policies')->assertOk()
+            ->assertJsonPath('data.policies.0.media_type', 'mp4')
+            ->assertJsonPath('data.policies.0.original_filename', 'company-policy.mp4');
+        $this->get('/api/v1/onboarding/policies/'.$policyId.'/content', ['Range' => 'bytes=0-11'])
+            ->assertStatus(206)->assertHeader('Content-Type', 'video/mp4');
+        $this->postJson('/api/v1/onboarding/policies/'.$policyId.'/read', ['video_completed' => true])
+            ->assertOk()->assertJsonPath('data.read_completed', true);
+        $this->postJson('/api/v1/onboarding/policies/'.$policyId.'/accept', ['scroll_acknowledged' => true])
+            ->assertOk()->assertJsonPath('data.accepted', true);
+    }
+
     public function test_orientation_progress_uses_ordered_idempotent_server_tracked_events(): void
     {
         Storage::fake('private');
