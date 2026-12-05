@@ -356,6 +356,79 @@ class AuthenticationApiTest extends TestCase
         }
     }
 
+    public function test_admin_can_sign_in_without_browser_location(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        [$user, $password] = $this->createActiveEmployee('admin-anywhere@example.test');
+        $user->assignRole(Role::findByName('Admin', 'web'));
+
+        parent::postJson('/login', ['email' => $user->email, 'password' => $password])->assertOk();
+
+        $this->assertAuthenticatedAs($user, 'web');
+        $this->assertNull(session('auth.wfh_exempt'));
+        $this->assertSame(1, DB::table('audit_logs')->where('action', 'auth.admin_location_exemption_used')->count());
+        $this->assertSame('not_provided', DB::table('attendance_location_records')->where('event_type', 'login')->value('verification_status'));
+        $this->assertNull(DB::table('attendance_location_records')->where('event_type', 'login')->value('latitude'));
+    }
+
+    public function test_initial_admin_setup_can_begin_without_login_location(): void
+    {
+        $this->app->detectEnvironment(static fn (): string => 'local');
+        config(['app.review_initial_admin_setup' => true]);
+        $this->seed(DatabaseSeeder::class);
+        [$user, $password] = $this->createActiveEmployee('initial-admin-anywhere@example.test');
+        $user->assignRole(Role::findByName('Admin', 'web'));
+        $csrfToken = Str::random(40);
+        $this->withSession(['_token' => $csrfToken])
+            ->withHeader('X-CSRF-TOKEN', $csrfToken)
+            ->withHeaders(['Origin' => 'http://localhost:5173', 'Referer' => 'http://localhost:5173/']);
+
+        $response = parent::postJson('/login', ['email' => $user->email, 'password' => $password]);
+        $this->app->detectEnvironment(static fn (): string => 'testing');
+        $response->assertOk();
+
+        $this->assertSame($user->id, session('auth.initial_organization_setup_user_id'));
+        $this->assertSame(1, DB::table('audit_logs')->where('action', 'auth.initial_organization_setup')->count());
+        $this->assertSame(1, DB::table('audit_logs')->where('action', 'auth.admin_location_exemption_used')->count());
+    }
+
+    public function test_admin_mfa_login_does_not_require_browser_location(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        [$user, $password] = $this->createActiveEmployee('admin-mfa-anywhere@example.test');
+        $user->assignRole(Role::findByName('Admin', 'web'));
+        $secret = $this->configureConfirmedMfa($user);
+
+        $challenge = parent::postJson('/login', ['email' => $user->email, 'password' => $password])->assertAccepted();
+        parent::postJson('/two-factor-challenge', [
+            'challenge_id' => $challenge->json('challenge_id'),
+            'code' => app(Google2FA::class)->getCurrentOtp($secret),
+        ])->assertOk();
+
+        $this->assertAuthenticatedAs($user, 'web');
+        $this->assertNull(session('auth.wfh_exempt'));
+        $this->assertSame(1, DB::table('audit_logs')->where('action', 'auth.admin_location_exemption_used')->count());
+    }
+
+    public function test_admin_role_revocation_invalidates_location_exempt_mfa_challenge(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        [$user, $password] = $this->createActiveEmployee('admin-revoked-during-mfa@example.test');
+        $adminRole = Role::findByName('Admin', 'web');
+        $user->assignRole($adminRole);
+        $secret = $this->configureConfirmedMfa($user);
+
+        $challenge = parent::postJson('/login', ['email' => $user->email, 'password' => $password])->assertAccepted();
+        $user->removeRole($adminRole);
+
+        parent::postJson('/two-factor-challenge', [
+            'challenge_id' => $challenge->json('challenge_id'),
+            'code' => app(Google2FA::class)->getCurrentOtp($secret),
+        ])->assertUnauthorized();
+
+        $this->assertGuest('web');
+    }
+
     public function test_workspace_switching_uses_only_assigned_roles_and_active_role_permissions(): void
     {
         $this->seed(DatabaseSeeder::class);
@@ -1054,12 +1127,13 @@ class AuthenticationApiTest extends TestCase
         parent::postJson('/login', ['email' => $user->email, 'password' => $password])->assertOk();
         $this->assertSame(['auth.wfh_exemption_used'], DB::table('audit_logs')->pluck('action')->all());
         $this->assertSame($user->id, session('auth.wfh_exempt'));
-        $this->getJson('/api/v1/me')->assertOk();
+        $frontendHeaders = ['Origin' => 'http://localhost:5173', 'Referer' => 'http://localhost:5173/'];
+        $this->getJson('/api/v1/me', $frontendHeaders)->assertOk();
 
         DB::table('employee_wfh_requests')->where('id', $requestId)->update([
             'status' => 'revoked', 'revoked_at_utc' => CarbonImmutable::now('UTC'),
         ]);
-        $this->getJson('/api/v1/me')->assertUnauthorized();
+        $this->getJson('/api/v1/me', $frontendHeaders)->assertUnauthorized();
         $this->assertGuest('web');
         $this->assertSame(1, DB::table('audit_logs')->where('action', 'auth.wfh_exemption_invalidated')->count());
     }

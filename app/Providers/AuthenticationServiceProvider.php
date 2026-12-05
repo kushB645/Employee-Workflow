@@ -120,25 +120,30 @@ class AuthenticationServiceProvider extends ServiceProvider
             }
 
             $now = CarbonImmutable::now('UTC');
-            $location = $request->input('location');
+            $adminLocationExempt = $user->hasRole('Admin', 'web');
+            $location = $adminLocationExempt ? null : $request->input('location');
             $initialSetup = app(InitialOrganizationSetupService::class)->mayStart($user);
-            if ($location === null) {
+            if ($adminLocationExempt) {
+                $mode = 'admin_exempt';
+            } elseif ($location === null) {
                 try {
                     $exempt = ! $initialSetup && $user->employee !== null
                         && app(WfhEligibilityResolver::class)->isEligible($user->employee, $now);
                 } catch (\Throwable) {
                     abort(503, 'Authentication is temporarily unavailable.');
                 }
-            }
+                if (! $exempt) {
+                    app(LoginRateLimiter::class)->increment($request);
+                    app(AuthenticationSecurityAudit::class)->record($user, 'auth.location_rejected', 'missing');
 
-            if ($location === null && ! $exempt) {
-                app(LoginRateLimiter::class)->increment($request);
-                app(AuthenticationSecurityAudit::class)->record($user, 'auth.location_rejected', 'missing');
-
-                throw new HttpResponseException(response()->json([
-                    'code' => 'location_required',
-                    'message' => 'Location is required to complete sign in.',
-                ], 428));
+                    throw new HttpResponseException(response()->json([
+                        'code' => 'location_required',
+                        'message' => 'Location is required to complete sign in.',
+                    ], 428));
+                }
+                $mode = 'wfh_exempt';
+            } else {
+                $mode = 'location';
             }
 
             if ($location !== null) {
@@ -180,7 +185,7 @@ class AuthenticationServiceProvider extends ServiceProvider
                 ]);
             }
 
-            $request->session()->put('auth.login_mode_pending', $location === null ? 'wfh_exempt' : 'location');
+            $request->session()->put('auth.login_mode_pending', $mode);
             if ($initialSetup) {
                 $request->session()->put('auth.initial_organization_setup_pending', (int) $user->getKey());
             } else {

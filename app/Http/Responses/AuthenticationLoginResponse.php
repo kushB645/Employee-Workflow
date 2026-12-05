@@ -35,7 +35,8 @@ class AuthenticationLoginResponse implements LoginResponse
             $setupUserId = (int) $request->session()->pull('auth.initial_organization_setup_pending', 0);
             $initialSetup = $setupUserId === (int) $user->getKey()
                 && app(InitialOrganizationSetupService::class)->mayStart($user);
-            if (! in_array($mode, ['location', 'wfh_exempt'], true)) {
+            if (! in_array($mode, ['location', 'wfh_exempt', 'admin_exempt'], true)
+                || ($mode === 'admin_exempt' && ! $user->hasRole('Admin', 'web'))) {
                 Auth::guard('web')->logout();
                 $request->session()->invalidate();
                 $request->session()->regenerateToken();
@@ -51,7 +52,8 @@ class AuthenticationLoginResponse implements LoginResponse
             }
 
             $exempt = $mode === 'wfh_exempt';
-            if ($initialSetup && ($exempt || ! is_array($location))) {
+            $adminExempt = $mode === 'admin_exempt';
+            if ($initialSetup && ($exempt || (! $adminExempt && ! is_array($location)))) {
                 Auth::guard('web')->logout();
                 $request->session()->invalidate();
                 $request->session()->regenerateToken();
@@ -60,9 +62,12 @@ class AuthenticationLoginResponse implements LoginResponse
             }
 
             try {
-                DB::transaction(function () use ($user, $request, $location, $exempt, $initialSetup): void {
+                DB::transaction(function () use ($user, $request, $location, $exempt, $adminExempt, $initialSetup): void {
                     app(SystemAccessSessionService::class)->recordLogin($user, $request, $initialSetup ? null : (is_array($location) ? $location : null));
-                    app(AuthenticationSecurityAudit::class)->record($user, $initialSetup ? 'auth.initial_organization_setup' : ($exempt ? 'auth.wfh_exemption_used' : 'auth.location_login'));
+                    app(AuthenticationSecurityAudit::class)->record($user, $initialSetup ? 'auth.initial_organization_setup' : ($exempt ? 'auth.wfh_exemption_used' : ($adminExempt ? 'auth.admin_location_exemption_used' : 'auth.location_login')));
+                    if ($initialSetup && $adminExempt) {
+                        app(AuthenticationSecurityAudit::class)->record($user, 'auth.admin_location_exemption_used');
+                    }
                 }, 3);
             } catch (\Throwable) {
                 Auth::guard('web')->logout();

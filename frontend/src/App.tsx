@@ -6,7 +6,7 @@ import {
   ownDesktopDevices, requestPasswordReset, resetPassword, safeDesktopDownloadUrl, safeDesktopLaunchUrl, safeDesktopPairUrl, safeDesktopShutdownUrl, signIn,
   switchWorkspace, verifyMfa, type AuthenticationResponse, type CurrentUser, type DesktopHandoff,
 } from './api';
-import { captureLoginLocation, LocationCaptureError } from './auth';
+import { captureLoginLocation, LocationCaptureError, signInWithLocationFallback } from './auth';
 const OnboardingWorkflow = lazy(() => import('./OnboardingWorkflow').then((module) => ({ default: module.OnboardingWorkflow })));
 const EmployeeWorkspaceDashboard = lazy(() => import('./EmployeeWorkspace').then((module) => ({ default: module.EmployeeWorkspaceDashboard })));
 const EmployeeWorkspacePage = lazy(() => import('./EmployeeWorkspacePages').then((module) => ({ default: module.EmployeeWorkspacePage })));
@@ -123,7 +123,7 @@ function describeLocationFailure(reason: string, accuracyMeters?: number): strin
 
 function describeAuthFailure(error: unknown): string {
   if (!(error instanceof ApiError)) return 'Connection failed. Check the server and try again.';
-  if (error.code === 'location_required') return 'Location is required for this sign-in. Allow precise location and retry. Any WFH exemption is checked by the server.';
+  if (error.code === 'location_required') return 'Location is required for this sign-in. Allow precise location and retry. Approved WFH eligibility is checked by the server.';
   if (error.code === 'location_invalid') return 'The server could not verify this location. Enable precise location, try within your assigned office, or contact an administrator. WFH eligibility is checked only by the server.';
   if (error.code === 'mfa_challenge_expired' || error.code === 'mfa_challenge_invalid') return 'This MFA challenge expired. Sign in again to receive a new challenge.';
   if (error.status === 419) return 'The secure session expired. Reload the page and try again.';
@@ -148,6 +148,7 @@ function Login({ onSuccess, expiredMessage, shutdownUrl }: { onSuccess: (respons
   const [proofType, setProofType] = useState<'code' | 'recovery_code'>('code');
   const [challenge, setChallenge] = useState<string | null>(null);
   const [error, setError] = useState(''); const [locationNote, setLocationNote] = useState(''); const [working, setWorking] = useState(false);
+  const [locationPending, setLocationPending] = useState(false);
   async function submit(event: FormEvent) {
     event.preventDefault(); setWorking(true); setError('');
     try {
@@ -155,30 +156,42 @@ function Login({ onSuccess, expiredMessage, shutdownUrl }: { onSuccess: (respons
         const proof = proofType === 'code' ? { code } : { recovery_code: recoveryCode };
         await onSuccess(await verifyMfa(challenge, proof));
       } else {
-        let location;
-        try {
-          location = await captureLoginLocation();
-          setLocationNote(`Precise location captured (±${Math.round(location.accuracy_meters)} m). The server verifies the office boundary and any approved exemption.`);
-        } catch (failure) {
-          const reason = failure instanceof LocationCaptureError ? failure.reason : 'unavailable';
-          const accuracy = failure instanceof LocationCaptureError ? failure.accuracyMeters : undefined;
-          setLocationNote(`${describeLocationFailure(reason, accuracy)} The server will decide whether locationless sign-in is currently authorized.`);
-        }
-        const result = await signIn(identity.trim(), password, location);
+        setLocationNote('');
+        const result = await signInWithLocationFallback(
+          identity.trim(), password, signIn,
+          async () => {
+            try {
+              const location = await captureLoginLocation();
+              setLocationNote(`Office location captured (±${Math.round(location.accuracy_meters)} m). The server is checking the assigned office boundary.`);
+              return location;
+            } finally {
+              setLocationPending(false);
+            }
+          },
+          () => {
+            setLocationPending(true);
+            setLocationNote('This account requires office location verification. Requesting a fresh location…');
+          },
+        );
         if (result.code === 'mfa_required' && result.challenge_id) {
           setChallenge(result.challenge_id); setPassword(''); setCode(''); setRecoveryCode(''); setLocationNote(''); return;
         }
         await onSuccess(result);
       }
     } catch (failure) {
-      setError(describeAuthFailure(failure));
+      if (failure instanceof LocationCaptureError) {
+        setLocationPending(false);
+        setLocationNote(describeLocationFailure(failure.reason, failure.accuracyMeters));
+      } else {
+        setError(describeAuthFailure(failure));
+      }
       if (failure instanceof ApiError && (failure.code === 'mfa_challenge_expired' || failure.code === 'mfa_challenge_invalid')) {
         setChallenge(null); setPassword(''); setCode(''); setRecoveryCode('');
       }
     } finally { setWorking(false); }
   }
   return <AuthPanel title={challenge ? 'Verify your identity' : 'Welcome to EEV'}
-    description={challenge ? 'Complete the second factor to finish signing in.' : 'Use your official email or employee ID. Location and account eligibility are verified by the server.'}>
+    description={challenge ? 'Complete the second factor to finish signing in.' : 'Use your official email or employee ID. The server checks whether this account needs office location verification.'}>
     {expiredMessage && <p className="auth-notice" role="status">{expiredMessage}</p>}
     <form className="auth-form" onSubmit={submit}>
       {!challenge ? <>
@@ -201,7 +214,7 @@ function Login({ onSuccess, expiredMessage, shutdownUrl }: { onSuccess: (respons
       </>}
       {locationNote && !challenge && <p className="auth-notice" role="status">{locationNote}</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
-      <button className="primary-button" disabled={working}>{working ? 'Checking…' : challenge ? 'Verify and sign in' : 'Sign in'}</button>
+      <button className="primary-button" disabled={working}>{working ? locationPending ? 'Getting location…' : 'Checking account…' : challenge ? 'Verify and sign in' : 'Sign in'}</button>
     </form>
     {shutdownUrl && <a className="desktop-launch" href={shutdownUrl}>Notify the desktop companion to close</a>}
     {challenge ? <button type="button" className="text-button" onClick={() => { setChallenge(null); setCode(''); setRecoveryCode(''); setError(''); }}>Start again</button>
