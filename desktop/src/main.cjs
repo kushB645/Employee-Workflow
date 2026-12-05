@@ -2,16 +2,19 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { app, BrowserWindow, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, Tray } = require('electron');
+const { autoUpdater } = require('electron-updater');
 const { ActivityEngine } = require('./activity-engine.cjs');
 const { ActivityStore } = require('./activity-store.cjs');
 const { classifyInactivity } = require('./activity-classifier.cjs');
 const { CredentialStore } = require('./credential-store.cjs');
 const { DesktopApiClient } = require('./desktop-api-client.cjs');
-const { loadOrCreateDeviceUuid } = require('./device-identity.cjs');
+const { DEVICE_UUID, loadOrCreateDeviceUuid, saveDeviceUuid } = require('./device-identity.cjs');
 const { parseDeepLink, registerProtocolHandling } = require('./deep-link.cjs');
+const { DesktopPairingLifecycle } = require('./pairing-lifecycle.cjs');
 const { nextBackoffCap, jitteredBackoff } = require('./retry-backoff.cjs');
 const { DesktopSessionLifecycle } = require('./session-lifecycle.cjs');
 const { shouldContinueForNewSession } = require('./session-shutdown.cjs');
+const { updateInstallBlockReason } = require('./update-install-gate.cjs');
 const { enableWindowsSignInStartup } = require('./windows-startup.cjs');
 
 const OFFLINE_WINDOW_MS = 5 * 60 * 1000;
@@ -29,7 +32,9 @@ let apiClient;
 let credentialStore;
 let credentials;
 let sessionLifecycle;
+let pairingLifecycle;
 let deviceUuid;
+let deviceUuidPath;
 let intervalTimer;
 let heartbeatTimer;
 let syncTimer;
@@ -45,6 +50,8 @@ let sampleIntervalSeconds = 5;
 let settingsPath;
 let shutdownPromise;
 let allowQuit = false;
+let pendingUpdateInstall = false;
+let updateState = { status: 'unavailable', version: null, percent: null };
 let leaseExpiryTimer;
 let sessionGeneration = 0;
 const pendingDeepLinks = [];
@@ -82,7 +89,16 @@ function utcMicros(value) {
 }
 
 function api() {
-  if (!apiClient) apiClient = new DesktopApiClient(process.env.EEV_API_BASE_URL);
+  if (!apiClient) {
+    let baseUrl = process.env.EEV_API_BASE_URL;
+    if (app.isPackaged) {
+      try {
+        const packageMetadata = JSON.parse(fs.readFileSync(path.join(app.getAppPath(), 'package.json'), 'utf8'));
+        baseUrl = packageMetadata.eevApiBaseUrl;
+      } catch { baseUrl = undefined; }
+    }
+    apiClient = new DesktopApiClient(baseUrl);
+  }
   return apiClient;
 }
 
@@ -100,6 +116,7 @@ function snapshot() {
     idleThresholdSeconds,
     sampleIntervalSeconds,
     lastMessage,
+    update: { ...updateState },
     recentIntervals: store?.recent(20) ?? [],
   };
 }
@@ -294,6 +311,7 @@ function requestQuit(reason = 'application_exit', { clearSession = false } = {})
 
     try { await flushPending({ maxBatches: 1, timeoutMs: 8000 }); } catch {}
     if (shouldContinueForNewSession(closingGeneration, sessionGeneration, Number.isInteger(credentials?.systemAccessSessionId))) {
+      pendingUpdateInstall = false;
       shutdownPromise = undefined;
       scheduleSync();
       scheduleHeartbeat(0);
@@ -309,7 +327,10 @@ function requestQuit(reason = 'application_exit', { clearSession = false } = {})
       trayRef = undefined;
     }
     allowQuit = true;
-    app.quit();
+    if (pendingUpdateInstall) {
+      pendingUpdateInstall = false;
+      autoUpdater.quitAndInstall(false, true);
+    } else app.quit();
   })();
 
   return shutdownPromise;
@@ -353,6 +374,10 @@ async function handleDeepLink(url) {
   const intent = parseDeepLink(url);
   if (!intent || !sessionLifecycle) return;
   showWindow();
+  if (intent.type === 'pair') {
+    await pairFromDeepLink(intent);
+    return;
+  }
   try {
     const result = await sessionLifecycle.handle(url);
     if (result.status === 'started') {
@@ -379,6 +404,18 @@ async function handleDeepLink(url) {
     lastMessage = 'The desktop session could not be linked. Sign in again when the HRMS is available.';
     publish();
   }
+}
+
+async function pairFromDeepLink(intent) {
+  const result = await pairingLifecycle.pair(intent.pairingCode, intent.clientDeviceUuid);
+  if (result.status === 'paired') {
+    deviceUuid = intent.clientDeviceUuid;
+    networkState = 'online';
+    lastMessage = 'Desktop paired securely. Sign in to the HRMS to link a work session.';
+  } else if (result.status === 'already_paired') lastMessage = 'This desktop is already paired. Revoke it before pairing another account.';
+  else if (result.status === 'encryption_unavailable') lastMessage = 'Windows credential encryption is unavailable. Pairing was not completed.';
+  else lastMessage = 'Secure pairing failed or expired. Return to the HRMS and start a fresh pairing.';
+  publish();
 }
 
 function normalizeServerState(state) {
@@ -531,40 +568,45 @@ function registerIpc() {
     if (!isTrustedRenderer(event)) throw new Error('Untrusted renderer.');
     return snapshot();
   });
-  ipcMain.handle('desktop:pair', async (event, pairingCode) => {
+  ipcMain.handle('desktop:update-check', async (event) => {
     if (!isTrustedRenderer(event)) throw new Error('Untrusted renderer.');
-    if (credentials?.accessToken) throw new Error('This desktop is already paired. Revoke it before pairing another account.');
-    if (!credentialStore.available()) throw new Error('Operating-system credential encryption is unavailable.');
-    if (typeof pairingCode !== 'string' || !/^[a-f0-9]{64}$/i.test(pairingCode.trim())) {
-      throw new Error('Enter the complete single-use pairing code from the HRMS.');
+    if (!app.isPackaged) throw new Error('Signed updates are available in the installed desktop application.');
+    try {
+      updateState = { status: 'checking', version: null, percent: null };
+      publish();
+      await autoUpdater.checkForUpdates();
+      return snapshot();
+    } catch {
+      updateState = { status: 'unavailable', version: null, percent: null };
+      publish();
+      throw new Error('The signed update service is unavailable.');
     }
-    const result = await api().consumeEnrollment(pairingCode.trim(), deviceUuid);
-    if (typeof result?.access_token !== 'string' || !Number.isInteger(Number(result?.device_id))) {
-      throw new Error('The server did not return a valid desktop credential.');
+  });
+  ipcMain.handle('desktop:update-download', async (event) => {
+    if (!isTrustedRenderer(event)) throw new Error('Untrusted renderer.');
+    if (!app.isPackaged || updateState.status !== 'available') throw new Error('No verified update is available to download.');
+    try {
+      updateState = { ...updateState, status: 'downloading', percent: 0 };
+      publish();
+      await autoUpdater.downloadUpdate();
+      return snapshot();
+    } catch {
+      updateState = { status: 'available', version: updateState.version, percent: null };
+      publish();
+      throw new Error('The signed update could not be downloaded.');
     }
-    credentials = {
-      version: 1,
-      deviceId: Number(result.device_id),
-      accessToken: result.access_token,
-      credentialExpiresAtUtc: result.expires_at_utc,
-      clientDeviceUuid: deviceUuid,
-      offlineAuthorization: null,
-    };
-    try { saveCredentials(); } catch (error) { credentials = null; throw error; }
-    networkState = 'online';
-    lastMessage = 'Desktop paired. Waiting for server-authorized System Work.';
-    publish();
-    if (Number.isInteger(credentials.systemAccessSessionId)) {
-      try {
-        await heartbeatNow();
-        heartbeatRetryCapMs = INITIAL_HEARTBEAT_RETRY_MS;
-        scheduleHeartbeat(Number(process.env.EEV_DESKTOP_HEARTBEAT_SECONDS || 60) * 1000);
-      } catch {
-        const delay = jitteredBackoff(heartbeatRetryCapMs, INITIAL_HEARTBEAT_RETRY_MS, MAX_HEARTBEAT_RETRY_MS);
-        heartbeatRetryCapMs = nextBackoffCap(heartbeatRetryCapMs, INITIAL_HEARTBEAT_RETRY_MS, MAX_HEARTBEAT_RETRY_MS);
-        scheduleHeartbeat(delay);
-      }
-    }
+  });
+  ipcMain.handle('desktop:update-install', (event) => {
+    if (!isTrustedRenderer(event)) throw new Error('Untrusted renderer.');
+    const blocked = updateInstallBlockReason({
+      isPackaged: app.isPackaged,
+      downloaded: updateState.status === 'downloaded',
+      tracking: engine?.status().tracking === true,
+      sessionBound: Number.isInteger(credentials?.systemAccessSessionId),
+    });
+    if (blocked) throw new Error(blocked);
+    pendingUpdateInstall = true;
+    void requestQuit('signed_update_install');
     return snapshot();
   });
   ipcMain.handle('desktop:revoke', async (event) => {
@@ -615,7 +657,8 @@ if (protocolRegistration.primary) {
     const userData = app.getPath('userData');
     store = new ActivityStore(path.join(userData, 'work-mode-activity.sqlite'));
     credentialStore = new CredentialStore({ safeStorage, filePath: path.join(userData, 'desktop-credentials.bin') });
-    deviceUuid = loadOrCreateDeviceUuid(path.join(userData, 'client-device-id.txt'));
+    deviceUuidPath = path.join(userData, 'client-device-id.txt');
+    deviceUuid = loadOrCreateDeviceUuid(deviceUuidPath);
     settingsPath = path.join(userData, 'desktop-settings.json');
     try {
       const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
@@ -627,7 +670,24 @@ if (protocolRegistration.primary) {
       connectivityState: () => networkState === 'online' ? 'connected' : networkState,
     });
     credentials = credentialStore.load();
+    if (typeof credentials?.clientDeviceUuid === 'string' && DEVICE_UUID.test(credentials.clientDeviceUuid)) {
+      deviceUuid = saveDeviceUuid(deviceUuidPath, credentials.clientDeviceUuid);
+    }
     try { if (credentials?.accessToken) api(); } catch { lastMessage = 'Configure the trusted HRMS HTTPS origin before connecting.'; }
+    pairingLifecycle = new DesktopPairingLifecycle({
+      api: {
+        consumeEnrollment: (code, uuid) => api().consumeEnrollment(code, uuid),
+        revoke: (token) => api().revoke(token),
+      },
+      getCredentials: () => credentials,
+      setCredentials: (value) => { credentials = value; },
+      credentialStore,
+      saveCredentials,
+      persistDeviceUuid: (value) => {
+        deviceUuid = saveDeviceUuid(deviceUuidPath, value);
+        return deviceUuid;
+      },
+    });
     sessionLifecycle = new DesktopSessionLifecycle({
       api: { consumeSessionHandoff: (accessToken, code) => api().consumeSessionHandoff(accessToken, code) },
       getCredentials: () => credentials,
@@ -644,6 +704,7 @@ if (protocolRegistration.primary) {
     powerMonitor.on('unlock-screen', () => { engine.setScreenLocked(false); engine.resume(); sample(); });
     powerMonitor.on('suspend', () => { engine.suspend(); publish(); });
     powerMonitor.on('resume', () => { engine.resume(); sample(); });
+    configureSignedUpdates();
     resetSampler();
     scheduleSync();
     app.on('activate', showWindow);
@@ -661,6 +722,23 @@ if (protocolRegistration.primary) {
   });
 
   app.on('window-all-closed', () => {});
+}
+
+function configureSignedUpdates() {
+  if (!app.isPackaged) return;
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = false;
+  autoUpdater.allowPrerelease = false;
+  autoUpdater.on('checking-for-update', () => { updateState = { status: 'checking', version: null, percent: null }; publish(); });
+  autoUpdater.on('update-available', (info) => { updateState = { status: 'available', version: String(info?.version ?? ''), percent: null }; publish(); });
+  autoUpdater.on('update-not-available', () => { updateState = { status: 'current', version: null, percent: null }; publish(); });
+  autoUpdater.on('download-progress', (progress) => { updateState = { ...updateState, status: 'downloading', percent: Math.max(0, Math.min(100, Number(progress?.percent) || 0)) }; publish(); });
+  autoUpdater.on('update-downloaded', (info) => { updateState = { status: 'downloaded', version: String(info?.version ?? updateState.version ?? ''), percent: 100 }; publish(); });
+  autoUpdater.on('error', () => { updateState = { status: 'unavailable', version: null, percent: null }; publish(); });
+  void autoUpdater.checkForUpdates().catch(() => {
+    updateState = { status: 'unavailable', version: null, percent: null };
+    publish();
+  });
 }
 
 async function restoreSessionAuthorization() {

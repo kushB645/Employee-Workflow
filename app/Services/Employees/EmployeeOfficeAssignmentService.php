@@ -15,10 +15,12 @@ class EmployeeOfficeAssignmentService
     public function __construct(
         private readonly EmployeeScopedAuthorization $authorization,
         private readonly OrganizationAudit $audit,
+        private readonly OfficeGeofenceService $geofences,
+        private readonly LoginLocationPolicy $locationPolicy,
     ) {}
 
     /** @return array<string, mixed> */
-    public function assign(User $actor, int $employeeId, int $officeId, CarbonImmutable $effectiveFrom): array
+    public function assign(User $actor, int $employeeId, int $officeId, CarbonImmutable $effectiveFrom, ?array $location = null): array
     {
         abort_unless($this->authorization->hasPermission($actor, 'organization.employee-offices.manage'), 403);
         $from = $effectiveFrom->utc()->startOfSecond();
@@ -26,7 +28,7 @@ class EmployeeOfficeAssignmentService
             throw ValidationException::withMessages(['effective_from_utc' => 'Office assignments cannot be backdated.']);
         }
 
-        return DB::transaction(function () use ($actor, $employeeId, $officeId, $from): array {
+        return DB::transaction(function () use ($actor, $employeeId, $officeId, $from, $location): array {
             $employee = Employee::query()->whereKey($employeeId)->lockForUpdate()->firstOrFail();
             abort_unless($employee->status === 'active' && $employee->archived_at === null
                 && $employee->employment_ended_at === null, 409);
@@ -34,6 +36,12 @@ class EmployeeOfficeAssignmentService
                 ->whereNull('deleted_at')->lockForUpdate()->firstOrFail();
             abort_unless($office->latitude !== null && $office->longitude !== null
                 && $office->geofence_radius_meters !== null, 422);
+            if ($location !== null) {
+                if ($this->locationPolicy->error($location, CarbonImmutable::now('UTC')) !== null) {
+                    throw ValidationException::withMessages(['location' => 'A fresh, accurate browser location is required.']);
+                }
+                $this->geofences->verifyAgainstOffice($office, $location);
+            }
 
             $assignments = DB::table('employee_office_assignments')->where('employee_id', $employeeId)
                 ->whereIn('status', ['active', 'scheduled'])->orderBy('id')->lockForUpdate()->get();

@@ -1,0 +1,34 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { createWindowsBuildConfiguration } = require('../src/release-config.cjs');
+
+const validEnvironment = {
+  EEV_API_BASE_URL: 'https://hrms.example.com',
+  EEV_DESKTOP_UPDATE_URL: 'https://downloads.example.com/eev/desktop',
+  EEV_DESKTOP_PUBLISHER_NAME: 'CN=Example Workforce Ltd',
+  CSC_NAME: 'Example Workforce Ltd',
+};
+
+test('release configuration embeds only a trusted API origin and branded per-user NSIS setup', () => {
+  const config = createWindowsBuildConfiguration(validEnvironment);
+  assert.equal(config.productName, 'EEV Workforce');
+  assert.equal(config.artifactName, 'EEV Workforce Setup.${ext}');
+  assert.equal(config.extraMetadata.eevApiBaseUrl, 'https://hrms.example.com');
+  assert.equal(config.nsis.oneClick, false);
+  assert.equal(config.nsis.perMachine, false);
+  assert.equal(config.nsis.allowElevation, false);
+  assert.equal(config.win.verifyUpdateCodeSignature, true);
+  assert.equal(config.win.publisherName, validEnvironment.EEV_DESKTOP_PUBLISHER_NAME);
+  assert.equal(config.publish[0].url, `${validEnvironment.EEV_DESKTOP_UPDATE_URL}/`);
+});
+
+test('release configuration fails closed for missing origin, signing certificate or update host', () => {
+  for (const environment of [
+    { ...validEnvironment, EEV_API_BASE_URL: '' },
+    { ...validEnvironment, EEV_API_BASE_URL: 'http://hrms.example.com' },
+    { ...validEnvironment, EEV_API_BASE_URL: 'https://user:password@hrms.example.com' },
+    { ...validEnvironment, EEV_DESKTOP_UPDATE_URL: 'http://downloads.example.com' },
+    { ...validEnvironment, CSC_NAME: '' },
+    { ...validEnvironment, EEV_DESKTOP_PUBLISHER_NAME: '' },
+  ]) assert.throws(() => createWindowsBuildConfiguration(environment));
+});

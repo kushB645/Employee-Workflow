@@ -5,6 +5,8 @@ const { findDeepLink, parseDeepLink, registerProtocolHandling } = require('../sr
 
 const handoff = 'a'.repeat(64);
 const sessionRef = 'b'.repeat(64);
+const pairingCode = 'c'.repeat(64);
+const deviceUuid = '2f01ed5d-83b0-4d97-9ecf-60afcc6be6da';
 
 test('deep-link parser accepts only the exact start and matching-session end contracts', () => {
   assert.deepEqual(parseDeepLink(`eevworkforce://session/start?handoff=${handoff}`), {
@@ -14,6 +16,19 @@ test('deep-link parser accepts only the exact start and matching-session end con
     type: 'end', sessionRef,
   });
   assert.equal(findDeepLink(['electron.exe', `eevworkforce://session/start?handoff=${handoff}`]), `eevworkforce://session/start?handoff=${handoff}`);
+});
+
+test('deep-link parser accepts only a single-use device enrollment with a version 4 UUID', () => {
+  assert.deepEqual(parseDeepLink(`eevworkforce://device/pair?pairing_code=${pairingCode}&client_device_uuid=${deviceUuid}`), {
+    type: 'pair', pairingCode, clientDeviceUuid: deviceUuid,
+  });
+  for (const value of [
+    `eevworkforce://device/pair?pairing_code=${pairingCode}&client_device_uuid=${deviceUuid}&extra=1`,
+    `eevworkforce://device/pair?pairing_code=${pairingCode}&pairing_code=${pairingCode}&client_device_uuid=${deviceUuid}`,
+    `eevworkforce://device/pair?pairing_code=${pairingCode}&client_device_uuid=not-a-uuid`,
+    `eevworkforce://device/pair?pairing_code=${'d'.repeat(63)}&client_device_uuid=${deviceUuid}`,
+    `eevworkforce://user:pass@device/pair?pairing_code=${pairingCode}&client_device_uuid=${deviceUuid}`,
+  ]) assert.equal(parseDeepLink(value), null);
 });
 
 test('deep-link parser rejects URL credentials, wrong destinations, extra and duplicate query parameters', () => {

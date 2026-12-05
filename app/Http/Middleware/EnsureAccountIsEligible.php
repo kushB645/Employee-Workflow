@@ -7,6 +7,7 @@ use App\Models\User;
 use App\Services\Attendance\WorkModeService;
 use App\Services\Employees\AuthenticationSecurityAudit;
 use App\Services\Employees\EmployeeOnboardingService;
+use App\Services\Employees\InitialOrganizationSetupService;
 use App\Services\Employees\MfaSessionVerifier;
 use App\Services\Employees\WfhEligibilityResolver;
 use Carbon\CarbonImmutable;
@@ -134,6 +135,15 @@ class EnsureAccountIsEligible
         }
 
         $request->setUserResolver(static fn (?string $guard = null): User => $user);
+
+        $setup = app(InitialOrganizationSetupService::class);
+        if ($request->session()->has('auth.initial_organization_setup_user_id')
+            && ! $setup->mayUseRoute($request, $user, $route)) {
+            return response()->json([
+                'code' => 'organization_setup_required',
+                'message' => 'Complete the restricted first-time office setup before using the workspace.',
+            ], 423);
+        }
 
         return $next($request);
     }

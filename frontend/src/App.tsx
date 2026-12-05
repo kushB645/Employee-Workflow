@@ -13,6 +13,7 @@ const EmployeeWorkspacePage = lazy(() => import('./EmployeeWorkspacePages').then
 const AiAssistantPage = lazy(() => import('./AiAssistantPage').then((module) => ({ default: module.AiAssistantPage })));
 const RoleWorkspaceDashboard = lazy(() => import('./RoleWorkspacePages').then((module) => ({ default: module.RoleWorkspaceDashboard })));
 const RoleWorkspacePage = lazy(() => import('./RoleWorkspacePages').then((module) => ({ default: module.RoleWorkspacePage })));
+const InitialOrganizationSetup = lazy(() => import('./RoleWorkspacePages').then((module) => ({ default: module.InitialOrganizationSetup })));
 import { onboardingDashboardAllowed } from './onboarding';
 import { backgrounds, defaultTheme, glass, loadTheme, saveTheme, type ThemeChoice } from './theme';
 import { canSwitchWorkspace, roleFromWorkspace, type Role } from './workspace';
@@ -105,7 +106,7 @@ function AuthPanel({ title, description, children }: { title: string; descriptio
   return <div className="login-page"><section className="login-panel"><div className="brand-mark">E</div><h1>{title}</h1><p>{description}</p>{children}</section></div>;
 }
 
-function describeLocationFailure(reason: string): string {
+function describeLocationFailure(reason: string, accuracyMeters?: number): string {
   const messages: Record<string, string> = {
     denied: 'Browser location permission was denied. Allow location access for onsite sign-in.',
     unavailable: 'Your device could not determine a location. Check location services and try again.',
@@ -113,6 +114,10 @@ function describeLocationFailure(reason: string): string {
     unsupported: 'This browser does not provide location. Use a supported browser or contact your administrator.',
     invalid: 'The browser returned unusable location data. Try again with precise location enabled.',
   };
+  if (reason === 'inaccurate') {
+    const accuracy = Number.isFinite(accuracyMeters) ? ` (±${Math.round(accuracyMeters!)} m)` : '';
+    return `Location is not precise enough${accuracy}; this sign-in requires accuracy within 100 m. Keep Wi-Fi and Windows Location services on, then retry. Any WFH exemption is checked by the server.`;
+  }
   return messages[reason] ?? 'Location could not be captured.';
 }
 
@@ -153,10 +158,11 @@ function Login({ onSuccess, expiredMessage, shutdownUrl }: { onSuccess: (respons
         let location;
         try {
           location = await captureLoginLocation();
-          setLocationNote('Location captured. The server verifies the office boundary and any approved exemption.');
+          setLocationNote(`Precise location captured (±${Math.round(location.accuracy_meters)} m). The server verifies the office boundary and any approved exemption.`);
         } catch (failure) {
           const reason = failure instanceof LocationCaptureError ? failure.reason : 'unavailable';
-          setLocationNote(`${describeLocationFailure(reason)} The server will decide whether locationless sign-in is currently authorized.`);
+          const accuracy = failure instanceof LocationCaptureError ? failure.accuracyMeters : undefined;
+          setLocationNote(`${describeLocationFailure(reason, accuracy)} The server will decide whether locationless sign-in is currently authorized.`);
         }
         const result = await signIn(identity.trim(), password, location);
         if (result.code === 'mfa_required' && result.challenge_id) {
@@ -376,12 +382,12 @@ export function App() {
   const userQuery = useQuery({ queryKey: ['me'], queryFn: currentUser, staleTime: 0 });
   const user = userQuery.data; const workspace = user?.active_workspace ?? null;
   const role = roleFromWorkspace(workspace); const items = role ? navigation[role] : [];
-  const onboardingQuery = useQuery({ queryKey: ['onboarding'], queryFn: onboardingStatus, enabled: Boolean(user), staleTime: 0 });
+  const onboardingQuery = useQuery({ queryKey: ['onboarding'], queryFn: onboardingStatus, enabled: Boolean(user && !user.initial_setup_required), staleTime: 0 });
   const onboardingAllowed = onboardingDashboardAllowed(onboardingQuery.data?.stage ?? '');
   const accessQuery = useQuery({
     queryKey: ['portal-access', user?.id, workspace?.id],
     queryFn: () => api<{ data: { unread: number } }>('/api/v1/notifications/counts'),
-    enabled: Boolean(user && role && onboardingAllowed), staleTime: 0,
+    enabled: Boolean(user && !user.initial_setup_required && role && onboardingAllowed), staleTime: 0,
   });
   const style = useMemo(() => themeStyles(theme), [theme]);
   useEffect(() => { saveTheme(theme); }, [theme]);
@@ -403,7 +409,7 @@ export function App() {
   }, onError: () => setSwitchError('Workspace could not be changed. The server authorizes every workspace selection.') });
   const mutateWorkspace = changeWorkspace.mutate;
   useEffect(() => {
-    if (user && !role && user.workspaces.length === 1 && changeWorkspace.isIdle) {
+    if (user && !user.initial_setup_required && !role && user.workspaces.length === 1 && changeWorkspace.isIdle) {
       mutateWorkspace(user.workspaces[0].id);
     }
   }, [user, role, changeWorkspace.isIdle, mutateWorkspace]);
@@ -414,6 +420,11 @@ export function App() {
     queryClient.clear(); setAuthNotice(''); setDesktopShutdownUrl(null); setSwitchError(''); setLogoutError('');
     const authenticatedUser = await currentUser();
     queryClient.setQueryData(['me'], authenticatedUser);
+    if (authenticatedUser.initial_setup_required) {
+      setDesktopHandoff(null);
+      navigate('/', { replace: true });
+      return;
+    }
     const onboarding = await onboardingStatus();
     queryClient.setQueryData(['onboarding'], onboarding);
     if (['not_required', 'approved'].includes(onboarding.stage)) {
@@ -455,6 +466,11 @@ export function App() {
   if (userQuery.isPending) return <div className="app-loading" style={style}>Checking your secure session…</div>;
   if (userQuery.isError) return <div className="app-loading" style={style}><div><p role="alert">Unable to verify your session. No dashboard data was opened.</p><button onClick={() => void userQuery.refetch()}>Retry</button></div></div>;
   if (!user) return <div className="app-loading" style={style}><p role="alert">No authenticated user was returned.</p></div>;
+
+  if (user.initial_setup_required) return <Suspense fallback={<div className="app-loading" style={style}>Loading secure organization setup…</div>}>
+    <InitialOrganizationSetup employee={{ id: user.employee?.id ?? 0, name: user.name }} onSetupComplete={() => window.location.replace('/')} />
+    <button className="signout-button" type="button" onClick={() => void signOut()}>Sign out</button>
+  </Suspense>;
 
   if (!role) return <div className="auth-app" style={style}><WorkspaceSelection user={user} busy={changeWorkspace.isPending} onSelect={(id) => changeWorkspace.mutate(id)} />
     {switchError && <p className="form-error" role="alert">{switchError}</p>}<button className="text-button" onClick={() => void signOut()}>Sign out</button></div>;

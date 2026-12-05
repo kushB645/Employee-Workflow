@@ -8,6 +8,7 @@ use App\Http\Responses\AuthenticationLogoutResponse;
 use App\Http\Responses\SecureTwoFactorChallenge;
 use App\Models\User;
 use App\Services\Employees\AuthenticationSecurityAudit;
+use App\Services\Employees\InitialOrganizationSetupService;
 use App\Services\Employees\LoginLocationPolicy;
 use App\Services\Employees\OfficeGeofenceService;
 use App\Services\Employees\SystemAccessSessionService;
@@ -120,9 +121,10 @@ class AuthenticationServiceProvider extends ServiceProvider
 
             $now = CarbonImmutable::now('UTC');
             $location = $request->input('location');
+            $initialSetup = app(InitialOrganizationSetupService::class)->mayStart($user);
             if ($location === null) {
                 try {
-                    $exempt = $user->employee !== null
+                    $exempt = ! $initialSetup && $user->employee !== null
                         && app(WfhEligibilityResolver::class)->isEligible($user->employee, $now);
                 } catch (\Throwable) {
                     abort(503, 'Authentication is temporarily unavailable.');
@@ -152,7 +154,9 @@ class AuthenticationServiceProvider extends ServiceProvider
                 }
                 if ($error === null) {
                     try {
-                        $geofence->verify($employee, $location, $now);
+                        if (! $initialSetup) {
+                            $geofence->verify($employee, $location, $now);
+                        }
                     } catch (ValidationException) {
                         $error = 'office_geofence';
                     }
@@ -177,6 +181,11 @@ class AuthenticationServiceProvider extends ServiceProvider
             }
 
             $request->session()->put('auth.login_mode_pending', $location === null ? 'wfh_exempt' : 'location');
+            if ($initialSetup) {
+                $request->session()->put('auth.initial_organization_setup_pending', (int) $user->getKey());
+            } else {
+                $request->session()->forget('auth.initial_organization_setup_pending');
+            }
 
             return $user;
         });

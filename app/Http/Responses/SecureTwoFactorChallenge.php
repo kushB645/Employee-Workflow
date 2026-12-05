@@ -4,6 +4,7 @@ namespace App\Http\Responses;
 
 use App\Models\User;
 use App\Services\Employees\AuthenticationSecurityAudit;
+use App\Services\Employees\InitialOrganizationSetupService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Str;
@@ -16,6 +17,9 @@ class SecureTwoFactorChallenge extends RedirectIfTwoFactorAuthenticatable
     {
         $mode = $request->session()->pull('auth.login_mode_pending');
         $locationCapturedAt = $request->session()->pull('auth.login_location_captured_at');
+        $setupUserId = (int) $request->session()->pull('auth.initial_organization_setup_pending', 0);
+        $initialSetup = $user instanceof User && $setupUserId === (int) $user->getKey()
+            && app(InitialOrganizationSetupService::class)->mayStart($user);
         $request->session()->forget('auth.field_duty_pending');
         $ttl = (int) config('auth.mfa.challenge_ttl_seconds', 300);
 
@@ -51,6 +55,7 @@ class SecureTwoFactorChallenge extends RedirectIfTwoFactorAuthenticatable
             'recovery_digest' => hash('sha256', (string) $user->two_factor_recovery_codes),
             'confirmed_at' => $user->two_factor_confirmed_at?->format('Y-m-d H:i:s.u'),
             'mode' => $mode,
+            'initial_organization_setup' => $initialSetup,
             'location_captured_at' => $locationCapturedAt,
             'remember' => $remember,
             'expires_at' => $expiresAt->format('Y-m-d H:i:s.u'),

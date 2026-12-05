@@ -65,6 +65,22 @@ test('API requests require HTTPS and refuse redirects while keeping bearer token
   assert.ok(request.options.signal);
 });
 
+test('pairing enrollment is exchanged only with the configured HTTPS origin', async () => {
+  let request;
+  const client = new DesktopApiClient('https://hrms.example.test', {
+    fetchImpl: async (url, options) => {
+      request = { url, options };
+      return { ok: true, json: async () => ({ data: { device_id: 7, access_token: 'token' } }) };
+    },
+  });
+  await client.consumeEnrollment('a'.repeat(64), '2f01ed5d-83b0-4d97-9ecf-60afcc6be6da');
+  assert.equal(request.url, 'https://hrms.example.test/api/v1/desktop/enrollments/consume');
+  assert.equal(request.options.redirect, 'error');
+  assert.deepEqual(JSON.parse(request.options.body), {
+    pairing_code: 'a'.repeat(64), client_device_uuid: '2f01ed5d-83b0-4d97-9ecf-60afcc6be6da',
+  });
+});
+
 test('device identity remains stable between launches', () => {
   const directory = temporaryDirectory('eev-device-id-');
   const identityPath = path.join(directory, 'device-id.txt');

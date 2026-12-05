@@ -4,20 +4,31 @@
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>EEV Work Mode Companion</title>
+  <title>EEV Workforce</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <main>
     <header>
       <p class="eyebrow">EEV Workforce</p>
-      <h1>Work mode companion</h1>
+      <h1>EEV Workforce Desktop</h1>
       <p class="intro">Transparent Windows input-activity classification during server-authorized System Work. No keystrokes, screenshots, clipboard, browser or document contents are collected.</p>
     </header>
 
     <section class="notice" aria-live="polite">
       <strong>Employee transparency</strong>
       <p>This companion reports only whether Windows observed recent input. It does not measure productivity. Activity is not collected during breaks, Non-System Work or outside a short server-issued authorization window.</p>
+    </section>
+
+    <section id="updates" class="settings" aria-labelledby="updates-heading">
+      <h2 id="updates-heading">Application updates</h2>
+      <p id="update-status" class="hint" role="status">Signed update status is not available.</p>
+      <div class="controls">
+        <button id="check-updates" type="button" class="secondary">Check for updates</button>
+        <button id="download-update" type="button" hidden>Download signed update</button>
+        <button id="install-update" type="button" class="secondary" hidden>Install after sign-out</button>
+      </div>
+      <p class="hint">Windows verifies the update publisher signature. Installation is blocked while a work or browser session is active.</p>
     </section>
 
     <section class="status-card" aria-labelledby="status-heading">
@@ -32,10 +43,8 @@
 
     <section id="pairing" class="settings" aria-labelledby="pairing-heading">
       <h2 id="pairing-heading">Secure device pairing</h2>
-      <p class="hint">First create a desktop enrollment in the HRMS using the device ID below. Enter its short-lived, single-use pairing code here. The access token is encrypted by Windows and never shown to the renderer.</p>
-      <label>Device ID for HRMS enrollment <code id="device-uuid">Loading…</code></label>
-      <label>Single-use pairing code<input id="pairing-code" type="password" inputmode="text" autocomplete="off" maxlength="64" spellcheck="false"></label>
-      <button id="pair-device" type="button">Pair device</button>
+      <p class="hint">Sign in to the HRMS and choose <strong>Pair this desktop</strong>. The portal will send a short-lived, single-use enrollment link to this application. No pairing code or API configuration needs to be typed here.</p>
+      <p class="hint">Device reference: <code id="device-uuid">Loading…</code></p>
       <p id="encryption-warning" class="error" hidden>Windows credential encryption is unavailable. Pairing is disabled.</p>
     </section>
 

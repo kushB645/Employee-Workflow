@@ -5,6 +5,7 @@ namespace App\Http\Responses;
 use App\Models\User;
 use App\Services\Desktop\DesktopSessionHandoffService;
 use App\Services\Employees\AuthenticationSecurityAudit;
+use App\Services\Employees\InitialOrganizationSetupService;
 use App\Services\Employees\SystemAccessSessionService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -31,7 +32,17 @@ class AuthenticationLoginResponse implements LoginResponse
             $mode = $request->session()->pull('auth.login_mode_pending');
             $request->session()->forget('auth.login_location_captured_at');
             $location = $request->session()->pull('auth.login_location_payload');
+            $setupUserId = (int) $request->session()->pull('auth.initial_organization_setup_pending', 0);
+            $initialSetup = $setupUserId === (int) $user->getKey()
+                && app(InitialOrganizationSetupService::class)->mayStart($user);
             if (! in_array($mode, ['location', 'wfh_exempt'], true)) {
+                Auth::guard('web')->logout();
+                $request->session()->invalidate();
+                $request->session()->regenerateToken();
+
+                return response()->json(['message' => 'Authentication is temporarily unavailable.'], 503);
+            }
+            if ($setupUserId !== 0 && ! $initialSetup) {
                 Auth::guard('web')->logout();
                 $request->session()->invalidate();
                 $request->session()->regenerateToken();
@@ -40,11 +51,18 @@ class AuthenticationLoginResponse implements LoginResponse
             }
 
             $exempt = $mode === 'wfh_exempt';
+            if ($initialSetup && ($exempt || ! is_array($location))) {
+                Auth::guard('web')->logout();
+                $request->session()->invalidate();
+                $request->session()->regenerateToken();
+
+                return response()->json(['message' => 'A fresh location is required for initial organization setup.'], 428);
+            }
 
             try {
-                DB::transaction(function () use ($user, $request, $location, $exempt): void {
-                    app(SystemAccessSessionService::class)->recordLogin($user, $request, is_array($location) ? $location : null);
-                    app(AuthenticationSecurityAudit::class)->record($user, $exempt ? 'auth.wfh_exemption_used' : 'auth.location_login');
+                DB::transaction(function () use ($user, $request, $location, $exempt, $initialSetup): void {
+                    app(SystemAccessSessionService::class)->recordLogin($user, $request, $initialSetup ? null : (is_array($location) ? $location : null));
+                    app(AuthenticationSecurityAudit::class)->record($user, $initialSetup ? 'auth.initial_organization_setup' : ($exempt ? 'auth.wfh_exemption_used' : 'auth.location_login'));
                 }, 3);
             } catch (\Throwable) {
                 Auth::guard('web')->logout();
@@ -59,6 +77,11 @@ class AuthenticationLoginResponse implements LoginResponse
             } else {
                 $request->session()->forget('auth.wfh_exempt');
             }
+            if ($initialSetup) {
+                app(InitialOrganizationSetupService::class)->markPending($request, $user);
+            } else {
+                app(InitialOrganizationSetupService::class)->clear($request);
+            }
             $request->session()->forget(['auth.field_duty_id', 'auth.field_duty_pending']);
 
             User::query()
@@ -66,10 +89,12 @@ class AuthenticationLoginResponse implements LoginResponse
                 ->where('account_status', 'active')
                 ->update(['last_login_at' => CarbonImmutable::now('UTC')]);
 
-            try {
-                $desktopCompanion = app(DesktopSessionHandoffService::class)->issueForAuthenticatedSession($user, $request);
-            } catch (\Throwable) {
-                // Desktop discovery is optional and must never change a successful login response.
+            if (! $initialSetup) {
+                try {
+                    $desktopCompanion = app(DesktopSessionHandoffService::class)->issueForAuthenticatedSession($user, $request);
+                } catch (\Throwable) {
+                    // Desktop discovery is optional and must never change a successful login response.
+                }
             }
         }
 

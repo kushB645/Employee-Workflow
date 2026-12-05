@@ -1,6 +1,5 @@
 const pairingSection = document.querySelector('#pairing');
 const deviceControls = document.querySelector('#device-controls');
-const pairingInput = document.querySelector('#pairing-code');
 const errorBox = document.querySelector('#error');
 let currentStatus;
 
@@ -23,8 +22,20 @@ function render(status) {
   document.querySelector('#encryption-warning').hidden = status.credentialEncryptionAvailable;
   pairingSection.hidden = status.paired;
   deviceControls.hidden = !status.paired;
-  document.querySelector('#pair-device').disabled = !status.credentialEncryptionAvailable;
   document.querySelector('#pause-collection').textContent = status.collectionPaused ? 'Resume collection' : 'Pause collection';
+  const update = status.update ?? { status: 'unavailable' };
+  const updateStatus = document.querySelector('#update-status');
+  const downloadUpdate = document.querySelector('#download-update');
+  const installUpdate = document.querySelector('#install-update');
+  updateStatus.textContent = update.status === 'available' ? `Signed update ${update.version ?? ''} is available.`
+    : update.status === 'downloading' ? `Downloading signed update (${Math.round(update.percent ?? 0)}%).`
+      : update.status === 'downloaded' ? `Signed update ${update.version ?? ''} is ready. Sign out before installing.`
+        : update.status === 'current' ? 'This desktop has the latest available version.'
+          : update.status === 'checking' ? 'Checking for a signed update…' : 'Signed update status is not available.';
+  downloadUpdate.hidden = update.status !== 'available';
+  downloadUpdate.disabled = update.status !== 'available';
+  installUpdate.hidden = update.status !== 'downloaded';
+  installUpdate.disabled = update.status !== 'downloaded' || status.sessionBound || status.tracking;
   const pill = document.querySelector('#state-pill');
   pill.textContent = status.suspended ? 'System unavailable'
     : status.screenLocked ? 'Screen locked'
@@ -58,11 +69,6 @@ async function run(action) {
   }
 }
 
-document.querySelector('#pair-device').addEventListener('click', async () => {
-  const code = pairingInput.value.trim();
-  pairingInput.value = '';
-  await run(() => window.workModeDesktop.pair(code));
-});
 document.querySelector('#pause-collection').addEventListener('click', () => run(() => window.workModeDesktop.setPaused(!currentStatus?.collectionPaused)));
 document.querySelector('#revoke-device').addEventListener('click', () => {
   if (window.confirm('Revoke this desktop credential? Local history will be preserved.')) run(() => window.workModeDesktop.revoke());
@@ -71,5 +77,8 @@ document.querySelector('#save-settings').addEventListener('click', () => run(() 
   idleThresholdSeconds: document.querySelector('#idle-threshold').value,
   sampleIntervalSeconds: document.querySelector('#sample-interval').value,
 })));
+document.querySelector('#check-updates').addEventListener('click', () => run(() => window.workModeDesktop.checkForUpdates()));
+document.querySelector('#download-update').addEventListener('click', () => run(() => window.workModeDesktop.downloadUpdate()));
+document.querySelector('#install-update').addEventListener('click', () => run(() => window.workModeDesktop.installUpdate()));
 window.workModeDesktop.subscribe(render);
 window.workModeDesktop.getStatus().then(render).catch(() => {});

@@ -5,6 +5,7 @@ export type CurrentUser = {
   email: string;
   workspaces: Workspace[];
   active_workspace: Workspace | null;
+  initial_setup_required?: boolean;
   employee: { id: number; employee_number: string; designation: string | null; department: string | null; office: string | null } | null;
 };
 

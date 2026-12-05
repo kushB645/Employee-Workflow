@@ -31,6 +31,18 @@ class OfficeGeofenceService
         if ($requestedOfficeId !== null && $requestedOfficeId !== (int) $office->getKey()) {
             throw ValidationException::withMessages(['office_id' => 'The selected office is not effective for this employee.']);
         }
+
+        return $this->verifyAgainstOffice($office, $location);
+    }
+
+    /** @param array{latitude: float, longitude: float, accuracy_meters: float, captured_at: string} $location
+     * @return array{office_id: int, distance_meters: float, radius_meters: int}
+     */
+    public function verifyAgainstOffice(Office $office, array $location): array
+    {
+        if ($office->status !== 'active' || $office->trashed()) {
+            throw ValidationException::withMessages(['office_id' => 'The selected office is not active.']);
+        }
         if ($office->latitude === null || $office->longitude === null || $office->geofence_radius_meters === null) {
             throw ValidationException::withMessages(['location' => 'The assigned office has no approved geofence.']);
         }

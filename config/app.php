@@ -73,6 +73,15 @@ return [
 
     'business_timezone' => env('WORKFORCE_BUSINESS_TIMEZONE', 'Asia/Kolkata'),
 
+    'review_initial_admin_setup' => (bool) env(
+        'EEV_REVIEW_INITIAL_ADMIN_SETUP',
+        env('APP_ENV') === 'local'
+            && env('DB_CONNECTION') === 'mysql'
+            && env('DB_HOST') === '127.0.0.1'
+            && (string) env('DB_PORT') === '13319'
+            && env('DB_DATABASE') === 'eev_workforce_review',
+    ),
+
     /*
     |--------------------------------------------------------------------------
     | Application Locale Configuration
