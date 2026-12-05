@@ -23,7 +23,8 @@ class SecureTwoFactorChallenge extends RedirectIfTwoFactorAuthenticatable
         $request->session()->forget('auth.field_duty_pending');
         $ttl = (int) config('auth.mfa.challenge_ttl_seconds', 300);
 
-        if (! $user instanceof User || ! in_array($mode, ['location', 'wfh_exempt'], true) || $ttl < 30 || $ttl > 600) {
+        if (! $user instanceof User || ! in_array($mode, ['location', 'wfh_exempt', 'admin_exempt'], true)
+            || ($mode === 'admin_exempt' && ! $user->hasRole('Admin', 'web')) || $ttl < 30 || $ttl > 600) {
             $request->session()->invalidate();
             $request->session()->regenerateToken();
 

@@ -199,6 +199,10 @@ class MfaController extends Controller
                     if ($user->employee === null || ! app(WfhEligibilityResolver::class)->isEligibleForUpdate($user->employee, $completedAt)) {
                         return ['status' => 'invalidated'];
                     }
+                } elseif ($pending['mode'] === 'admin_exempt') {
+                    if (! $user->hasRole('Admin', 'web')) {
+                        return ['status' => 'invalidated'];
+                    }
                 } else {
                     return ['status' => 'invalidated'];
                 }
@@ -281,6 +285,9 @@ class MfaController extends Controller
                 $request->session()->forget('auth.login_location_captured_at');
                 $user->forceFill(['last_login_at' => CarbonImmutable::now('UTC')])->save();
                 app(AuthenticationSecurityAudit::class)->record($user, $usedRecoveryCode ? 'auth.mfa_recovery_login' : 'auth.mfa_login');
+                if ($pending['mode'] === 'admin_exempt') {
+                    app(AuthenticationSecurityAudit::class)->record($user, 'auth.admin_location_exemption_used');
+                }
 
                 return ['status' => 'authenticated'];
             }, 3);

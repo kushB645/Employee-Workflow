@@ -1,4 +1,6 @@
-import type { LoginLocation } from './api';
+import { ApiError, type AuthenticationResponse, type LoginLocation } from './api';
+
+type SignInRequest = (identity: string, password: string, location?: LoginLocation) => Promise<AuthenticationResponse>;
 
 export type LocationFailure = 'unsupported' | 'denied' | 'unavailable' | 'timeout' | 'invalid' | 'inaccurate';
 
@@ -13,6 +15,23 @@ type GeolocationSource = Pick<Geolocation, 'watchPosition' | 'clearWatch'>;
 // This is only a client-side capture target. The server remains authoritative for policy.
 const LOGIN_LOCATION_ACCURACY_TARGET_METERS = 100;
 const LOGIN_LOCATION_CAPTURE_TIMEOUT_MS = 15_000;
+
+export async function signInWithLocationFallback(
+  identity: string,
+  password: string,
+  authenticate: SignInRequest,
+  locate: () => Promise<LoginLocation>,
+  onLocationRequired?: () => void,
+): Promise<AuthenticationResponse> {
+  try {
+    return await authenticate(identity, password);
+  } catch (failure) {
+    if (!(failure instanceof ApiError) || failure.code !== 'location_required') throw failure;
+
+    onLocationRequired?.();
+    return authenticate(identity, password, await locate());
+  }
+}
 
 export function captureLoginLocation(source?: GeolocationSource): Promise<LoginLocation> {
   const geolocation = source ?? (typeof navigator === 'undefined' ? undefined : navigator.geolocation);

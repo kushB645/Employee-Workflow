@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { captureLoginLocation, LocationCaptureError } from './auth';
+import { ApiError, type AuthenticationResponse, type LoginLocation } from './api';
+import { captureLoginLocation, LocationCaptureError, signInWithLocationFallback } from './auth';
 
 function position(accuracy = 12): GeolocationPosition {
   return {
@@ -65,5 +66,47 @@ describe('browser login location capture', () => {
     await vi.advanceTimersByTimeAsync(15_000);
     await invalid;
     await expect(captureLoginLocation(undefined)).rejects.toMatchObject({ reason: 'unsupported' });
+  });
+});
+
+describe('location-aware sign-in flow', () => {
+  const officeLocation: LoginLocation = {
+    latitude: 12.9, longitude: 77.6, accuracy_meters: 12, captured_at: '2026-12-04T10:00:00.000Z',
+  };
+
+  it('does not request browser location when the server authenticates the account without it', async () => {
+    const authenticate = vi.fn<(...args: [string, string, LoginLocation?]) => Promise<AuthenticationResponse>>()
+      .mockResolvedValue({ message: 'Authenticated.' });
+    const locate = vi.fn().mockResolvedValue(officeLocation);
+
+    await expect(signInWithLocationFallback('admin@example.test', 'password', authenticate, locate))
+      .resolves.toEqual({ message: 'Authenticated.' });
+    expect(authenticate).toHaveBeenCalledOnce();
+    expect(authenticate).toHaveBeenCalledWith('admin@example.test', 'password');
+    expect(locate).not.toHaveBeenCalled();
+  });
+
+  it('captures location only after the server requires it, then retries once', async () => {
+    const authenticate = vi.fn<(...args: [string, string, LoginLocation?]) => Promise<AuthenticationResponse>>()
+      .mockRejectedValueOnce(new ApiError(428, 'Location required.', 'location_required'))
+      .mockResolvedValueOnce({ message: 'Authenticated.' });
+    const locate = vi.fn().mockResolvedValue(officeLocation);
+    const onLocationRequired = vi.fn();
+
+    await expect(signInWithLocationFallback('employee@example.test', 'password', authenticate, locate, onLocationRequired))
+      .resolves.toEqual({ message: 'Authenticated.' });
+    expect(onLocationRequired).toHaveBeenCalledOnce();
+    expect(locate).toHaveBeenCalledOnce();
+    expect(authenticate).toHaveBeenNthCalledWith(2, 'employee@example.test', 'password', officeLocation);
+  });
+
+  it('does not request location when credentials fail', async () => {
+    const failure = new ApiError(422, 'The credentials are invalid.');
+    const authenticate = vi.fn().mockRejectedValue(failure);
+    const locate = vi.fn();
+
+    await expect(signInWithLocationFallback('employee@example.test', 'wrong', authenticate, locate)).rejects.toBe(failure);
+    expect(authenticate).toHaveBeenCalledOnce();
+    expect(locate).not.toHaveBeenCalled();
   });
 });
