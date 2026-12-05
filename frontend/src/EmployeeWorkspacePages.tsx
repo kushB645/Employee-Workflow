@@ -1,7 +1,7 @@
 /* eslint-disable react-refresh/only-export-components -- exported pure TCR helpers have focused unit coverage. */
 import { useMemo, useState, type FormEvent } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ApiError, api, type CurrentUser } from './api';
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { ApiError, api, apiBlob, type CurrentUser } from './api';
 
 type PageItem = { label: string; path: string };
 type PageData = { data?: unknown; meta?: Record<string, unknown> };
@@ -198,6 +198,7 @@ export function EmployeeWorkspacePage({ item, user }: { item: PageItem; user: Cu
     {queries.data?.map(({ path, payload }) => <DataCard key={path} title={path.split('/').filter(Boolean).slice(-1)[0].replaceAll('-', ' ')} path={path} value={payload} />)}
     {item.path === '/notifications' && <NotificationActions notifications={notificationList} onChanged={() => void queries.refetch()} />}
     {item.path === '/profile' && user.employee?.id && <ProfileEditor employeeId={user.employee.id} onSaved={() => void queries.refetch()} />}
+    {item.path === '/salary' && user.employee?.id && <SalaryDocumentDownloads employeeId={user.employee.id} documents={queries.data?.find(({ path }) => path.includes('/salary-documents'))?.payload.data} />}
     {item.path === '/security' && <MfaControls />}
     {['/leave','/wfh','/overtime','/on-duty','/meetings'].includes(item.path) && <ExistingRequestActions kind={item.path} requests={requestList} onDone={() => void queries.refetch()} />}
     {paths.length === 0 && <section className="glass-card"><p>These details are not available through an authorized API contract.</p></section>}
@@ -206,7 +207,7 @@ export function EmployeeWorkspacePage({ item, user }: { item: PageItem; user: Cu
     {item.path === '/attendance' && <AttendanceCorrection onDone={() => void queries.refetch()} />}
     {item.path === '/attendance' && <AttendanceControls assignedOfficeId={user.employee?.office_id ?? null} onChanged={() => void queries.refetch()} />}
     {item.path === '/work-summary' && <SessionSummaryEditor />}
-    {item.path === '/tcr' && <TcrEditor onSaved={() => void queries.refetch()} />}
+    {item.path === '/tcr' && user.employee?.id && <TcrEditor employeeId={user.employee.id} onSaved={() => void queries.refetch()} />}
   </main>;
 }
 
@@ -349,6 +350,32 @@ function ProfileEditor({ employeeId, onSaved }: { employeeId: number; onSaved: (
   return <section className="glass-card employee-action-form"><h2>Update permitted profile details</h2><form onSubmit={(e)=>{e.preventDefault();mutation.mutate();}}>{([['personal_email','Personal email','email'],['mobile_number','Mobile number','tel'],['alternate_number','Alternate number','tel']] as const).map(([key,label,type])=><label key={key}>{label}<input type={type} value={values[key]} onChange={(e)=>setValues({...values,[key]:e.target.value})}/></label>)}<button disabled={mutation.isPending}>Save profile</button></form>{notice&&<p role="status">{notice}</p>}</section>;
 }
 
+function SalaryDocumentDownloads({ employeeId, documents }: { employeeId: number; documents: unknown }) {
+  const [busy, setBusy] = useState(''); const [notice, setNotice] = useState('');
+  const value = documents && typeof documents === 'object' ? documents as Record<string, unknown> : {};
+  const slips = Array.isArray(value.salary_slips) ? value.salary_slips as Record<string, unknown>[] : [];
+  const forms = Array.isArray(value.form16_documents) ? value.form16_documents as Record<string, unknown>[] : [];
+  async function download(kind: 'slip' | 'form16', id: unknown) {
+    const documentId = Number(id);
+    if (!Number.isSafeInteger(documentId) || documentId < 1) return;
+    const key = `${kind}:${documentId}`; setBusy(key); setNotice('');
+    try {
+      const blob = await apiBlob(`/api/v1/employees/${employeeId}/salary-documents/${kind}/${documentId}/download`);
+      const url = URL.createObjectURL(blob); const link = document.createElement('a');
+      link.href = url; link.download = `salary-document-${documentId}`; link.rel = 'noopener';
+      document.body.appendChild(link); link.click(); link.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setNotice('The protected document download was requested from the server.');
+    } catch (error) { setNotice(error instanceof ApiError ? error.message : 'The document could not be downloaded.'); }
+    finally { setBusy(''); }
+  }
+  if (slips.length === 0 && forms.length === 0) return <section className="glass-card"><h2>Salary documents</h2><p className="status">No available salary slips or Form 16 documents were returned for this account.</p></section>;
+  return <section className="glass-card employee-action-form"><h2>Download salary documents</h2><p>Files are fetched through the authenticated private API; no public storage URL is exposed.</p>
+    {slips.map((slip) => <div className="employee-actions" key={`slip:${String(slip.id)}`}><span>Salary slip · {String(slip.period_year)}-{String(slip.period_month).padStart(2, '0')}</span><button type="button" disabled={Boolean(busy)} onClick={() => void download('slip', slip.id)}>{busy === `slip:${String(slip.id)}` ? 'Downloading…' : 'Download slip'}</button></div>)}
+    {forms.map((form) => <div className="employee-actions" key={`form16:${String(form.id)}`}><span>Form 16 · AY {String(form.assessment_year)}</span><button type="button" disabled={Boolean(busy)} onClick={() => void download('form16', form.id)}>{busy === `form16:${String(form.id)}` ? 'Downloading…' : 'Download Form 16'}</button></div>)}
+    {notice && <p role="status">{notice}</p>}
+  </section>;
+}
+
 function NotificationActions({ notifications, onChanged }: { notifications: unknown; onChanged: () => void }) {
   const [id,setId]=useState(''); const [notice,setNotice]=useState('');
   const options = records(notifications).flatMap((value) => {
@@ -386,7 +413,7 @@ function ExistingRequestActions({kind,requests,onDone}:{kind:string;requests:unk
   return <section className="glass-card employee-action-form"><h2>Update an existing request</h2><label>Request<select required value={id} onChange={(e)=>setId(e.target.value)}><option value="">Choose a request</option>{options.map((item)=><option key={item.id} value={item.id}>{item.label} · {item.status}</option>)}</select></label>{canRespond&&<label>Clarification response<textarea value={response} onChange={(e)=>setResponse(e.target.value)}/></label>}<label>Cancellation reason<textarea value={reason} onChange={(e)=>setReason(e.target.value)}/></label><div className="employee-actions"><button type="button" disabled={!id||!reason.trim()||mutation.isPending} onClick={()=>mutation.mutate('cancel')}>Cancel request</button>{canRespond&&<button type="button" disabled={!id||response.trim().length<5||mutation.isPending} onClick={()=>mutation.mutate('clarification')}>Send clarification response</button>}</div>{notice&&<p role={mutation.isError?'alert':'status'}>{notice}</p>}</section>;
 }
 
-function TcrEditor({ onSaved }: { onSaved: () => void }) {
+function TcrEditor({ employeeId, onSaved }: { employeeId: number; onSaved: () => void }) {
   const client = useQueryClient();
   const [workDate, setWorkDate] = useState(date());
   const [entries, setEntries] = useState<TcrEntryDraft[]>([]);
@@ -394,6 +421,10 @@ function TcrEditor({ onSaved }: { onSaved: () => void }) {
   const [reportStatus, setReportStatus] = useState('');
   const [revisionReason, setRevisionReason] = useState('');
   const [notice, setNotice] = useState('');
+  const projects = useQuery({ queryKey: ['employee-tcr-project-options'], queryFn: async () => { const page = await pagedRecords('/api/v1/projects'); return { options: projectOptionsFromResponse(page.rows), truncated: page.truncated }; } });
+  const projectIds = [...new Set(entries.map((entry) => entry.project_id).filter(Boolean))];
+  const projectTasks = useQueries({ queries: projectIds.map((projectId) => ({ queryKey: ['employee-tcr-task-options', projectId, employeeId], queryFn: async () => { const page = await pagedRecords(`/api/v1/projects/${Number(projectId)}/tasks?assignee_employee_id=${employeeId}`); return { options: taskOptionsFromResponse(page.rows, employeeId), truncated: page.truncated }; } })) });
+  const tasksByProject = new Map(projectIds.map((projectId, index) => [projectId, projectTasks[index]?.data?.options ?? []]));
   const history = useQuery({ queryKey: ['employee-tcr-history'], queryFn: () => api<PageData>(`/api/v1/tcr/history?from=${dateOffset(-90)}&to=${date()}&per_page=50`) });
   const dataOf = (response: PageData) => response.data && typeof response.data === 'object' ? response.data as Record<string, unknown> : {};
   const setFromResponse = (data: Record<string, unknown>) => {
@@ -446,8 +477,10 @@ function TcrEditor({ onSaved }: { onSaved: () => void }) {
       {entries.map((entry, index) => <fieldset className="tcr-entry" key={index}><legend>Work entry {index + 1}</legend>
         <label>Work description<input maxLength={1000} required value={entry.work_description} onChange={(event) => edit(index, 'work_description', event.target.value)} /></label>
         <label>Work completed<textarea maxLength={10000} value={entry.work_completed} onChange={(event) => edit(index, 'work_completed', event.target.value)} /></label>
-        <div className="role-form"><label>Project ID (optional, allocated projects only)<input type="number" min={1} value={entry.project_id} onChange={(event) => edit(index, 'project_id', event.target.value)} /></label><label>Task ID (optional, allocated tasks only)<input type="number" min={1} value={entry.project_task_id} onChange={(event) => edit(index, 'project_task_id', event.target.value)} /></label>
+        <div className="role-form"><label>Project (optional, allocated projects only)<select value={entry.project_id} disabled={projects.isPending || projects.isError || !editable} onChange={(event) => { edit(index, 'project_id', event.target.value); edit(index, 'project_task_id', ''); }}><option value="">No project allocation</option>{projects.data?.options.map((project) => <option key={project.id} value={project.id}>{project.project_code ? `${project.project_code} · ` : ''}{project.name}</option>)}</select></label><label>Task (optional, assigned tasks only)<select value={entry.project_task_id} disabled={!entry.project_id || projectTasks[projectIds.indexOf(entry.project_id)]?.isPending || projectTasks[projectIds.indexOf(entry.project_id)]?.isError || !editable} onChange={(event) => edit(index, 'project_task_id', event.target.value)}><option value="">No task</option>{(tasksByProject.get(entry.project_id) ?? []).map((task) => <option key={task.id} value={task.id}>{task.task_code ? `${task.task_code} · ` : ''}{task.title}</option>)}</select></label>
           <label>Start time in work timezone<input type="time" value={entry.start_time} onChange={(event) => edit(index, 'start_time', event.target.value)} /></label><label>Hours<input type="number" min={0} max={24} value={entry.hours} onChange={(event) => edit(index, 'hours', Number(event.target.value))} /></label><label>Minutes<input type="number" min={0} max={59} value={entry.minutes} onChange={(event) => edit(index, 'minutes', Number(event.target.value))} /></label></div>
+        {projects.isError && <p role="alert">Authorized projects could not be loaded; project selection is disabled.</p>}
+        {entry.project_id && projectTasks[projectIds.indexOf(entry.project_id)]?.isError && <p role="alert">Assigned tasks for this project could not be loaded; task selection is disabled.</p>}
         <label>Additional allocation<input maxLength={190} value={entry.additional_allocation} onChange={(event) => edit(index, 'additional_allocation', event.target.value)} /></label><label>Remarks<textarea maxLength={5000} value={entry.remarks} onChange={(event) => edit(index, 'remarks', event.target.value)} /></label>
         <button className="text-button" type="button" onClick={() => setEntries((current) => current.filter((_, entryIndex) => entryIndex !== index))}>Remove entry</button></fieldset>)}
       <div className="employee-actions"><button type="button" disabled={entries.length >= 50} onClick={() => setEntries((current) => [...current, emptyTcrEntry()])}>Add work entry</button><button className="secondary-button" type="button" disabled={mutation.isPending || !valid} onClick={() => mutation.mutate()}>{mutation.isPending ? 'Saving…' : 'Save draft'}</button><button className="primary-button" type="button" disabled={!reportId || !valid || submit.isPending || reportStatus !== 'draft'} onClick={() => submit.mutate()}>{submit.isPending ? 'Submitting…' : 'Submit report'}</button></div>
