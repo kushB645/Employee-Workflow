@@ -526,13 +526,19 @@ class EmployeeWfhFoundationTest extends TestCase
             'status' => 'pending', 'requested_at_utc' => CarbonImmutable::now('UTC'),
         ] + $timestamps;
 
+        $requestCountBeforeInvalidInsert = $this->connection->table('employee_wfh_requests')->count();
+
         try {
             $this->connection->table('employee_wfh_requests')->insert($invalid);
             $this->fail('The database must enforce employee/requester identity and start-before-end.');
         } catch (QueryException) {
             $this->addToAssertionCount(1);
         }
-        $this->assertSame(0, EmployeeWfhRequest::query()->count());
+        $this->assertSame(
+            $requestCountBeforeInvalidInsert,
+            $this->connection->table('employee_wfh_requests')->count(),
+            'A rejected request must not create a row or alter pre-existing isolated fixtures.',
+        );
     }
 
     public function test_concurrent_overlapping_submissions_serialize_on_employee_row(): void

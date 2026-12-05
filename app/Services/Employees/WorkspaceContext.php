@@ -16,6 +16,15 @@ use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
 class WorkspaceContext
 {
+    /** @var array<string, list<string>> */
+    private const WORKSPACE_ACCESS = [
+        'Admin' => ['Admin'],
+        'HR' => ['HR'],
+        'Manager' => ['Manager', 'Team Leader', 'Employee'],
+        'Team Leader' => ['Team Leader', 'Employee'],
+        'Employee' => ['Employee'],
+    ];
+
     private const ACTIVE_ROLE_KEY = 'auth.active_workspace_role_id';
 
     private const INVALIDATED_KEY = 'auth.active_workspace_invalidated';
@@ -23,7 +32,7 @@ class WorkspaceContext
     public function initialize(Request $request, User $user): ?Role
     {
         $session = $this->sessionFor($request);
-        $roles = $this->assignedRoles($user);
+        $roles = $this->authorizedWorkspaceRoles($user);
 
         if ($session === null) {
             return null;
@@ -85,7 +94,7 @@ class WorkspaceContext
     /** @return list<array{id: int, name: string, permissions: list<string>}> */
     public function workspacesFor(User $user): array
     {
-        $roles = $this->prioritizedRoles($this->assignedRoles($user));
+        $roles = $this->authorizedWorkspaceRoles($user);
         $permissionNames = $this->permissionsByRole($roles->modelKeys());
 
         return $roles->map(static fn (Role $role): array => [
@@ -208,11 +217,15 @@ class WorkspaceContext
     {
         $session = $this->sessionFor($request);
         abort_unless($session !== null, 409, 'Workspace switching requires an authenticated session.');
+        $this->assertWorkspaceSwitchEligible($user);
 
         $workspace = DB::transaction(function () use ($session, $user, $roleId): array {
             $lockedUser = User::query()->whereKey($user->getKey())->lockForUpdate()->firstOrFail();
+            $eligibleNames = $this->eligibleWorkspaceNames($lockedUser->roles()
+                ->where('roles.guard_name', 'web')->get());
             $role = $lockedUser->roles()
                 ->whereKey($roleId)
+                ->whereIn('roles.name', $eligibleNames)
                 ->where('roles.guard_name', 'web')
                 ->lockForUpdate()
                 ->first();
@@ -265,26 +278,60 @@ class WorkspaceContext
         return $workspace;
     }
 
+    private function assertWorkspaceSwitchEligible(User $user): void
+    {
+        $employee = $user->employee;
+        if ($employee === null || ! in_array(app(EmployeeOnboardingService::class)->stage($user), ['not_required', 'approved'], true)) {
+            abort(403, 'Workspace switching is unavailable until onboarding is approved.');
+        }
+
+        $joiningDate = $employee->employment_started_at?->toDateString();
+        if ($joiningDate !== null && $joiningDate > now(config('app.business_timezone'))->toDateString()) {
+            abort(403, 'Workspace switching is unavailable before the joining date.');
+        }
+    }
+
     /** @param Collection<int, Role> $roles */
     public function initialRole(Collection $roles): ?Role
     {
-        return $this->prioritizedRoles($roles)->first();
+        $eligibleNames = $this->eligibleWorkspaceNames($roles);
+        $primaryPriority = array_flip(config('auth.workspace.initial_role_priority', []));
+
+        return $roles->filter(fn (Role $role): bool => in_array($role->name, $eligibleNames, true))
+            ->sort(fn (Role $left, Role $right): int => [
+                $primaryPriority[$left->name] ?? PHP_INT_MAX,
+                (int) $left->getKey(),
+            ] <=> [
+                $primaryPriority[$right->name] ?? PHP_INT_MAX,
+                (int) $right->getKey(),
+            ])->first();
     }
 
     /** @param Collection<int, Role> $roles
-     * @return Collection<int, Role>
+     * @return list<string>
      */
-    private function prioritizedRoles(Collection $roles): Collection
+    private function eligibleWorkspaceNames(Collection $roles): array
     {
-        $priority = array_flip(config('auth.workspace.initial_role_priority', []));
+        $assignedNames = $roles->pluck('name')->all();
+        $priority = config('auth.workspace.initial_role_priority', []);
+        $primaryRole = collect($priority)->first(fn (string $name): bool => in_array($name, $assignedNames, true));
 
-        return $roles->sort(function (Role $left, Role $right) use ($priority): int {
-            $leftPriority = $priority[$left->name] ?? PHP_INT_MAX;
-            $rightPriority = $priority[$right->name] ?? PHP_INT_MAX;
+        if (! is_string($primaryRole) || ! isset(self::WORKSPACE_ACCESS[$primaryRole])) {
+            return [];
+        }
 
-            return [$leftPriority, strtolower($left->name), (int) $left->getKey()]
-                <=> [$rightPriority, strtolower($right->name), (int) $right->getKey()];
-        })->values();
+        return array_values(array_intersect(self::WORKSPACE_ACCESS[$primaryRole], $assignedNames));
+    }
+
+    /** @return Collection<int, Role> */
+    private function authorizedWorkspaceRoles(User $user): Collection
+    {
+        $roles = $this->assignedRoles($user);
+        $eligibleNames = $this->eligibleWorkspaceNames($roles);
+
+        return $roles->filter(fn (Role $role): bool => in_array($role->name, $eligibleNames, true))
+            ->sortBy(fn (Role $role): int => array_search($role->name, $eligibleNames, true))
+            ->values();
     }
 
     /** @return Collection<int, Role> */

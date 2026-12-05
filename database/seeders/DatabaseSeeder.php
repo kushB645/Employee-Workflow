@@ -341,6 +341,10 @@ class DatabaseSeeder extends Seeder
             }
         }
 
+        foreach (['Employee', 'Team Leader', 'Manager', 'HR'] as $roleName) {
+            $roles[$roleName]->revokePermissionTo('organization.offices.geofence.manage');
+        }
+
         if (Schema::hasTable('expense_categories')) {
             $now = CarbonImmutable::now('UTC');
             foreach ([

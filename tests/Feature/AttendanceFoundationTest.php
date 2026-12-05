@@ -39,6 +39,7 @@ use App\Services\Employees\EmployeeOfficeAssignmentService;
 use App\Services\Employees\NotificationPublisher;
 use App\Services\Employees\OfficeGeofenceService;
 use App\Services\Employees\SystemAccessSessionService;
+use App\Services\Employees\WorkspaceContext;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
@@ -3752,7 +3753,8 @@ class AttendanceFoundationTest extends TestCase
     private function authenticateForApi(User $user): void
     {
         Auth::forgetGuards();
-        $role = $user->roles()->where('roles.guard_name', 'web')->firstOrFail();
+        $role = app(WorkspaceContext::class)->initialRole($user->roles()->where('roles.guard_name', 'web')->get());
+        $this->assertNotNull($role, 'An authenticated test user must have an authorized workspace.');
         $this->selectWorkspaceForTest($user, (string) $role->name);
         Sanctum::actingAs($user, [], 'web');
     }
@@ -3957,15 +3959,23 @@ class AttendanceFoundationTest extends TestCase
     /** @param list<string> $permissions */
     private function grantWorkspace(User $user, array $permissions): void
     {
-        $roleName = 'Attendance Test '.$this->suffix();
-        $role = Role::query()->create(['name' => $roleName, 'guard_name' => 'web']);
+        $roleName = match (true) {
+            in_array('organization.employee-offices.manage', $permissions, true) => 'HR',
+            in_array('attendance.history.view.team', $permissions, true) => 'Team Leader',
+            in_array('attendance.history.view.department', $permissions, true) => 'Manager',
+            in_array('wfh.requests.decide', $permissions, true),
+            in_array('attendance.corrections.review.all', $permissions, true),
+            in_array('overtime.requests.review.direct', $permissions, true) => 'Manager',
+            default => 'Employee',
+        };
+        $role = Role::query()->firstOrCreate(['name' => $roleName, 'guard_name' => 'web']);
         $records = collect($permissions)->map(fn (string $name) => Permission::query()->firstOrCreate([
             'name' => $name,
             'guard_name' => 'web',
         ]));
         $role->givePermissionTo($records);
         $user->assignRole($role);
-        $this->selectWorkspaceForTest($user, $roleName);
+        $this->selectWorkspaceForTest($user, $role->name);
     }
 
     private function code(string $prefix): string

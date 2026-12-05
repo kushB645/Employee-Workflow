@@ -111,7 +111,12 @@ export const notificationRuleApi = {
 
 export const officeGeofenceApi = {
   offices: '/api/v1/organization/offices?per_page=100',
+  create: '/api/v1/organization/offices',
   update: (officeId: string) => `/api/v1/organization/offices/${encodeURIComponent(officeId)}`,
+  employees: '/api/v1/employee-directory?status=active&per_page=100',
+  assignments: (employeeId: string) => `/api/v1/employees/${encodeURIComponent(employeeId)}/office-assignments?per_page=20`,
+  assign: (employeeId: string) => `/api/v1/employees/${encodeURIComponent(employeeId)}/office-assignments`,
+  cancelAssignment: (employeeId: string, assignmentId: string) => `/api/v1/employees/${encodeURIComponent(employeeId)}/office-assignments/${encodeURIComponent(assignmentId)}/cancel`,
 };
 
 export const shiftScheduleApi = {
@@ -544,15 +549,60 @@ function AdminNotificationRules() {
 
 function OfficeGeofenceManager() {
   const client = useQueryClient();
-  const query = useQuery({ queryKey: ['admin-office-geofences'], queryFn: () => api<PagePayload>(officeGeofenceApi.offices) });
+  const [officeSearch, setOfficeSearch] = useState('');
+  const query = useQuery({ queryKey: ['admin-office-geofences', officeSearch], queryFn: () => api<PagePayload>(`${officeGeofenceApi.offices}&q=${encodeURIComponent(officeSearch.trim())}`) });
   const offices = rows(query.data?.data);
   const [selectedId, setSelectedId] = useState('');
   const [fields, setFields] = useState({ latitude: '', longitude: '', geofence_radius_meters: '', status: 'active' });
   const [proof, setProof] = useState({ current_password: '', mfa_code: '', change_reason: '' });
+  const [newOffice, setNewOffice] = useState({ code: '', name: '', city: '', state: '', country_code: '', latitude: '', longitude: '', geofence_radius_meters: '', current_password: '', mfa_code: '', change_reason: '' });
+  const [employeeId, setEmployeeId] = useState('');
+  const [assignmentOfficeId, setAssignmentOfficeId] = useState('');
+  const [effectiveFrom, setEffectiveFrom] = useState('');
+  const [capturingLocation, setCapturingLocation] = useState(false);
   const [notice, setNotice] = useState('');
   const selected = offices.find((office) => String(office.id) === selectedId);
   const coordinateCount = [fields.latitude, fields.longitude, fields.geofence_radius_meters].filter((value) => value.trim() !== '').length;
   const valuesValid = coordinateCount === 0 || coordinateCount === 3;
+  const employeeQuery = useQuery({ queryKey: ['admin-office-assignment-employees'], queryFn: () => api<PagePayload>(officeGeofenceApi.employees) });
+  const employees = rows(employeeQuery.data?.data);
+  const assignmentsQuery = useQuery({ queryKey: ['admin-office-assignments', employeeId], queryFn: () => api<PagePayload>(officeGeofenceApi.assignments(employeeId)), enabled: Boolean(employeeId) });
+  const assignmentRows = rows(assignmentsQuery.data?.data);
+  const refreshOffices = () => { void client.invalidateQueries({ queryKey: ['admin-office-geofences'] }); void client.invalidateQueries({ queryKey: ['role-panels'] }); };
+  const captureCurrentLocation = (target: 'new' | 'selected') => {
+    if (!navigator.geolocation) { setNotice('This browser does not provide office geolocation. Enter coordinates manually.'); return; }
+    setCapturingLocation(true);
+    navigator.geolocation.getCurrentPosition((position) => {
+      const coordinates = { latitude: position.coords.latitude.toFixed(7), longitude: position.coords.longitude.toFixed(7) };
+      if (target === 'new') setNewOffice((current) => ({ ...current, ...coordinates }));
+      else setFields((current) => ({ ...current, ...coordinates }));
+      setCapturingLocation(false); setNotice('Current browser coordinates captured. Verify the office pin before saving.');
+    }, (error) => {
+      setCapturingLocation(false);
+      setNotice(error.code === error.PERMISSION_DENIED ? 'Location permission was denied. Enter the office coordinates manually.' : 'Office coordinates could not be captured. Enter them manually.');
+    }, { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
+  };
+  const create = useMutation({
+    mutationFn: () => api<PagePayload>(officeGeofenceApi.create, { method: 'POST', body: JSON.stringify({
+      code: newOffice.code.trim(), name: newOffice.name.trim(), city: newOffice.city.trim() || null,
+      state: newOffice.state.trim() || null, country_code: newOffice.country_code.trim().toUpperCase(), status: 'active',
+      latitude: newOffice.latitude.trim() === '' ? null : Number(newOffice.latitude),
+      longitude: newOffice.longitude.trim() === '' ? null : Number(newOffice.longitude),
+      geofence_radius_meters: newOffice.geofence_radius_meters.trim() === '' ? null : Number(newOffice.geofence_radius_meters),
+      current_password: newOffice.current_password, mfa_code: newOffice.mfa_code || undefined,
+      change_reason: newOffice.change_reason.trim(),
+    }) }),
+    onSuccess: (response) => {
+      const office = response.data && typeof response.data === 'object' ? response.data as Row : null;
+      setNewOffice({ code: '', name: '', city: '', state: '', country_code: '', latitude: '', longitude: '', geofence_radius_meters: '', current_password: '', mfa_code: '', change_reason: '' });
+      if (office?.id !== undefined) {
+        selectOffice(office);
+        setOfficeSearch(String(office.code ?? ''));
+      }
+      setNotice('Office created. Geofence settings and change reason were verified and audited by the server.'); refreshOffices();
+    },
+    onError: (error) => setNotice(error instanceof ApiError ? error.message : 'Office could not be created.'),
+  });
   const save = useMutation({
     mutationFn: () => {
       if (!selected || !valuesValid) throw new Error('Choose an office and provide all three geofence values, or leave all three blank.');
@@ -567,8 +617,7 @@ function OfficeGeofenceManager() {
     onSuccess: () => {
       setProof({ current_password: '', mfa_code: '', change_reason: '' });
       setNotice('Office geofence change saved. The server recorded the reason and audit event.');
-      void client.invalidateQueries({ queryKey: ['admin-office-geofences'] });
-      void client.invalidateQueries({ queryKey: ['role-panels'] });
+      refreshOffices();
     },
     onError: (error) => setNotice(error instanceof ApiError ? error.message : error instanceof Error ? error.message : 'Geofence change was not saved.'),
   });
@@ -578,12 +627,58 @@ function OfficeGeofenceManager() {
     setProof({ current_password: '', mfa_code: '', change_reason: '' });
     setNotice('');
   }
+  const assignOffice = useMutation({
+    mutationFn: () => {
+      if (!employeeId || !assignmentOfficeId || !effectiveFrom) throw new Error('Choose an employee, office and effective start.');
+      const effectiveFromUtc = new Date(effectiveFrom).toISOString().replace(/\.\d{3}Z$/, '+00:00');
+      return api(officeGeofenceApi.assign(employeeId), { method: 'POST', body: JSON.stringify({ office_id: Number(assignmentOfficeId), effective_from_utc: effectiveFromUtc }) });
+    },
+    onSuccess: () => { setNotice('Effective-dated office assignment saved. Employee location checks resolve the server-side assignment.'); void client.invalidateQueries({ queryKey: ['admin-office-assignments', employeeId] }); void client.invalidateQueries({ queryKey: ['role-panels'] }); },
+    onError: (error) => setNotice(error instanceof ApiError ? error.message : error instanceof Error ? error.message : 'Office assignment was not saved.'),
+  });
+  const cancelAssignment = useMutation({
+    mutationFn: (assignmentId: string) => api(officeGeofenceApi.cancelAssignment(employeeId, assignmentId), { method: 'POST', body: JSON.stringify({}) }),
+    onSuccess: () => { setNotice('Future office assignment cancelled. Historical assignment records were retained.'); void client.invalidateQueries({ queryKey: ['admin-office-assignments', employeeId] }); },
+    onError: (error) => setNotice(error instanceof ApiError ? error.message : 'Assignment could not be cancelled.'),
+  });
+  const preview = (latitude: string, longitude: string, radius: string) => {
+    const valid = latitude.trim() !== '' && longitude.trim() !== '' && radius.trim() !== ''
+      && Number.isFinite(Number(latitude)) && Number(latitude) >= -90 && Number(latitude) <= 90
+      && Number.isFinite(Number(longitude)) && Number(longitude) >= -180 && Number(longitude) <= 180
+      && Number.isInteger(Number(radius)) && Number(radius) >= 1 && Number(radius) <= 5000;
+    return <div className="geofence-preview" aria-label="Geofence preview">
+      {valid ? <><svg viewBox="0 0 120 120" role="img" aria-label={`Circular geofence preview with ${radius} meter radius`}><circle cx="60" cy="60" r="48" className="geofence-preview-radius" /><circle cx="60" cy="60" r="5" className="geofence-preview-pin" /><path d="M60 12v12M60 96v12M12 60h12M96 60h12" className="geofence-preview-axis" /></svg>
+        <p><strong>{radius} m radius</strong><br />{Number(latitude).toFixed(6)}, {Number(longitude).toFixed(6)}</p></>
+        : <p>Enter valid coordinates and a radius to preview the configured circular boundary.</p>}
+      <small>Schematic radius preview; login distance is calculated by Laravel.</small>
+    </div>;
+  };
   return <section className="glass-card employee-data-card">
     <h2>Admin-only office geofencing</h2>
     <p>Coordinates, radius and office status require a fresh password, MFA when enabled, and an audited reason. The API rechecks Admin workspace and permission on every save.</p>
     {query.isPending && <p role="status">Loading authorized office records…</p>}
     {query.isError && <p role="alert" className="status error">Office settings are unavailable in this workspace.</p>}
     {query.isError && <button className="secondary-button" onClick={() => void query.refetch()}>Retry</button>}
+    <details className="role-lifecycle-row" open={offices.length === 0}>
+      <summary>Create an office location</summary>
+      <form className="employee-action-form" onSubmit={(event) => { event.preventDefault(); create.mutate(); }}>
+        <label>Office code<input required maxLength={32} pattern="[A-Za-z0-9][A-Za-z0-9._-]*" value={newOffice.code} onChange={(event) => setNewOffice({ ...newOffice, code: event.target.value })} /></label>
+        <label>Office name<input required maxLength={120} value={newOffice.name} onChange={(event) => setNewOffice({ ...newOffice, name: event.target.value })} /></label>
+        <label>City<input maxLength={120} value={newOffice.city} onChange={(event) => setNewOffice({ ...newOffice, city: event.target.value })} /></label>
+        <label>State<input maxLength={120} value={newOffice.state} onChange={(event) => setNewOffice({ ...newOffice, state: event.target.value })} /></label>
+        <label>Country code<input required minLength={2} maxLength={2} pattern="[A-Za-z]{2}" value={newOffice.country_code} onChange={(event) => setNewOffice({ ...newOffice, country_code: event.target.value.toUpperCase() })} /></label>
+        <button type="button" className="secondary-button" disabled={capturingLocation} onClick={() => captureCurrentLocation('new')}>{capturingLocation ? 'Capturing location…' : 'Capture current office coordinates'}</button>
+        <label>Latitude<input type="number" inputMode="decimal" step="any" min="-90" max="90" value={newOffice.latitude} onChange={(event) => setNewOffice({ ...newOffice, latitude: event.target.value })} /></label>
+        <label>Longitude<input type="number" inputMode="decimal" step="any" min="-180" max="180" value={newOffice.longitude} onChange={(event) => setNewOffice({ ...newOffice, longitude: event.target.value })} /></label>
+        <label>Permitted radius (meters)<input type="number" min="1" max="5000" step="1" value={newOffice.geofence_radius_meters} onChange={(event) => setNewOffice({ ...newOffice, geofence_radius_meters: event.target.value })} /></label>
+        {preview(newOffice.latitude, newOffice.longitude, newOffice.geofence_radius_meters)}
+        <label>Current password<input type="password" autoComplete="current-password" required value={newOffice.current_password} onChange={(event) => setNewOffice({ ...newOffice, current_password: event.target.value })} /></label>
+        <label>MFA code, if enabled<input inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={newOffice.mfa_code} onChange={(event) => setNewOffice({ ...newOffice, mfa_code: event.target.value.replace(/\D/g, '').slice(0, 6) })} /></label>
+        <label>Reason for change<textarea required minLength={10} maxLength={500} value={newOffice.change_reason} onChange={(event) => setNewOffice({ ...newOffice, change_reason: event.target.value })} /></label>
+        <button type="submit" disabled={create.isPending}>{create.isPending ? 'Creating…' : 'Create office and protected geofence'}</button>
+      </form>
+    </details>
+    <label className="employee-filter">Search office code or name<input type="search" maxLength={100} value={officeSearch} onChange={(event) => setOfficeSearch(event.target.value)} /></label>
     {offices.length > 0 && <div className="employee-actions" aria-label="Office records">{offices.map((office) => <button type="button" className="secondary-button" key={String(office.id)} aria-pressed={selectedId === String(office.id)} onClick={() => selectOffice(office)}>{String(office.name ?? office.code ?? `Office ${office.id}`)}</button>)}</div>}
     {selected && <form className="employee-action-form" onSubmit={(event) => { event.preventDefault(); save.mutate(); }}>
       <h3>Configure {String(selected.name ?? selected.code ?? 'office')}</h3>
@@ -591,14 +686,32 @@ function OfficeGeofenceManager() {
       <label>Latitude<input type="number" inputMode="decimal" step="any" min="-90" max="90" value={fields.latitude} onChange={(event) => setFields({ ...fields, latitude: event.target.value })} /></label>
       <label>Longitude<input type="number" inputMode="decimal" step="any" min="-180" max="180" value={fields.longitude} onChange={(event) => setFields({ ...fields, longitude: event.target.value })} /></label>
       <label>Permitted radius (meters)<input type="number" min="1" max="5000" step="1" value={fields.geofence_radius_meters} onChange={(event) => setFields({ ...fields, geofence_radius_meters: event.target.value })} /></label>
+      <button type="button" className="secondary-button" disabled={capturingLocation} onClick={() => captureCurrentLocation('selected')}>{capturingLocation ? 'Capturing location…' : 'Capture current office coordinates'}</button>
+      {preview(fields.latitude, fields.longitude, fields.geofence_radius_meters)}
       <label>Office status<select value={fields.status} onChange={(event) => setFields({ ...fields, status: event.target.value })}><option value="active">Active</option><option value="inactive">Inactive</option></select></label>
       <label>Current password<input type="password" autoComplete="current-password" value={proof.current_password} onChange={(event) => setProof({ ...proof, current_password: event.target.value })} required /></label>
       <label>MFA code, if enabled<input inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={proof.mfa_code} onChange={(event) => setProof({ ...proof, mfa_code: event.target.value.replace(/\D/g, '').slice(0, 6) })} /></label>
       <label>Reason for change<input minLength={10} maxLength={500} value={proof.change_reason} onChange={(event) => setProof({ ...proof, change_reason: event.target.value })} required /></label>
       <button type="submit" disabled={save.isPending || !valuesValid || proof.change_reason.trim().length < 10}>{save.isPending ? 'Saving…' : 'Save protected geofence settings'}</button>
     </form>}
+    <section className="role-lifecycle-row"><h3>Effective-dated employee office assignments</h3>
+      <p>Only active offices with a saved geofence can be assigned. Future assignments take effect at their server-validated UTC start time.</p>
+      {employeeQuery.isPending && <p role="status">Loading employees within Admin scope…</p>}
+      {employeeQuery.isError && <p role="alert" className="status error">Employee directory could not be loaded.</p>}
+      <form className="employee-action-form" onSubmit={(event) => { event.preventDefault(); assignOffice.mutate(); }}>
+        <label>Employee<select required value={employeeId} onChange={(event) => { setEmployeeId(event.target.value); setEffectiveFrom(''); }}><option value="">Select employee</option>{employees.map((employee) => <option key={String(employee.id)} value={String(employee.id)}>{String(employee.name ?? employee.employee_number ?? employee.id)} · {String(employee.employee_number ?? '')}</option>)}</select></label>
+        <label>Office<select required value={assignmentOfficeId} onChange={(event) => setAssignmentOfficeId(event.target.value)}><option value="">Select configured office</option>{offices.filter((office) => office.status === 'active' && office.latitude != null && office.longitude != null && office.geofence_radius_meters != null).map((office) => <option key={String(office.id)} value={String(office.id)}>{String(office.name ?? office.code ?? office.id)}</option>)}</select></label>
+        <label>Effective from (your local time)<input required type="datetime-local" value={effectiveFrom} onChange={(event) => setEffectiveFrom(event.target.value)} /></label>
+        <button type="submit" disabled={assignOffice.isPending || !employeeId || !assignmentOfficeId || !effectiveFrom}>{assignOffice.isPending ? 'Saving…' : 'Assign office'}</button>
+      </form>
+      {employeeId && <>{assignmentsQuery.isPending && <p role="status">Loading assignment history…</p>}{assignmentsQuery.isError && <p role="alert" className="status error">Office assignment history is unavailable.</p>}
+        {assignmentRows.map((assignment) => <div className="role-lifecycle-row" key={String(assignment.id)}><p>{String(offices.find((office) => String(office.id) === String(assignment.office_id))?.name ?? `Office ${assignment.office_id}`)} · {String(assignment.status)} · from {String(assignment.effective_from_utc)} · to {String(assignment.effective_to_utc ?? 'open')}</p>
+          {assignment.status === 'scheduled' && <button type="button" className="secondary-button" disabled={cancelAssignment.isPending} onClick={() => cancelAssignment.mutate(String(assignment.id))}>Cancel future assignment</button>}</div>)}
+      </>}
+    </section>
     {!query.isPending && !query.isError && offices.length === 0 && <p className="status">No office records are available.</p>}
-    {notice && <p role={save.isError ? 'alert' : 'status'} className={save.isError ? 'status error' : 'status'}>{notice}</p>}
+    {notice && <p role={save.isError || create.isError || assignOffice.isError || cancelAssignment.isError ? 'alert' : 'status'}
+      className={save.isError || create.isError || assignOffice.isError || cancelAssignment.isError ? 'status error' : 'status'}>{notice}</p>}
   </section>;
 }
 

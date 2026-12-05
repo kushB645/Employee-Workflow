@@ -13,6 +13,7 @@ use App\Models\WeeklyWorkSchedule;
 use App\Services\Shifts\WorkScheduleResolver;
 use App\Services\Shifts\WorkScheduleService;
 use Carbon\CarbonImmutable;
+use Database\Seeders\DatabaseSeeder;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -65,6 +66,7 @@ class ShiftScheduleFoundationTest extends TestCase
         $this->assertNotSame('eev_app', explode('@', $identity->account)[0]);
         $cipher = $this->connection->selectOne("SHOW SESSION STATUS LIKE 'Ssl_cipher'");
         $this->assertNotEmpty($cipher->Value ?? null);
+        $this->seed(DatabaseSeeder::class);
         foreach (['shifts', 'weekly_work_schedules', 'weekly_work_schedule_days', 'employee_shift_assignments'] as $table) {
             $this->assertTrue(Schema::connection('shift_test')->hasTable($table), "Missing isolated test table {$table}.");
         }
@@ -280,13 +282,11 @@ class ShiftScheduleFoundationTest extends TestCase
 
         $limitedWorkspace = Role::query()->create(['name' => 'Limited schedule workspace '.bin2hex(random_bytes(3)), 'guard_name' => 'web']);
         $this->created['roles'][] = $limitedWorkspace->id;
-        $admin->assignRole($limitedWorkspace);
-        $this->withSession(['auth.active_workspace_role_id' => ['user_id' => (int) $admin->id, 'role_id' => (int) $limitedWorkspace->id]]);
-        $this->authenticateForApi($admin, $limitedWorkspace->name);
-        $this->getJson('/api/v1/shifts')->assertForbidden();
-
         $reader = $this->createAuthorizedUser([]);
+        $reader->assignRole($limitedWorkspace);
+        $limitedWorkspace->givePermissionTo(Permission::findByName('schedules.manage.all', 'web'));
         $this->authenticateForApi($reader, $reader->roles()->firstOrFail()->name);
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => $limitedWorkspace->id])->assertNotFound();
         $this->getJson('/api/v1/shifts')->assertForbidden();
         Auth::forgetGuards();
         $this->getJson('/api/v1/shifts')->assertUnauthorized();
@@ -697,17 +697,14 @@ class ShiftScheduleFoundationTest extends TestCase
         $user->must_change_password = false;
         $user->password_changed_at ??= CarbonImmutable::now('UTC');
         $user->save();
-        $role = Role::query()->create(['name' => 'Schedule role '.bin2hex(random_bytes(4)), 'guard_name' => 'web']);
-        $this->created['roles'][] = $role->id;
-        foreach ($permissions as $name) {
-            $permission = Permission::query()->firstOrCreate(['name' => $name, 'guard_name' => 'web']);
-            if ($permission->wasRecentlyCreated) {
-                $this->created['permissions'][] = $permission->id;
-            }
-            $role->givePermissionTo($permission);
-        }
+        $roleName = in_array('schedules.manage.all', $permissions, true)
+            ? 'Admin'
+            : (in_array('schedules.manage.team', $permissions, true)
+                ? 'Team Leader'
+                : (in_array('schedules.manage.department', $permissions, true) ? 'Manager' : 'Employee'));
+        $role = Role::findByName($roleName, 'web');
         $user->assignRole($role);
-        $this->selectWorkspaceForTest($user, $role->name);
+        $this->selectWorkspaceForTest($user, $roleName);
 
         return $user->fresh();
     }

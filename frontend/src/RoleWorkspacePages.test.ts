@@ -54,7 +54,9 @@ describe('role workspace API contracts', () => {
 
   it('keeps geofence configuration on the existing organization office endpoint', () => {
     expect(officeGeofenceApi.offices).toBe('/api/v1/organization/offices?per_page=100');
+      expect(officeGeofenceApi.create).toBe('/api/v1/organization/offices');
     expect(officeGeofenceApi.update('12')).toBe('/api/v1/organization/offices/12');
+      expect(officeGeofenceApi.assign('21')).toBe('/api/v1/employees/21/office-assignments');
     expect(roleWorkspacePanels('Admin', '/offices')).toEqual([
       { title: 'Offices', endpoint: '/api/v1/organization/offices?per_page=50' },
     ]);

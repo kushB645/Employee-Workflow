@@ -10,6 +10,7 @@ use App\Models\Team;
 use App\Models\User;
 use App\Services\Employees\EmployeeScopedAuthorization;
 use App\Services\Employees\OrganizationCatalogService;
+use App\Services\Employees\WorkspaceContext;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -39,6 +40,11 @@ class OrganizationCatalogController extends Controller
             'offices' => ['id', 'code', 'name', 'city', 'state', 'country_code', 'status', 'created_at', 'updated_at'],
             'teams' => ['id', 'department_id', 'office_id', 'code', 'name', 'status', 'created_at', 'updated_at'],
         };
+        if ($resource === 'offices'
+            && app(WorkspaceContext::class)->activeRoleName($actor) === 'Admin'
+            && app(EmployeeScopedAuthorization::class)->hasPermission($actor, 'organization.offices.geofence.manage')) {
+            array_splice($columns, 6, 0, ['latitude', 'longitude', 'geofence_radius_meters']);
+        }
         $query = $modelClass::query()->select($columns)->orderBy('id');
 
         if (isset($filters['status'])) {
@@ -85,7 +91,7 @@ class OrganizationCatalogController extends Controller
         $data = $this->validatedAttributes($request, $resource, true);
         $record = $catalog->create($resource, $data, $actor);
 
-        return response()->json(['data' => $this->serialize($resource, $record)], 201);
+        return response()->json(['data' => $this->serialize($resource, $record, $actor)], 201);
     }
 
     public function update(Request $request, string $id, string $resource, OrganizationCatalogService $catalog): JsonResponse
@@ -98,7 +104,7 @@ class OrganizationCatalogController extends Controller
         $data = $this->validatedAttributes($request, $resource, false, $id, $existing);
         $record = $catalog->update($resource, $id, $data, $actor);
 
-        return response()->json(['data' => $this->serialize($resource, $record)]);
+        return response()->json(['data' => $this->serialize($resource, $record, $actor)]);
     }
 
     public function archive(Request $request, string $id, string $resource, OrganizationCatalogService $catalog): JsonResponse
@@ -187,7 +193,7 @@ class OrganizationCatalogController extends Controller
     }
 
     /** @return array<string, mixed> */
-    private function serialize(string $resource, Model $record): array
+    private function serialize(string $resource, Model $record, User $actor): array
     {
         $columns = match ($resource) {
             'departments' => ['id', 'code', 'name', 'status', 'created_at', 'updated_at'],
@@ -196,6 +202,13 @@ class OrganizationCatalogController extends Controller
             'teams' => ['id', 'department_id', 'office_id', 'code', 'name', 'status', 'created_at', 'updated_at'],
         };
 
-        return $record->only($columns);
+        $values = $record->only($columns);
+        if ($resource === 'offices'
+            && (app(WorkspaceContext::class)->activeRoleName($actor) !== 'Admin'
+                || ! app(EmployeeScopedAuthorization::class)->hasPermission($actor, 'organization.offices.geofence.manage'))) {
+            unset($values['latitude'], $values['longitude'], $values['geofence_radius_meters']);
+        }
+
+        return $values;
     }
 }

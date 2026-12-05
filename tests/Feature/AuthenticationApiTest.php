@@ -20,6 +20,7 @@ use Illuminate\Http\Request as HttpRequest;
 use Illuminate\Session\ArraySessionHandler;
 use Illuminate\Session\Store;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -320,25 +321,39 @@ class AuthenticationApiTest extends TestCase
 
     public function test_each_supported_role_can_authenticate_when_the_account_is_eligible(): void
     {
-        $roles = ['Admin', 'HR', 'Manager', 'Team Leader', 'Employee'];
-        [$user, $password] = $this->createActiveEmployee();
+        $this->seed(DatabaseSeeder::class);
+        $roleMatrix = [
+            'Admin' => ['Admin'],
+            'HR' => ['HR'],
+            'Manager' => ['Manager', 'Team Leader', 'Employee'],
+            'Team Leader' => ['Team Leader', 'Employee'],
+            'Employee' => ['Employee'],
+        ];
 
-        foreach ($roles as $name) {
-            $user->assignRole(Role::query()->create([
-                'name' => $name,
-                'guard_name' => 'web',
-            ]));
+        foreach ($roleMatrix as $initialWorkspace => $assignedWorkspaces) {
+            [$user, $password] = $this->createActiveEmployee(strtolower(str_replace(' ', '-', $initialWorkspace)).'-eligible@example.test');
+            $user->assignRole(...array_map(static fn (string $name): Role => Role::findByName($name, 'web'), $assignedWorkspaces));
+            $office = $user->employee->office;
+
+            $this->postJson('/login', [
+                'email' => $user->email,
+                'password' => $password,
+                'location' => [
+                    'latitude' => (float) $office->latitude,
+                    'longitude' => (float) $office->longitude,
+                    'accuracy_meters' => 10,
+                    'captured_at' => now('UTC')->toIso8601String(),
+                ],
+            ])->assertOk();
+
+            $profile = $this->getJson('/api/v1/me')->assertOk();
+            $this->assertSame($initialWorkspace, $profile->json('data.active_workspace.name'));
+            $expectedWorkspaces = $assignedWorkspaces;
+            sort($expectedWorkspaces);
+            $this->assertSame($expectedWorkspaces, $profile->json('data.roles'));
+            $this->postJson('/logout')->assertOk();
+            Auth::forgetGuards();
         }
-
-        $this->postJson('/login', ['email' => $user->email, 'password' => $password])
-            ->assertOk();
-
-        $profile = $this->getJson('/api/v1/me')->assertOk();
-
-        $actualRoles = $profile->json('data.roles');
-        sort($roles);
-        sort($actualRoles);
-        $this->assertSame($roles, $actualRoles);
     }
 
     public function test_workspace_switching_uses_only_assigned_roles_and_active_role_permissions(): void
@@ -361,9 +376,9 @@ class AuthenticationApiTest extends TestCase
 
         $this->getJson('/api/v1/me/workspaces')
             ->assertOk()
-            ->assertJsonPath('data.active_workspace.name', 'Employee')
+            ->assertJsonPath('data.active_workspace.name', 'Manager')
             ->assertJsonCount(3, 'data.workspaces');
-        $this->getJson('/api/v1/reporting/wfh-requests')->assertForbidden();
+        $this->getJson('/api/v1/reporting/wfh-requests')->assertOk();
 
         $managerWorkspace = $this->putJson('/api/v1/me/workspace', ['workspace_id' => $managerRole->id])
             ->assertOk()
@@ -381,6 +396,9 @@ class AuthenticationApiTest extends TestCase
             ->assertJsonPath('data.active_workspace.name', 'Employee');
         $this->getJson('/api/v1/reporting/wfh-requests')->assertForbidden();
 
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => $managerRole->id])
+            ->assertOk()->assertJsonPath('data.active_workspace.name', 'Manager');
+
         $this->putJson('/api/v1/me/workspace', ['workspace_id' => 999999])->assertNotFound();
         $this->putJson('/api/v1/me/workspace', ['workspace_id' => 'invalid'])->assertUnprocessable();
         $assignmentsAfter = DB::table('model_has_roles')
@@ -390,7 +408,86 @@ class AuthenticationApiTest extends TestCase
             ->pluck('role_id')
             ->all();
         $this->assertSame($assignmentsBefore, $assignmentsAfter);
-        $this->getJson('/api/v1/me')->assertJsonPath('data.active_workspace.name', 'Employee');
+        $this->getJson('/api/v1/me')->assertJsonPath('data.active_workspace.name', 'Manager');
+    }
+
+    public function test_admin_workspace_is_exclusive_even_when_employee_role_is_also_assigned(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        $employeeRole = Role::findByName('Employee', 'web');
+        $adminRole = Role::findByName('Admin', 'web');
+        [$user, $password] = $this->createActiveEmployee('workspace-admin@example.test');
+        $user->assignRole($adminRole, $employeeRole);
+
+        $this->postJson('/login', ['email' => $user->email, 'password' => $password])->assertOk();
+        $this->getJson('/api/v1/me/workspaces')->assertOk()->assertJsonCount(1, 'data.workspaces')
+            ->assertJsonPath('data.active_workspace.name', 'Admin');
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => $employeeRole->id])->assertNotFound();
+    }
+
+    public function test_hr_workspace_is_exclusive_even_when_employee_role_is_also_assigned(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        $employeeRole = Role::findByName('Employee', 'web');
+        $hrRole = Role::findByName('HR', 'web');
+        [$user, $password] = $this->createActiveEmployee('workspace-hr@example.test');
+        $user->assignRole($hrRole, $employeeRole);
+
+        $this->postJson('/login', ['email' => $user->email, 'password' => $password])->assertOk();
+        $this->getJson('/api/v1/me/workspaces')->assertOk()->assertJsonCount(1, 'data.workspaces')
+            ->assertJsonPath('data.active_workspace.name', 'HR');
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => $employeeRole->id])->assertNotFound();
+    }
+
+    public function test_employee_workspace_cannot_be_escalated_by_submitting_a_manager_role_id(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        [$user, $password] = $this->createActiveEmployee('workspace-employee@example.test');
+        $managerRole = Role::findByName('Manager', 'web');
+        $employeeRole = Role::findByName('Employee', 'web');
+        $user->assignRole($employeeRole);
+
+        $this->postJson('/login', ['email' => $user->email, 'password' => $password])->assertOk();
+        $this->getJson('/api/v1/me/workspaces')->assertOk()->assertJsonCount(1, 'data.workspaces')
+            ->assertJsonPath('data.active_workspace.name', 'Employee');
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => $managerRole->id])->assertNotFound();
+    }
+
+    public function test_team_leader_can_switch_only_between_explicit_team_leader_and_employee_roles(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        [$user, $password] = $this->createActiveEmployee('workspace-team-leader@example.test');
+        $teamLeaderRole = Role::findByName('Team Leader', 'web');
+        $employeeRole = Role::findByName('Employee', 'web');
+        $managerRole = Role::findByName('Manager', 'web');
+        $user->assignRole($teamLeaderRole, $employeeRole);
+
+        $this->postJson('/login', ['email' => $user->email, 'password' => $password])->assertOk();
+        $this->withHeaders(['Origin' => 'http://localhost:5173', 'Referer' => 'http://localhost:5173/']);
+        $this->getJson('/api/v1/me/workspaces')->assertOk()->assertJsonCount(2, 'data.workspaces')
+            ->assertJsonPath('data.active_workspace.name', 'Team Leader');
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => $employeeRole->id])
+            ->assertOk()->assertJsonPath('data.active_workspace.name', 'Employee');
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => $managerRole->id])->assertNotFound();
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => $teamLeaderRole->id])
+            ->assertOk()->assertJsonPath('data.active_workspace.name', 'Team Leader');
+    }
+
+    public function test_onboarding_candidate_cannot_switch_workspace_before_review_approval(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        [$user, $password] = $this->createActiveEmployee('workspace-candidate@example.test');
+        $managerRole = Role::findByName('Manager', 'web');
+        $user->assignRole($managerRole);
+        DB::table('employee_onboarding_records')->insert([
+            'employee_id' => $user->employee->id, 'status' => 'draft', 'submission_version' => 1,
+        ]);
+
+        $this->postJson('/login', ['email' => $user->email, 'password' => $password])->assertOk();
+        $this->withHeaders(['Origin' => 'http://localhost:5173', 'Referer' => 'http://localhost:5173/']);
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => $managerRole->id])->assertForbidden();
+        $this->getJson('/api/v1/notifications/counts')->assertForbidden()->assertJsonPath('code', 'onboarding_required');
+        $this->getJson('/api/v1/onboarding')->assertOk();
     }
 
     public function test_revoked_active_workspace_is_not_silently_replaced(): void
@@ -436,7 +533,10 @@ class AuthenticationApiTest extends TestCase
         $context->initialize($secondRequest, $user);
 
         $this->assertSame('Manager', $context->activeWorkspace($firstRequest, $user)['name']);
-        $this->assertSame('Employee', $context->activeWorkspace($secondRequest, $user)['name']);
+        $this->assertSame('Manager', $context->activeWorkspace($secondRequest, $user)['name']);
+        $context->switch($firstRequest, $user, (int) $employeeRole->id);
+        $this->assertSame('Employee', $context->activeWorkspace($firstRequest, $user)['name']);
+        $this->assertSame('Manager', $context->activeWorkspace($secondRequest, $user)['name']);
     }
 
     public function test_workspace_switching_requires_authenticated_mfa_complete_session_and_csrf(): void
@@ -1445,6 +1545,7 @@ class AuthenticationApiTest extends TestCase
             $table->unsignedBigInteger('employee_id');
             $table->unsignedInteger('submission_version')->default(1);
             $table->string('status')->default('draft');
+            $table->text('review_notes')->nullable();
         });
         Schema::create('employees', function (Blueprint $table): void {
             $table->id();

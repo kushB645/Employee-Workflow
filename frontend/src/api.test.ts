@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { activateInvitation, ApiError, api, currentUser, resetPassword, safeDesktopLaunchUrl, safeDesktopShutdownUrl, signIn, switchWorkspace, verifyMfa } from './api';
+import { activateInvitation, ApiError, api, createDesktopEnrollment, currentUser, resetPassword, safeDesktopDownloadUrl, safeDesktopLaunchUrl, safeDesktopPairUrl, safeDesktopShutdownUrl, signIn, switchWorkspace, verifyMfa } from './api';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -88,5 +88,25 @@ describe('central API client', () => {
     expect(safeDesktopLaunchUrl(`eevworkforce://session/start?handoff=${'a'.repeat(64)}&next=https://attacker.invalid`)).toBeNull();
     expect(safeDesktopShutdownUrl(`eevworkforce://session/end?session_ref=${'b'.repeat(64)}`)).toContain('eevworkforce://session/end?session_ref=');
     expect(safeDesktopShutdownUrl(`eevworkforce://session/start?handoff=${'b'.repeat(64)}`)).toBeNull();
+    const uuid = '2f01ed5d-83b0-4d97-9ecf-60afcc6be6da';
+    expect(safeDesktopPairUrl(`eevworkforce://device/pair?pairing_code=${'c'.repeat(64)}&client_device_uuid=${uuid}`)).toContain('eevworkforce://device/pair?');
+    expect(safeDesktopPairUrl(`eevworkforce://device/pair?pairing_code=${'c'.repeat(64)}&client_device_uuid=${uuid}&extra=1`)).toBeNull();
+    expect(safeDesktopDownloadUrl('http://downloads.example.com/EEV-Workforce-Setup.exe')).toBeNull();
+    expect(safeDesktopDownloadUrl('https://downloads.example.com/EEV-Workforce-Setup.exe')).toContain('https://downloads.example.com/');
+  });
+
+  it('creates one-time desktop enrollment through the authenticated existing API', async () => {
+    vi.stubGlobal('document', { cookie: 'XSRF-TOKEN=csrf-value' });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ data: {
+      device_id: 19, pairing_code: 'a'.repeat(64), expires_at_utc: '2026-12-04T10:05:00.000000Z',
+    } }) });
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await createDesktopEnrollment('2f01ed5d-83b0-4d97-9ecf-60afcc6be6da');
+    expect(result.device_id).toBe(19);
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/desktop/enrollments', expect.objectContaining({
+      method: 'POST', credentials: 'same-origin',
+      headers: expect.objectContaining({ 'X-XSRF-TOKEN': 'csrf-value' }),
+    }));
+    expect(fetchMock.mock.calls[0][1].body).not.toContain('access_token');
   });
 });

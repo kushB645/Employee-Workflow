@@ -25,6 +25,7 @@ use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Laravel\Sanctum\TransientToken;
 use PDO;
+use Spatie\Permission\Models\Role;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Symfony\Component\HttpKernel\Exception\ServiceUnavailableHttpException;
 use Symfony\Component\Process\Process;
@@ -360,7 +361,7 @@ class EmployeeDocumentStorageTest extends TestCase
         $this->assertContains($response->status(), [403, 404]);
         $hr->user->assignRole('Employee');
         $this->authenticate($hr, 'Employee');
-        $this->uploadEmployment($employee, $history->id, 'wrong workspace', $id)->assertForbidden();
+        $this->uploadEmployment($employee, $history->id, 'wrong workspace', $id)->assertStatus(409);
         $this->assertSame(1, $employee->documents()->count());
     }
 
@@ -520,8 +521,11 @@ class EmployeeDocumentStorageTest extends TestCase
         $hr = $this->owner('HR');
         $this->assertTrue(Gate::forUser($hr->user)->allows('upload', [EmployeeDocument::class, $employee]));
         $hr->user->assignRole('Employee');
-        $this->selectWorkspaceForTest($hr->user, 'Employee');
-        $this->assertFalse(Gate::forUser($hr->user)->allows('upload', [EmployeeDocument::class, $employee]));
+        $this->authenticate($hr, 'HR');
+        $this->getJson('/api/v1/me/workspaces')->assertOk()->assertJsonCount(1, 'data.workspaces')
+            ->assertJsonPath('data.active_workspace.name', 'HR');
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => Role::findByName('Employee', 'web')->id])->assertNotFound();
+        $this->assertTrue(Gate::forUser($hr->user)->allows('upload', [EmployeeDocument::class, $employee]));
         $role = $hr->user->roles()->where('name', 'HR')->first();
         $role->revokePermissionTo('employees.documents.upload.all');
         $this->selectWorkspaceForTest($hr->user, 'HR');

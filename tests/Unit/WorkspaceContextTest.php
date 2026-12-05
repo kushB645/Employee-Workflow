@@ -12,7 +12,7 @@ use Tests\TestCase;
 
 class WorkspaceContextTest extends TestCase
 {
-    public function test_initial_workspace_uses_the_configured_least_privilege_order(): void
+    public function test_initial_workspace_preserves_the_accounts_primary_workspace(): void
     {
         $roles = new Collection([
             $this->role(12, 'Admin'),
@@ -21,7 +21,7 @@ class WorkspaceContextTest extends TestCase
             $this->role(13, 'Team Leader'),
         ]);
 
-        $this->assertSame($roles[2], app(WorkspaceContext::class)->initialRole($roles));
+        $this->assertSame($roles[0], app(WorkspaceContext::class)->initialRole($roles));
     }
 
     public function test_initial_workspace_never_selects_an_unassigned_role(): void
@@ -31,7 +31,7 @@ class WorkspaceContextTest extends TestCase
             $this->role(22, 'Admin'),
         ]);
 
-        $this->assertSame($roles[0], app(WorkspaceContext::class)->initialRole($roles));
+        $this->assertSame($roles[1], app(WorkspaceContext::class)->initialRole($roles));
     }
 
     #[DataProvider('invalidWorkspaceIds')]

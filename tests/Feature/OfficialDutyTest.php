@@ -146,7 +146,7 @@ class OfficialDutyTest extends TestCase
             ->orderBy('event_number')->pluck('event_type')->all());
     }
 
-    public function test_field_access_requires_fresh_location_and_ends_on_revocation(): void
+    public function test_field_duty_approval_does_not_bypass_office_geofence_at_login(): void
     {
         [$user, $employee] = $this->employee('Employee');
         [$manager, $managerEmployee] = $this->employee('Manager');
@@ -191,14 +191,13 @@ class OfficialDutyTest extends TestCase
         $this->postJson('/login', ['email' => $user->email, 'password' => 'DutyTestPassword!123',
             'location' => ['latitude' => 19.076, 'longitude' => 72.8777, 'accuracy_meters' => 20.0,
                 'captured_at' => CarbonImmutable::now('UTC')->toIso8601String()],
-        ])->assertOk();
-        self::assertSame($request->id, session('auth.field_duty_id'));
-        $this->getJson('/api/v1/me')->assertOk();
+        ])->assertUnprocessable()->assertJsonPath('code', 'location_invalid');
+        self::assertGuest('web');
+        self::assertNull(session('auth.field_duty_id'));
 
         $this->selectWorkspaceForTest($manager, 'Manager');
         $service->revoke($manager, $request->id, 'Assignment withdrawn');
         self::assertNull(app(OfficialDutyEligibilityResolver::class)->approvedFieldAccessId($employee, CarbonImmutable::now('UTC')));
-        $this->getJson('/api/v1/me')->assertUnauthorized();
     }
 
     public function test_api_rejects_client_identity_and_unrelated_review(): void

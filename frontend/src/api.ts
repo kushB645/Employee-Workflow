@@ -23,6 +23,19 @@ export type DesktopHandoff = {
   devices?: Array<{ id: number; name: string }>;
 };
 
+export type DesktopEnrollment = {
+  device_id: number;
+  pairing_code: string;
+  expires_at_utc: string;
+};
+
+export type DesktopDevice = {
+  id: number;
+  client_device_uuid: string;
+  device_name: string;
+  status: string;
+};
+
 export type AuthenticationResponse = {
   message: string;
   code?: string;
@@ -139,6 +152,46 @@ export async function issueDesktopHandoff(deviceId?: number): Promise<DesktopHan
   return (await api<{ data: DesktopHandoff }>('/api/v1/desktop/session-handoffs', {
     method: 'POST', body: JSON.stringify(deviceId ? { device_id: deviceId } : {}),
   })).data;
+}
+
+export async function createDesktopEnrollment(clientDeviceUuid: string): Promise<DesktopEnrollment> {
+  return (await api<{ data: DesktopEnrollment }>('/api/v1/desktop/enrollments', {
+    method: 'POST',
+    body: JSON.stringify({
+      client_device_uuid: clientDeviceUuid,
+      device_name: 'EEV Workforce Windows Desktop',
+      platform: 'windows',
+      app_version: '0.1.0',
+    }),
+  })).data;
+}
+
+export async function ownDesktopDevices(): Promise<DesktopDevice[]> {
+  return (await api<{ data: DesktopDevice[] }>('/api/v1/desktop/devices')).data;
+}
+
+export function safeDesktopPairUrl(value: string | undefined): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    const entries = [...url.searchParams.entries()];
+    const uuid = entries.find(([key]) => key === 'client_device_uuid')?.[1] ?? '';
+    const pairingCode = entries.find(([key]) => key === 'pairing_code')?.[1] ?? '';
+    if (url.protocol !== 'eevworkforce:' || url.hostname !== 'device' || url.pathname !== '/pair'
+      || url.username || url.password || url.port || url.hash || entries.length !== 2
+      || !/^[a-f0-9]{64}$/i.test(pairingCode)
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(uuid)) return null;
+    return url.toString();
+  } catch { return null; }
+}
+
+export function safeDesktopDownloadUrl(value: string | undefined): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.hash) return null;
+    return url.toString();
+  } catch { return null; }
 }
 
 export function safeDesktopLaunchUrl(value: string | undefined): string | null {

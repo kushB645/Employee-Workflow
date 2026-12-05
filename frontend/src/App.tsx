@@ -2,8 +2,8 @@ import { lazy, Suspense, useEffect, useMemo, useState, type CSSProperties, type 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, NavLink, Route, Routes, useNavigate } from 'react-router-dom';
 import {
-  activateInvitation, ApiError, api, currentUser, issueDesktopHandoff, logout, onboardingStatus,
-  requestPasswordReset, resetPassword, safeDesktopLaunchUrl, safeDesktopShutdownUrl, signIn,
+  activateInvitation, ApiError, api, createDesktopEnrollment, currentUser, issueDesktopHandoff, logout, onboardingStatus,
+  ownDesktopDevices, requestPasswordReset, resetPassword, safeDesktopDownloadUrl, safeDesktopLaunchUrl, safeDesktopPairUrl, safeDesktopShutdownUrl, signIn,
   switchWorkspace, verifyMfa, type AuthenticationResponse, type CurrentUser, type DesktopHandoff,
 } from './api';
 import { captureLoginLocation, LocationCaptureError } from './auth';
@@ -15,7 +15,7 @@ const RoleWorkspaceDashboard = lazy(() => import('./RoleWorkspacePages').then((m
 const RoleWorkspacePage = lazy(() => import('./RoleWorkspacePages').then((module) => ({ default: module.RoleWorkspacePage })));
 import { onboardingDashboardAllowed } from './onboarding';
 import { backgrounds, defaultTheme, glass, loadTheme, saveTheme, type ThemeChoice } from './theme';
-import { roleFromWorkspace, type Role } from './workspace';
+import { canSwitchWorkspace, roleFromWorkspace, type Role } from './workspace';
 
 type NavItem = { label: string; path: string; icon: string; endpoint?: string };
 
@@ -260,36 +260,100 @@ function PasswordRecovery({ reset = false }: { reset?: boolean }) {
 }
 
 function PublicAuthentication({ onAuthenticated, expiredMessage, shutdownUrl }: { onAuthenticated: (response: AuthenticationResponse) => Promise<void>; expiredMessage?: string; shutdownUrl?: string | null }) {
-  return <Routes>
+  const desktopDownloadUrl = safeDesktopDownloadUrl(import.meta.env.VITE_EEV_DESKTOP_DOWNLOAD_URL);
+  return <><div className="public-desktop-download">{desktopDownloadUrl
+    ? <a href={desktopDownloadUrl} target="_blank" rel="noopener noreferrer">Download EEV Workforce for Windows</a>
+    : <small>Desktop installer download is not configured by your organization.</small>}</div><Routes>
     <Route path="/activate-invitation" element={<InvitationActivation />} />
     <Route path="/forgot-password" element={<PasswordRecovery />} />
     <Route path="/reset-password" element={<PasswordRecovery reset />} />
     <Route path="*" element={<Login onSuccess={onAuthenticated} expiredMessage={expiredMessage} shutdownUrl={shutdownUrl ?? undefined} />} />
-  </Routes>;
+  </Routes></>;
 }
 
 function WorkspaceSelection({ user, onSelect, busy }: { user: CurrentUser; onSelect: (workspaceId: number) => void; busy: boolean }) {
   const [workspaceId, setWorkspaceId] = useState(String(user.workspaces[0]?.id ?? ''));
   return <AuthPanel title="Choose a workspace" description="Only roles returned by the server are available for this account.">
     {user.workspaces.length === 0 ? <p className="form-error" role="alert">No authorized workspace is available. Contact an administrator.</p> : <>
-      <label htmlFor="workspace-choice">Workspace</label><select id="workspace-choice" value={workspaceId} onChange={(event) => setWorkspaceId(event.target.value)}>
-        {user.workspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
-      </select><button className="primary-button" disabled={busy || !workspaceId} onClick={() => onSelect(Number(workspaceId))}>{busy ? 'Switching…' : 'Continue'}</button>
+      {user.workspaces.length === 1 ? <p>Continue to your assigned {user.workspaces[0].name} workspace.</p> : <>
+        <label htmlFor="workspace-choice">Workspace</label><select id="workspace-choice" value={workspaceId} onChange={(event) => setWorkspaceId(event.target.value)}>
+          {user.workspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
+        </select>
+      </>}<button className="primary-button" disabled={busy || !workspaceId} onClick={() => onSelect(Number(workspaceId))}>{busy ? 'Continuing…' : 'Continue'}</button>
     </>}
   </AuthPanel>;
 }
 
-function DesktopHandoffNotice({ handoff, onRefresh, refreshing }: { handoff: DesktopHandoff | null; onRefresh: (deviceId?: number) => void; refreshing: boolean }) {
+function DesktopHandoffNotice({ handoff, onRefresh, onHandoffReady, refreshing, canPair }: { handoff: DesktopHandoff | null; onRefresh: (deviceId?: number) => void; onHandoffReady: (handoff: DesktopHandoff) => void; refreshing: boolean; canPair: boolean }) {
   const [deviceId, setDeviceId] = useState('');
+  const [enrollment, setEnrollment] = useState<{ clientDeviceUuid: string; expiresAt: number; launchUrl: string } | null>(null);
+  const [pairingMessage, setPairingMessage] = useState('');
+  const [pairingError, setPairingError] = useState('');
+  const [creatingEnrollment, setCreatingEnrollment] = useState(false);
+  const desktopDownloadUrl = safeDesktopDownloadUrl(import.meta.env.VITE_EEV_DESKTOP_DOWNLOAD_URL);
+
+  useEffect(() => {
+    if (!enrollment) return;
+    let active = true;
+    let timer = 0;
+    const checkEnrollment = async () => {
+      if (!active) return;
+      if (Date.now() >= enrollment.expiresAt) {
+        setEnrollment(null);
+        setPairingMessage('Pairing expired. Start again to create a fresh one-time enrollment.');
+        return;
+      }
+      try {
+        const devices = await ownDesktopDevices();
+        const pairedDevice = devices.find((device) => device.client_device_uuid === enrollment.clientDeviceUuid && device.status === 'active');
+        if (pairedDevice) {
+          setEnrollment(null);
+          setPairingMessage('Desktop paired. Preparing a one-time session handoff…');
+          try { onHandoffReady(await issueDesktopHandoff(pairedDevice.id)); }
+          catch { setPairingMessage('Desktop is paired. Use Check desktop availability to request a session handoff.'); }
+          return;
+        }
+      } catch (failure) {
+        if (failure instanceof ApiError && [401, 403].includes(failure.status)) {
+          setEnrollment(null);
+          setPairingMessage('Pairing stopped because this authenticated workspace can no longer manage this device.');
+          return;
+        }
+      }
+      if (active) timer = window.setTimeout(() => { void checkEnrollment(); }, 2500);
+    };
+    timer = window.setTimeout(() => { void checkEnrollment(); }, 1500);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [enrollment, onHandoffReady]);
+
   if (!handoff) return null;
   const launchUrl = safeDesktopLaunchUrl(handoff.launch_url);
   let message = 'Desktop status could not be confirmed. You can continue in the browser.';
-  if (handoff.status === 'not_paired') message = 'No active desktop device is paired. Browser sign-in remains available; ask an authorized administrator to pair a device.';
+  if (handoff.status === 'not_paired') message = 'No active desktop device is paired. Pair this Windows desktop from your signed-in account.';
   if (handoff.status === 'device_selection_required') message = 'Choose one of your paired devices to prepare a one-time desktop handoff.';
   if (handoff.status === 'launch_ready') message = launchUrl ? 'A short-lived desktop handoff is ready. It is not a connection confirmation.' : 'The server returned an invalid desktop handoff. Request a fresh one or continue in the browser.';
   if (handoff.status === 'unavailable') message = 'Desktop handoff is unavailable. Browser access remains active.';
   return <section className="desktop-handoff" aria-label="Desktop companion status">
     <div><strong>Desktop companion</strong><p role="status">{message}</p></div>
+    {handoff.status === 'not_paired' && canPair && !enrollment && <button type="button" disabled={creatingEnrollment} onClick={async () => {
+      setPairingError(''); setPairingMessage(''); setCreatingEnrollment(true);
+      try {
+        const clientDeviceUuid = window.crypto.randomUUID();
+        const result = await createDesktopEnrollment(clientDeviceUuid);
+        const pairUrl = safeDesktopPairUrl(`eevworkforce://device/pair?pairing_code=${encodeURIComponent(result.pairing_code)}&client_device_uuid=${encodeURIComponent(clientDeviceUuid)}`);
+        const expiresAt = Date.parse(result.expires_at_utc);
+        if (!pairUrl || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) throw new Error('Invalid enrollment response.');
+        setEnrollment({ clientDeviceUuid, expiresAt, launchUrl: pairUrl });
+        setPairingMessage('Choose Pair this desktop below. Windows may ask permission to open EEV Workforce.');
+      } catch {
+        setPairingError('A secure pairing request could not be created. Check account eligibility and try again.');
+      } finally { setCreatingEnrollment(false); }
+    }}>{creatingEnrollment ? 'Preparing pairing…' : 'Pair this desktop'}</button>}
+    {enrollment && <div className="desktop-actions"><a className="desktop-launch" href={enrollment.launchUrl}>Pair this desktop</a><small>The one-time pairing link expires shortly. No code is shown or saved in browser storage.</small></div>}
+    {pairingMessage && <p role="status">{pairingMessage}</p>}
+    {pairingError && <p className="inline-error" role="alert">{pairingError}</p>}
+    {handoff.status === 'not_paired' && desktopDownloadUrl && <a className="desktop-launch" href={desktopDownloadUrl} target="_blank" rel="noopener noreferrer">Download EEV Workforce Windows installer</a>}
+    {handoff.status === 'not_paired' && !desktopDownloadUrl && <small>The Windows installer has not been published to this portal yet.</small>}
     {handoff.status === 'device_selection_required' && <div className="desktop-actions">
       <select aria-label="Paired desktop device" value={deviceId} onChange={(event) => setDeviceId(event.target.value)}>
         <option value="">Select device</option>{handoff.devices?.map((device) => <option value={device.id} key={device.id}>{device.name}</option>)}
@@ -305,6 +369,7 @@ export function App() {
   const queryClient = useQueryClient(); const navigate = useNavigate();
   const [theme, setTheme] = useState<ThemeChoice>(loadTheme); const [themeOpen, setThemeOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false); const [switchError, setSwitchError] = useState('');
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const [logoutError, setLogoutError] = useState(''); const [authNotice, setAuthNotice] = useState('');
   const [desktopHandoff, setDesktopHandoff] = useState<DesktopHandoff | null>(null);
   const [desktopShutdownUrl, setDesktopShutdownUrl] = useState<string | null>(null);
@@ -334,8 +399,14 @@ export function App() {
   const changeWorkspace = useMutation({ mutationFn: switchWorkspace, onSuccess: async (active) => {
     queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== 'me' });
     queryClient.setQueryData<CurrentUser>(['me'], (previous) => previous ? { ...previous, active_workspace: active } : previous);
-    await queryClient.invalidateQueries({ queryKey: ['me'] }); navigate('/'); setSwitchError(''); setMenuOpen(false);
+    await queryClient.invalidateQueries({ queryKey: ['me'] }); navigate('/'); setSwitchError(''); setMenuOpen(false); setWorkspaceMenuOpen(false);
   }, onError: () => setSwitchError('Workspace could not be changed. The server authorizes every workspace selection.') });
+  const mutateWorkspace = changeWorkspace.mutate;
+  useEffect(() => {
+    if (user && !role && user.workspaces.length === 1 && changeWorkspace.isIdle) {
+      mutateWorkspace(user.workspaces[0].id);
+    }
+  }, [user, role, changeWorkspace.isIdle, mutateWorkspace]);
   const refreshDesktop = useMutation({ mutationFn: (deviceId?: number) => issueDesktopHandoff(deviceId),
     onSuccess: setDesktopHandoff, onError: () => setDesktopHandoff({ status: 'unavailable' }) });
 
@@ -419,13 +490,20 @@ export function App() {
       <div className="sidebar-footer"><span className="avatar">{user.name.slice(0, 2).toUpperCase()}</span><span><strong>{user.name}</strong><small>{user.employee?.employee_number ?? role}</small></span></div>
     </aside>
     <div className="main-column"><header className="topbar"><div className="topbar-title"><strong>{role === 'HR' ? 'People & culture' : role === 'Admin' ? 'Organization control' : 'Workforce management'}</strong><small>EEV Workforce Portal</small></div>
-      <div className="topbar-actions"><label className="workspace-label" htmlFor="workspace">Workspace</label><select id="workspace" value={workspace!.id} disabled={changeWorkspace.isPending}
-        onChange={(event) => changeWorkspace.mutate(Number(event.target.value))}>{user.workspaces.map((choice) => <option key={choice.id} value={choice.id}>{choice.name}</option>)}</select>
+      <div className="topbar-actions">{canSwitchWorkspace(user.workspaces) && <div className="workspace-switcher">
+        <button className="icon-button workspace-switch-button" type="button" aria-label="Switch workspace" aria-haspopup="menu"
+          aria-expanded={workspaceMenuOpen} disabled={changeWorkspace.isPending} onClick={() => setWorkspaceMenuOpen(!workspaceMenuOpen)}>⇄</button>
+        {workspaceMenuOpen && <div className="workspace-switch-menu" role="menu" aria-label="Available workspaces">
+          {user.workspaces.map((choice) => <button type="button" role="menuitem" key={choice.id} aria-current={choice.id === workspace!.id ? 'true' : undefined}
+            disabled={changeWorkspace.isPending || choice.id === workspace!.id} onClick={() => changeWorkspace.mutate(choice.id)}>
+            <span aria-hidden="true">{choice.name === 'Manager' ? '▣' : choice.name === 'Team Leader' ? '◈' : '◉'}</span>{choice.name}
+          </button>)}
+        </div>}</div>}
         <button className="icon-button" type="button" aria-label="Customize theme" onClick={() => setThemeOpen(true)}>◐</button>
         <button className="signout-button" type="button" onClick={() => void signOut()}>Sign out</button></div></header>
       {(switchError || logoutError) && <p className="inline-error" role="alert">{switchError || logoutError}</p>}
       <main className="content-panel">
-        {desktopHandoff && <DesktopHandoffNotice handoff={desktopHandoff} refreshing={refreshDesktop.isPending} onRefresh={(id) => refreshDesktop.mutate(id)} />}
+        {desktopHandoff && <DesktopHandoffNotice handoff={desktopHandoff} refreshing={refreshDesktop.isPending} onRefresh={(id) => refreshDesktop.mutate(id)} onHandoffReady={setDesktopHandoff} canPair={workspace!.permissions.includes('desktop.devices.manage-own')} />}
         <Suspense fallback={<p role="status" className="status">Loading workspace page…</p>}>
           <Routes><Route path="/onboarding" element={role === 'HR' ? <RoleWorkspacePage role={role} item={{ label: 'Onboarding review', path: '/onboarding' }} /> : <OnboardingWorkflow role={role} employeeId={user.employee?.id ?? null} />} />
             <Route path="/" element={role === 'Employee' ? <EmployeeWorkspaceDashboard /> : <Dashboard user={user} role={role} unread={accessQuery.data?.data.unread} />} />

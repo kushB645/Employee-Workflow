@@ -102,9 +102,16 @@ class AdminConfigurationTest extends TestCase
         }
         $admin = $this->actor('Admin');
         $admin->assignRole(Role::findByName('HR', 'web'));
-        $this->authenticate($admin, 'HR');
-        $this->getJson('/api/v1/admin/system-settings')->assertForbidden();
-        $this->getJson('/api/v1/admin/automations')->assertForbidden();
+        $this->authenticate($admin, 'Admin');
+        $this->getJson('/api/v1/me/workspaces')->assertOk()->assertJsonCount(1, 'data.workspaces')
+            ->assertJsonPath('data.active_workspace.name', 'Admin');
+        $this->withSession(['auth.active_workspace_role_id' => [
+            'user_id' => (int) $admin->id,
+            'role_id' => (int) Role::findByName('HR', 'web')->id,
+        ]]);
+        $this->getJson('/api/v1/admin/system-settings')->assertStatus(409)
+            ->assertJsonPath('code', 'workspace_invalidated');
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => Role::findByName('HR', 'web')->id])->assertNotFound();
     }
 
     public function test_invalid_keys_channels_timings_and_password_do_not_change_configuration(): void

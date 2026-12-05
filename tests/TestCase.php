@@ -3,6 +3,7 @@
 namespace Tests;
 
 use App\Models\User;
+use App\Services\Employees\WorkspaceContext;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use RuntimeException;
 
@@ -85,7 +86,18 @@ abstract class TestCase extends BaseTestCase
             ->where('roles.name', $roleName)
             ->where('roles.guard_name', 'web')
             ->firstOrFail();
+        $available = app(WorkspaceContext::class)->workspacesFor($user);
+        if (collect($available)->firstWhere('id', (int) $role->getKey()) === null) {
+            throw new RuntimeException('The selected test workspace is not authorized by the application workspace matrix.');
+        }
         $request = app('request');
+        $session = $request->hasSession() ? $request->session() : app('session')->driver();
+        $session->put('auth.active_workspace_role_id', [
+            'user_id' => (int) $user->getKey(),
+            'role_id' => (int) $role->getKey(),
+        ]);
+        $session->forget('auth.active_workspace_invalidated');
+        $request->setLaravelSession($session);
         $request->attributes->set('workspace.user_id', (int) $user->getKey());
         $request->attributes->set('workspace.role_id', (int) $role->getKey());
         $request->attributes->set('workspace.role_name', (string) $role->name);

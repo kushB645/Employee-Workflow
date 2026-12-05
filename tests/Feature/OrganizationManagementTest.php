@@ -218,57 +218,78 @@ class OrganizationManagementTest extends TestCase
         $admin = $this->createEmployee($base['designation'], $base['office'], 'Admin');
         $hr = $this->createEmployee($base['designation'], $base['office'], 'HR');
         $admin['user']->forceFill(['password' => 'geofence-test-password'])->save();
-        Role::findByName('HR', 'web')->givePermissionTo('organization.offices.geofence.manage');
+        $hrRole = Role::findByName('HR', 'web');
+        $hrRole->givePermissionTo('organization.offices.geofence.manage');
 
-        $this->authenticate($admin['user'], 'Admin');
-        $office = $this->postJson('/api/v1/organization/offices', [
-            'code' => $this->code('OFF'), 'name' => 'Admin geofence office',
-            'latitude' => 12.9716, 'longitude' => 77.5946, 'geofence_radius_meters' => 150,
-            'current_password' => 'geofence-test-password', 'change_reason' => 'Initial approved geofence',
-        ])->assertCreated()->json('data');
+        try {
+            $this->authenticate($admin['user'], 'Admin');
+            $office = $this->postJson('/api/v1/organization/offices', [
+                'code' => $this->code('OFF'), 'name' => 'Admin geofence office',
+                'latitude' => 12.9716, 'longitude' => 77.5946, 'geofence_radius_meters' => 150,
+                'current_password' => 'geofence-test-password', 'change_reason' => 'Initial approved geofence',
+            ])->assertCreated()->json('data');
 
-        $this->authenticate($hr['user'], 'HR');
-        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
-            'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
-            'current_password' => 'geofence-test-password', 'change_reason' => 'Attempted HR geofence change',
-        ])->assertForbidden();
-        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
-            'status' => 'inactive', 'current_password' => 'geofence-test-password',
-            'change_reason' => 'Attempted HR enforcement change',
-        ])->assertForbidden();
-        $this->deleteJson('/api/v1/organization/offices/'.$office['id'])->assertForbidden();
-
-        foreach (['Manager', 'Team Leader', 'Employee'] as $roleName) {
-            $nonAdmin = $this->createEmployee($base['designation'], $base['office'], $roleName);
-            $this->authenticate($nonAdmin['user'], $roleName);
+            $this->authenticate($hr['user'], 'HR');
+            $this->getJson('/api/v1/organization/offices?q='.urlencode($office['code']))->assertOk()
+                ->assertJsonMissingPath('data.0.latitude')->assertJsonMissingPath('data.0.longitude')
+                ->assertJsonMissingPath('data.0.geofence_radius_meters');
             $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
                 'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
-                'current_password' => 'geofence-test-password', 'change_reason' => 'Attempted non-admin change',
+                'current_password' => 'geofence-test-password', 'change_reason' => 'Attempted HR geofence change',
             ])->assertForbidden();
+            $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+                'status' => 'inactive', 'current_password' => 'geofence-test-password',
+                'change_reason' => 'Attempted HR enforcement change',
+            ])->assertForbidden();
+            $this->postJson('/api/v1/organization/offices', [
+                'code' => $this->code('OFF'), 'name' => 'Unauthorized HR office', 'country_code' => 'IN',
+                'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+                'current_password' => 'geofence-test-password', 'change_reason' => 'Attempted HR geofence creation',
+            ])->assertForbidden();
+            $this->deleteJson('/api/v1/organization/offices/'.$office['id'])->assertForbidden();
+
+            foreach (['Manager', 'Team Leader', 'Employee'] as $roleName) {
+                $nonAdmin = $this->createEmployee($base['designation'], $base['office'], $roleName);
+                $this->authenticate($nonAdmin['user'], $roleName);
+                $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+                    'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+                    'current_password' => 'geofence-test-password', 'change_reason' => 'Attempted non-admin change',
+                ])->assertForbidden();
+                $this->postJson('/api/v1/organization/offices', [
+                    'code' => $this->code('OFF'), 'name' => 'Unauthorized '.$roleName.' office', 'country_code' => 'IN',
+                    'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+                    'current_password' => 'geofence-test-password', 'change_reason' => 'Attempted non-admin office creation',
+                ])->assertForbidden();
+            }
+
+            $this->authenticate($admin['user'], 'Admin');
+            $this->getJson('/api/v1/organization/offices?q='.urlencode($office['code']))->assertOk()
+                ->assertJsonPath('data.0.latitude', '12.9716000')->assertJsonPath('data.0.longitude', '77.5946000')
+                ->assertJsonPath('data.0.geofence_radius_meters', 150);
+            $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+                'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+                'change_reason' => 'Missing re-authentication proof',
+            ])->assertUnprocessable()->assertJsonValidationErrors('current_password');
+            $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+                'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+                'current_password' => 'wrong-password', 'change_reason' => 'Rejected invalid password proof',
+            ])->assertUnprocessable()->assertJsonValidationErrors('current_password');
+            $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+                'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+                'current_password' => 'geofence-test-password', 'change_reason' => '   ',
+            ])->assertUnprocessable()->assertJsonValidationErrors('change_reason');
+
+            $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
+                'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
+                'current_password' => 'geofence-test-password', 'change_reason' => 'Verified Admin location update',
+            ])->assertOk();
+            $audit = $this->connection->table('audit_logs')->where('action', 'organization.offices.updated')
+                ->where('entity_id', $office['id'])->orderByDesc('id')->first();
+            $this->assertSame('Verified Admin location update', json_decode($audit->after_state, true)['change_reason']);
+            $this->assertStringNotContainsString('geofence-test-password', $audit->after_state);
+        } finally {
+            $hrRole->revokePermissionTo('organization.offices.geofence.manage');
         }
-
-        $this->authenticate($admin['user'], 'Admin');
-        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
-            'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
-            'change_reason' => 'Missing re-authentication proof',
-        ])->assertUnprocessable()->assertJsonValidationErrors('current_password');
-        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
-            'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
-            'current_password' => 'wrong-password', 'change_reason' => 'Rejected invalid password proof',
-        ])->assertUnprocessable()->assertJsonValidationErrors('current_password');
-        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
-            'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
-            'current_password' => 'geofence-test-password', 'change_reason' => '   ',
-        ])->assertUnprocessable()->assertJsonValidationErrors('change_reason');
-
-        $this->patchJson('/api/v1/organization/offices/'.$office['id'], [
-            'latitude' => 13.0, 'longitude' => 77.6, 'geofence_radius_meters' => 200,
-            'current_password' => 'geofence-test-password', 'change_reason' => 'Verified Admin location update',
-        ])->assertOk();
-        $audit = $this->connection->table('audit_logs')->where('action', 'organization.offices.updated')
-            ->where('entity_id', $office['id'])->orderByDesc('id')->first();
-        $this->assertSame('Verified Admin location update', json_decode($audit->after_state, true)['change_reason']);
-        $this->assertStringNotContainsString('geofence-test-password', $audit->after_state);
     }
 
     public function test_archival_is_soft_and_preserves_referenced_history(): void
@@ -802,8 +823,10 @@ class OrganizationManagementTest extends TestCase
         $this->assertSame(0, TeamLeadAssignment::query()->where('team_id', $organization['team']->id)->count());
 
         $admin['user']->assignRole(Role::findByName('Employee', 'web'));
-        $this->authenticate($admin['user'], 'Employee');
-        $this->postJson($endpoint, ['employee_id' => $unassigned['employee']->id])->assertNotFound();
+        $this->authenticate($admin['user'], 'Admin');
+        $this->getJson('/api/v1/me/workspaces')->assertOk()->assertJsonCount(1, 'data.workspaces')
+            ->assertJsonPath('data.active_workspace.name', 'Admin');
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => Role::findByName('Employee', 'web')->id])->assertNotFound();
 
         $organization['team']->status = 'inactive';
         $organization['team']->delete();
@@ -1244,9 +1267,10 @@ class OrganizationManagementTest extends TestCase
             }
         }
         $admin['user']->assignRole(Role::findByName('Employee', 'web'));
-        $this->authenticate($admin['user']->fresh(), 'Employee');
-        $this->postJson('/api/v1/employees/'.$admin['employee']->id.'/archive', $proof)->assertForbidden();
-        $this->authenticate($admin['user'], 'Admin');
+        $this->authenticate($admin['user']->fresh(), 'Admin');
+        $this->getJson('/api/v1/me/workspaces')->assertOk()->assertJsonCount(1, 'data.workspaces')
+            ->assertJsonPath('data.active_workspace.name', 'Admin');
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => Role::findByName('Employee', 'web')->id])->assertNotFound();
         $this->postJson('/api/v1/employees/'.$admin['employee']->id.'/archive', $proof)->assertForbidden();
         $this->assertSame('active', $admin['employee']->fresh()->status);
     }

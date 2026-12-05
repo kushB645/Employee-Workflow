@@ -305,17 +305,17 @@ class EmployeeProfileRoutesTest extends TestCase
     public function test_active_workspace_permissions_are_not_combined_across_assigned_roles(): void
     {
         [$user, $employee] = $this->owner();
-        $reader = Role::query()->create(['name' => 'Profile Reader', 'guard_name' => 'web']);
-        $reader->givePermissionTo(Permission::findByName('employees.profile.view-own', 'web'));
-        $user->assignRole($reader);
+        $manager = Role::findByName('Manager', 'web');
+        $manager->revokePermissionTo(Permission::findByName('employees.profile.manage-own', 'web'));
+        $user->assignRole($manager);
         $this->login($user);
         $uri = '/api/v1/employees/'.$employee->id.'/profile';
         $this->getJson($uri)->assertOk();
-        $this->putJson('/api/v1/me/workspace', ['workspace_id' => $reader->id])->assertOk();
-        $this->getJson($uri)->assertOk();
-        $this->patchJson($uri, ['mobile_number' => '+910000000001'])->assertForbidden();
         Gate::before(static fn () => true);
         $this->patchJson($uri, ['mobile_number' => '+910000000001'])->assertForbidden();
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => Role::findByName('Employee', 'web')->id])
+            ->assertOk()->assertJsonPath('data.active_workspace.name', 'Employee');
+        $this->patchJson($uri, ['mobile_number' => '+910000000001'])->assertCreated();
     }
 
     public function test_removed_active_workspace_requires_reselection_before_profile_access(): void
@@ -325,10 +325,10 @@ class EmployeeProfileRoutesTest extends TestCase
         $this->login($user);
         $uri = '/api/v1/employees/'.$employee->id.'/profile';
         $this->getJson($uri)->assertOk();
-        $this->getJson('/api/v1/me/workspace')->assertOk()->assertJsonPath('data.active_workspace.name', 'Employee');
-        $user->removeRole('Employee');
+        $this->getJson('/api/v1/me/workspace')->assertOk()->assertJsonPath('data.active_workspace.name', 'HR');
+        $user->removeRole('HR');
         $this->getJson($uri)->assertStatus(409)->assertJsonPath('code', 'workspace_invalidated');
-        $this->putJson('/api/v1/me/workspace', ['workspace_id' => Role::findByName('HR', 'web')->id])->assertOk();
+        $this->putJson('/api/v1/me/workspace', ['workspace_id' => Role::findByName('Employee', 'web')->id])->assertOk();
         $this->getJson($uri)->assertOk();
     }
 

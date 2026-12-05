@@ -351,7 +351,7 @@ class BiometricFoundationTest extends TestCase
 
     public function test_overlapping_mappings_and_cross_office_mapping_are_rejected(): void
     {
-        $context = $this->createContext('office');
+        $context = $this->createContext('department');
         $mappingService = app(BiometricMappingService::class);
 
         try {
@@ -689,13 +689,15 @@ class BiometricFoundationTest extends TestCase
             'name' => $name,
             'guard_name' => 'web',
         ]));
-        $role = Role::query()->create([
-            'name' => 'Biometric test role '.$this->suffix(),
-            'guard_name' => 'web',
-        ]);
+        $workspace = match (true) {
+            collect($permissionNames)->contains('biometric.mappings.manage.team') => 'Team Leader',
+            collect($permissionNames)->contains('biometric.mappings.manage.department') => 'Manager',
+            default => 'HR',
+        };
+        $role = Role::query()->firstOrCreate(['name' => $workspace, 'guard_name' => 'web']);
         $role->givePermissionTo($permissions);
         $user->assignRole($role);
-        $this->selectWorkspaceForTest($user, $role->name);
+        $this->selectWorkspaceForTest($user, $workspace);
     }
 
     private function code(string $prefix): string

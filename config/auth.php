@@ -5,7 +5,7 @@ use App\Models\User;
 return [
 
     'workspace' => [
-        'initial_role_priority' => ['Employee', 'Team Leader', 'Manager', 'HR', 'Admin'],
+        'initial_role_priority' => ['Admin', 'HR', 'Manager', 'Team Leader', 'Employee'],
     ],
 
     'location' => [

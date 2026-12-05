@@ -16,11 +16,10 @@ class SecureTwoFactorChallenge extends RedirectIfTwoFactorAuthenticatable
     {
         $mode = $request->session()->pull('auth.login_mode_pending');
         $locationCapturedAt = $request->session()->pull('auth.login_location_captured_at');
-        $fieldDutyId = $request->session()->pull('auth.field_duty_pending');
+        $request->session()->forget('auth.field_duty_pending');
         $ttl = (int) config('auth.mfa.challenge_ttl_seconds', 300);
 
-        if (! $user instanceof User || ! in_array($mode, ['location', 'wfh_exempt', 'field_access'], true)
-            || ($mode === 'field_access' && ! is_int($fieldDutyId)) || $ttl < 30 || $ttl > 600) {
+        if (! $user instanceof User || ! in_array($mode, ['location', 'wfh_exempt'], true) || $ttl < 30 || $ttl > 600) {
             $request->session()->invalidate();
             $request->session()->regenerateToken();
 
@@ -53,7 +52,6 @@ class SecureTwoFactorChallenge extends RedirectIfTwoFactorAuthenticatable
             'confirmed_at' => $user->two_factor_confirmed_at?->format('Y-m-d H:i:s.u'),
             'mode' => $mode,
             'location_captured_at' => $locationCapturedAt,
-            'field_duty_id' => $mode === 'field_access' ? $fieldDutyId : null,
             'remember' => $remember,
             'expires_at' => $expiresAt->format('Y-m-d H:i:s.u'),
         ]);
